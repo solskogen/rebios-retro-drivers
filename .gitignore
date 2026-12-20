@@ -1,0 +1,12 @@
+build/
+build2k/
+buildxp64/
+dist/
+tests/qemu/build/
+third_party/
+*.o
+*.err
+__pycache__/
+*.pyc
+docs/WORKSTREAM_CONTEXT.md
+legacy_win_hw_context*.txt

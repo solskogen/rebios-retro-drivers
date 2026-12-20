@@ -1,0 +1,52 @@
+; nvme2k.inf - Windows 2000 SP4 / XP SCSI Miniport Driver for NVMe SSDs
+; Hardware: PCI\VEN_8086&DEV_F1A5 (Intel SSD 600p) & Generic NVMe (PCI\CC_010802)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=SCSIAdapter
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Nvme.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+nvme2k.sys=1
+
+[Manufacturer]
+%Mfg%=NvmeStorage
+
+[NvmeStorage]
+%PCI\VEN_8086&DEV_F1A5.DeviceDesc%=Nvme.Install,PCI\VEN_8086&DEV_F1A5
+%PCI\CC_010802.DeviceDesc%=Nvme.Install,PCI\CC_010802
+
+[Nvme.Install]
+CopyFiles=Nvme.CopyFiles
+
+[Nvme.CopyFiles]
+nvme2k.sys
+
+[Nvme.Install.Services]
+AddService=nvme2k,0x00000002,Nvme.ServiceInst
+
+[Nvme.ServiceInst]
+ServiceType=1
+StartType=0
+ErrorControl=1
+LoadOrderGroup=SCSI Miniport
+ServiceBinary=%12%\nvme2k.sys
+AddReg=Nvme.PnP
+
+[Nvme.PnP]
+HKR,"Parameters\PnpInterface","5",0x00010001,1
+
+[Strings]
+Mfg="Radxa X2L Win2k Project (NVMe)"
+DiskName="Radxa X2L Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_F1A5.DeviceDesc="Intel SSD 600p NVMe Controller (Win2k)"
+PCI\CC_010802.DeviceDesc="Standard NVM Express Controller (Win2k)"

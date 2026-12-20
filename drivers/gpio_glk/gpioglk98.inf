@@ -1,0 +1,39 @@
+; gpioglk98.inf - Windows 98 / 98SE WDM Driver for Intel Gemini Lake GPIO (INT3453)
+
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,1.1.0.0
+
+[DestinationDirs]
+Gpio.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+gpio98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelGpio
+
+[IntelGpio]
+%ACPI\INT3453.DeviceDesc%=Gpio.Install,ACPI\INT3453
+
+[Gpio.Install]
+CopyFiles=Gpio.CopyFiles
+AddReg=Gpio.AddReg
+
+[Gpio.CopyFiles]
+gpio98.sys
+
+[Gpio.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,gpio98.sys
+
+[Strings]
+Mfg="Radxa X2L Win98 Project (Intel GPIO)"
+DiskName="Radxa X2L Windows 98 Driver Disk"
+ACPI\INT3453.DeviceDesc="Intel Gemini Lake GPIO Controller (INT3453)"

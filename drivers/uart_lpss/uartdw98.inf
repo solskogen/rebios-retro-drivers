@@ -1,0 +1,45 @@
+; uartdw98.inf - Windows 98 / 98SE WDM Driver for Intel Gemini Lake LPSS UART (0-3)
+
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,1.0.0.0
+
+[DestinationDirs]
+UartDw.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+uartdw98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelLPSS
+
+[IntelLPSS]
+%PCI\VEN_8086&DEV_31BC.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31BC
+%PCI\VEN_8086&DEV_31BE.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31BE
+%PCI\VEN_8086&DEV_31C0.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31C0
+%PCI\VEN_8086&DEV_31EE.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31EE
+
+[UartDw.Install]
+CopyFiles=UartDw.CopyFiles
+AddReg=UartDw.AddReg
+
+[UartDw.CopyFiles]
+uartdw98.sys
+
+[UartDw.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,uartdw98.sys
+
+[Strings]
+Mfg="Radxa X2L Win98 Project (Intel LPSS UART)"
+DiskName="Radxa X2L Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_31BC.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 0"
+PCI\VEN_8086&DEV_31BE.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 1"
+PCI\VEN_8086&DEV_31C0.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 2"
+PCI\VEN_8086&DEV_31EE.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 3"

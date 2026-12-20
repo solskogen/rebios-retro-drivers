@@ -1,0 +1,44 @@
+; ahci98.inf - Windows 98 / 98SE IOS SCSI Miniport Driver (.mpd) for SATA AHCI
+; Hardware: PCI\VEN_8086&DEV_31E3 (Intel Gemini Lake SATA AHCI) & Generic PCI\CC_010601
+
+[Version]
+Signature="$CHICAGO$"
+Class=SCSIAdapter
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,1.0.0.0
+
+[DestinationDirs]
+Ahci.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+ahci98.mpd=1
+
+[Manufacturer]
+%Mfg%=IntelAhci
+
+[IntelAhci]
+%PCI\VEN_8086&DEV_31E3.DeviceDesc%=Ahci.Install,PCI\VEN_8086&DEV_31E3
+%PCI\CC_010601.DeviceDesc%=Ahci.Install,PCI\CC_010601
+
+[Ahci.Install]
+CopyFiles=Ahci.CopyFiles
+AddReg=Ahci.AddReg
+
+[Ahci.CopyFiles]
+ahci98.mpd
+
+[Ahci.AddReg]
+HKR,,DevLoader,,*ios
+HKR,,DontStopOnRemove,1,01
+HKR,,PortDriver,,ahci98.mpd
+HKR,,SCSIPORT,,SCSIPORT.PDR
+
+[Strings]
+Mfg="Radxa X2L Win98 Project (SATA AHCI)"
+DiskName="Radxa X2L Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_31E3.DeviceDesc="Intel Gemini Lake SATA AHCI Controller (Win98 IOS MPD)"
+PCI\CC_010601.DeviceDesc="Standard SATA AHCI 1.0 Controller (Win98 IOS MPD)"

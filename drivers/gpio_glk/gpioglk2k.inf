@@ -1,0 +1,44 @@
+; gpioglk2k.inf - Windows 2000 SP4 / XP WDM Driver for Intel Gemini Lake GPIO (INT3453)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Gpio.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+gpio2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelGpio
+
+[IntelGpio]
+%ACPI\INT3453.DeviceDesc%=Gpio.Install,ACPI\INT3453
+
+[Gpio.Install]
+CopyFiles=Gpio.CopyFiles
+
+[Gpio.CopyFiles]
+gpio2k.sys
+
+[Gpio.Install.Services]
+AddService=gpio2k,0x00000002,Gpio.Service
+
+[Gpio.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\gpio2k.sys
+
+[Strings]
+Mfg="Radxa X2L Win2k Project (Intel GPIO)"
+DiskName="Radxa X2L Windows 2000 Driver Disk"
+ACPI\INT3453.DeviceDesc="Intel Gemini Lake GPIO Controller (INT3453)"

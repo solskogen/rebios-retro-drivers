@@ -1,0 +1,43 @@
+; spipxa98.inf - Windows 98 / 98SE WDM Driver for Intel Gemini Lake LPSS SPI (0-2)
+
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,1.0.0.0
+
+[DestinationDirs]
+SpiPxa.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+spipxa98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelLPSS
+
+[IntelLPSS]
+%PCI\VEN_8086&DEV_31C2.DeviceDesc%=SpiPxa.Install,PCI\VEN_8086&DEV_31C2
+%PCI\VEN_8086&DEV_31C4.DeviceDesc%=SpiPxa.Install,PCI\VEN_8086&DEV_31C4
+%PCI\VEN_8086&DEV_31C6.DeviceDesc%=SpiPxa.Install,PCI\VEN_8086&DEV_31C6
+
+[SpiPxa.Install]
+CopyFiles=SpiPxa.CopyFiles
+AddReg=SpiPxa.AddReg
+
+[SpiPxa.CopyFiles]
+spipxa98.sys
+
+[SpiPxa.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,spipxa98.sys
+
+[Strings]
+Mfg="Radxa X2L Win98 Project (Intel LPSS SPI)"
+DiskName="Radxa X2L Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_31C2.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 0"
+PCI\VEN_8086&DEV_31C4.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 1"
+PCI\VEN_8086&DEV_31C6.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 2"

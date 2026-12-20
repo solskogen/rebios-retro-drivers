@@ -1,0 +1,52 @@
+; xhci2k.inf - Windows 2000 SP4 Monolithic WDM xHCI 1.2 USB Host Stack
+; Hardware: PCI\VEN_8086&DEV_31A8 (Intel Gemini Lake USB 3.0 xHCI)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.2.0.1
+
+[DestinationDirs]
+DefaultDestDir=12
+Xhci.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+xhci2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelXhci
+
+[IntelXhci]
+%PCI\VEN_8086&DEV_31A8.DeviceDesc%=Xhci.Install,PCI\VEN_8086&DEV_31A8
+
+[Xhci.Install]
+CopyFiles=Xhci.CopyFiles
+AddReg=Xhci.AddReg
+
+[Xhci.CopyFiles]
+xhci2k.sys
+
+[Xhci.AddReg]
+; 0 = passive monitor mode (default, safe when booting from USB via ReBIOS legacy emulation).
+; 1 = monolithic xHCI host stack takeover (internal disk boot only).
+HKR,,EnableXhciTakeover,0x00010001,0
+
+[Xhci.Install.Services]
+AddService=xhci2k,0x00000002,Xhci.Service
+
+[Xhci.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+LoadOrderGroup=Base
+ServiceBinary=%12%\xhci2k.sys
+
+[Strings]
+Mfg="Radxa X2L Win2k Project (Intel xHCI)"
+DiskName="Radxa X2L Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_31A8.DeviceDesc="Intel Gemini Lake USB 3.0 xHCI Host Controller (Win2k)"

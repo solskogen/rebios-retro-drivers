@@ -1,0 +1,48 @@
+; spipxa2k.inf - Windows 2000 SP4 / XP WDM Driver for Intel Gemini Lake LPSS SPI (0-2)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+SpiPxa.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+spipxa2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelLPSS
+
+[IntelLPSS]
+%PCI\VEN_8086&DEV_31C2.DeviceDesc%=SpiPxa.Install,PCI\VEN_8086&DEV_31C2
+%PCI\VEN_8086&DEV_31C4.DeviceDesc%=SpiPxa.Install,PCI\VEN_8086&DEV_31C4
+%PCI\VEN_8086&DEV_31C6.DeviceDesc%=SpiPxa.Install,PCI\VEN_8086&DEV_31C6
+
+[SpiPxa.Install]
+CopyFiles=SpiPxa.CopyFiles
+
+[SpiPxa.CopyFiles]
+spipxa2k.sys
+
+[SpiPxa.Install.Services]
+AddService=spipxa2k,0x00000002,SpiPxa.Service
+
+[SpiPxa.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\spipxa2k.sys
+
+[Strings]
+Mfg="Radxa X2L Win2k Project (Intel LPSS SPI)"
+DiskName="Radxa X2L Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_31C2.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 0"
+PCI\VEN_8086&DEV_31C4.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 1"
+PCI\VEN_8086&DEV_31C6.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 2"

@@ -1,0 +1,44 @@
+; hwp2k.inf - Windows 2000 SP4 / XP Intel Gemini Lake Host Bridge & HWP/Turbo Enabler
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Hwp.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+hwp2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelHwp
+
+[IntelHwp]
+%PCI\VEN_8086&DEV_31F0.DeviceDesc%=Hwp.Install,PCI\VEN_8086&DEV_31F0
+
+[Hwp.Install]
+CopyFiles=Hwp.CopyFiles
+
+[Hwp.CopyFiles]
+hwp2k.sys
+
+[Hwp.Install.Services]
+AddService=hwp2k,0x00000002,Hwp.Service
+
+[Hwp.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\hwp2k.sys
+
+[Strings]
+Mfg="Radxa X2L Win2k Project (Intel HWP/Turbo)"
+DiskName="Radxa X2L Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_31F0.DeviceDesc="Intel Gemini Lake Host Bridge / HWP Turbo Enabler"

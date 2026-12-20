@@ -1,0 +1,50 @@
+; uartdw2k.inf - Windows 2000 SP4 / XP WDM Driver for Intel Gemini Lake LPSS UART (0-3)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+UartDw.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+uartdw2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelLPSS
+
+[IntelLPSS]
+%PCI\VEN_8086&DEV_31BC.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31BC
+%PCI\VEN_8086&DEV_31BE.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31BE
+%PCI\VEN_8086&DEV_31C0.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31C0
+%PCI\VEN_8086&DEV_31EE.DeviceDesc%=UartDw.Install,PCI\VEN_8086&DEV_31EE
+
+[UartDw.Install]
+CopyFiles=UartDw.CopyFiles
+
+[UartDw.CopyFiles]
+uartdw2k.sys
+
+[UartDw.Install.Services]
+AddService=uartdw2k,0x00000002,UartDw.Service
+
+[UartDw.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\uartdw2k.sys
+
+[Strings]
+Mfg="Radxa X2L Win2k Project (Intel LPSS UART)"
+DiskName="Radxa X2L Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_31BC.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 0"
+PCI\VEN_8086&DEV_31BE.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 1"
+PCI\VEN_8086&DEV_31C0.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 2"
+PCI\VEN_8086&DEV_31EE.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 3"

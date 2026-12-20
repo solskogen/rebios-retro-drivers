@@ -1,0 +1,44 @@
+; nvme98.inf - Windows 98 / 98SE IOS SCSI Miniport Driver (.mpd) for NVMe SSDs
+; Hardware: PCI\VEN_8086&DEV_F1A5 (Intel SSD 600p) & Generic NVMe (PCI\CC_010802)
+
+[Version]
+Signature="$CHICAGO$"
+Class=SCSIAdapter
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/20/2026,1.0.0.0
+
+[DestinationDirs]
+Nvme.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+nvme98.mpd=1
+
+[Manufacturer]
+%Mfg%=NvmeStorage
+
+[NvmeStorage]
+%PCI\VEN_8086&DEV_F1A5.DeviceDesc%=Nvme.Install,PCI\VEN_8086&DEV_F1A5
+%PCI\CC_010802.DeviceDesc%=Nvme.Install,PCI\CC_010802
+
+[Nvme.Install]
+CopyFiles=Nvme.CopyFiles
+AddReg=Nvme.AddReg
+
+[Nvme.CopyFiles]
+nvme98.mpd
+
+[Nvme.AddReg]
+HKR,,DevLoader,,*ios
+HKR,,DontStopOnRemove,1,01
+HKR,,PortDriver,,nvme98.mpd
+HKR,,SCSIPORT,,SCSIPORT.PDR
+
+[Strings]
+Mfg="Radxa X2L Win98 Project (NVMe)"
+DiskName="Radxa X2L Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_F1A5.DeviceDesc="Intel SSD 600p NVMe Controller (Win98 IOS MPD)"
+PCI\CC_010802.DeviceDesc="Standard NVM Express Controller (Win98 IOS MPD)"
