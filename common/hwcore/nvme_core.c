@@ -226,7 +226,10 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
     }
 
     d->version = nv_r32(d, NVME_REG_VS);
-    d->max_q_entries = (uint16_t)((cap_lo & 0xFFFFu) + 1u);
+    {
+        uint32_t mqes = (cap_lo & 0xFFFFu) + 1u;
+        d->max_q_entries = (mqes > 0xFFFFu) ? 0xFFFFu : (uint16_t)mqes;
+    }
     to_raw = (cap_lo >> 24) & 0xFFu;
     d->timeout_ms = (to_raw > 0u) ? (to_raw * 500u) : 5000u;
     if (d->timeout_ms < 5000u) d->timeout_ms = 5000u;
@@ -543,8 +546,9 @@ int nvme_start_io_sg(nvme_dev_t *d, int is_write, uint64_t lba, uint32_t blocks,
                              sg, sg_count, total_bytes, &prp1, &prp2);
     if (rc != NVME_OK) return rc;
 
-    cid = ++d->next_cid;
-    if (cid == 0u) cid = ++d->next_cid;
+    /* Reserve 0x8001..0xFFFF for sync/legacy commands so they never collide with slot CIDs 1..32 */
+    cid = (uint16_t)(0x8000u | ((++d->next_cid) & 0x7FFFu));
+    if (cid == 0x8000u) cid = 0x8001u;
 
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = is_write ? NVME_CMD_WRITE : NVME_CMD_READ;
@@ -571,8 +575,8 @@ int nvme_start_flush(nvme_dev_t *d) {
     if (!d || !d->ready) return NVME_ERR_NOT_READY;
     if (d->async_active) return NVME_ERR_BUSY;
 
-    cid = ++d->next_cid;
-    if (cid == 0u) cid = ++d->next_cid;
+    cid = (uint16_t)(0x8000u | ((++d->next_cid) & 0x7FFFu));
+    if (cid == 0x8000u) cid = 0x8001u;
 
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_CMD_FLUSH;

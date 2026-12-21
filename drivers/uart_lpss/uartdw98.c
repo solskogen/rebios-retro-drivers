@@ -199,10 +199,11 @@ static NTSTATUS NTAPI UartWrite(PDEVICE_OBJECT DevObj, PIRP Irp) {
     for (i = 0u; i < len && buf; i++) {
         ULONG tmo = 5000u;
         while ((w98_read32(ext->MmioBase, DW_UART_LSR) & UART_LSR_THRE) == 0u) {
-            if (tmo-- == 0u) break;
+            if (tmo == 0u) break;
+            tmo--;
             w98_udelay(10u);
         }
-        if (tmo == 0u) break;
+        if ((w98_read32(ext->MmioBase, DW_UART_LSR) & UART_LSR_THRE) == 0u) break;
         w98_write32(ext->MmioBase, DW_UART_THR, (ULONG)buf[i]);
     }
 
@@ -280,6 +281,7 @@ static NTSTATUS NTAPI UartPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
         if (NT_SUCCESS(status)) {
             PCM_RESOURCE_LIST res = sp->Parameters.StartDevice.AllocatedResourcesTranslated;
             if (!res) res = sp->Parameters.StartDevice.AllocatedResources;
+            KeWaitForSingleObject(&ext->Lock, Executive, KernelMode, FALSE, NULL);
             if (res && res->Count > 0) {
                 ULONG i;
                 PCM_PARTIAL_RESOURCE_LIST list = &res->List[0].PartialResourceList;
@@ -293,9 +295,17 @@ static NTSTATUS NTAPI UartPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
                 }
             }
             if (ext->MmioBase) {
-                (void)UartHwInit(ext);
-                ext->Started = TRUE;
+                NTSTATUS hwSt = UartHwInit(ext);
+                if (NT_SUCCESS(hwSt)) {
+                    ext->Started = TRUE;
+                } else {
+                    MmUnmapIoSpace(ext->MmioBase, ext->MmioLength);
+                    ext->MmioBase = NULL;
+                    ext->MmioLength = 0u;
+                    status = hwSt;
+                }
             }
+            KeReleaseMutex(&ext->Lock, FALSE);
         }
         return W98CompleteIrp(Irp, status, 0);
 

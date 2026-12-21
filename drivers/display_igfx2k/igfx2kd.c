@@ -419,14 +419,10 @@ static __inline VOID igfx_ram_fill_dwords(VOID *dst, ULONG color, ULONG dwords) 
     if (dwords >= 4UL) {
         SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
         SIZE_T blocks16;
-        __asm__ __volatile__(
-            "movd %0, %%xmm0\n\t"
-            "pshufd $0, %%xmm0, %%xmm0"
-            :
-            : "r"(color)
-            : "xmm0");
         if (blocks64 != 0u) {
             __asm__ __volatile__(
+                "movd %2, %%xmm0\n\t"
+                "pshufd $0, %%xmm0, %%xmm0\n\t"
                 "1:\n\t"
                 "movdqu %%xmm0, (%0)\n\t"
                 "movdqu %%xmm0, 16(%0)\n\t"
@@ -436,20 +432,22 @@ static __inline VOID igfx_ram_fill_dwords(VOID *dst, ULONG color, ULONG dwords) 
                 "dec %1\n\t"
                 "jnz 1b"
                 : "+r"(d), "+r"(blocks64)
-                :
+                : "r"(color)
                 : "xmm0", "memory", "cc");
             dwords &= 15UL;
         }
         blocks16 = (SIZE_T)(dwords >> 2);
         if (blocks16 != 0u) {
             __asm__ __volatile__(
+                "movd %2, %%xmm0\n\t"
+                "pshufd $0, %%xmm0, %%xmm0\n\t"
                 "1:\n\t"
                 "movdqu %%xmm0, (%0)\n\t"
                 "add $16, %0\n\t"
                 "dec %1\n\t"
                 "jnz 1b"
                 : "+r"(d), "+r"(blocks16)
-                :
+                : "r"(color)
                 : "xmm0", "memory", "cc");
             dwords &= 3UL;
         }
@@ -497,14 +495,10 @@ static __inline VOID igfx_fill_wc_dwords(VOID *dst, ULONG color, ULONG dwords) {
     if (dwords >= 4UL) {
         SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
         SIZE_T blocks16;
-        __asm__ __volatile__(
-            "movd %0, %%xmm0\n\t"
-            "pshufd $0, %%xmm0, %%xmm0"
-            :
-            : "r"(color)
-            : "xmm0");
         if (blocks64 != 0u) {
             __asm__ __volatile__(
+                "movd %2, %%xmm0\n\t"
+                "pshufd $0, %%xmm0, %%xmm0\n\t"
                 "1:\n\t"
                 "movntdq %%xmm0, (%0)\n\t"
                 "movntdq %%xmm0, 16(%0)\n\t"
@@ -514,20 +508,22 @@ static __inline VOID igfx_fill_wc_dwords(VOID *dst, ULONG color, ULONG dwords) {
                 "dec %1\n\t"
                 "jnz 1b"
                 : "+r"(d), "+r"(blocks64)
-                :
+                : "r"(color)
                 : "xmm0", "memory", "cc");
             dwords &= 15UL;
         }
         blocks16 = (SIZE_T)(dwords >> 2);
         if (blocks16 != 0u) {
             __asm__ __volatile__(
+                "movd %2, %%xmm0\n\t"
+                "pshufd $0, %%xmm0, %%xmm0\n\t"
                 "1:\n\t"
                 "movntdq %%xmm0, (%0)\n\t"
                 "add $16, %0\n\t"
                 "dec %1\n\t"
                 "jnz 1b"
                 : "+r"(d), "+r"(blocks16)
-                :
+                : "r"(color)
                 : "xmm0", "memory", "cc");
             dwords &= 3UL;
         }
@@ -955,10 +951,13 @@ static VOID igfx_present_virt_rect(
     w = (ULONG)(r.right - r.left);
     outCount = w * scale;
     dstStride = ppdev->natPitch;
-    if (outCount == 0UL || ppdev->virtOffX + outCount > ppdev->natWidth) {
+    if (outCount == 0UL || ppdev->virtOffX + (ULONG)r.left * scale + outCount > ppdev->natWidth) {
         return;
     }
     if ((ULONG)r.bottom * scale + ppdev->virtOffY > ppdev->natHeight) {
+        return;
+    }
+    if (w * Bpp > ppdev->cxScreen * 4UL) {
         return;
     }
 
@@ -1717,9 +1716,15 @@ static HSURF APIENTRY Igfx2kdEnableSurface(DHPDEV dhpdev) {
                     ppdev->pulVirtRow = (ULONG *)EngAllocMem(FL_ZERO_MEMORY,
                                                              natInfo.Width * sizeof(ULONG),
                                                              IGFX2KD_TAG);
-                    ppdev->pbVirtSrcRow = (BYTE *)EngAllocMem(FL_ZERO_MEMORY,
-                                                              (ULONG)ppdev->lDeltaScreen,
-                                                              IGFX2KD_TAG);
+                    {
+                        ULONG srcRowCap = ppdev->cxScreen * 4UL;
+                        if (srcRowCap < (ULONG)ppdev->lDeltaScreen) {
+                            srcRowCap = (ULONG)ppdev->lDeltaScreen;
+                        }
+                        ppdev->pbVirtSrcRow = (BYTE *)EngAllocMem(FL_ZERO_MEMORY,
+                                                                  srcRowCap,
+                                                                  IGFX2KD_TAG);
+                    }
                     if (!ppdev->pulVirtRow || !ppdev->pbVirtSrcRow) {
                         goto fail_unmap;
                     }
@@ -3021,7 +3026,8 @@ static DWORD APIENTRY Igfx2kdDdBlt(PDD_BLTDATA lpBlt) {
     ppdev = (IGFX_PDEV *)lpBlt->lpDD->dhpdev;
     dstLcl = lpBlt->lpDDDestSurface;
     dstGbl = dstLcl ? dstLcl->lpGbl : NULL;
-    if (!ppdev || !ppdev->pjScreen || !dstGbl) {
+    if (!ppdev || !ppdev->pjScreen || !dstGbl ||
+        (dstLcl->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) != 0UL) {
         return DDHAL_DRIVER_NOTHANDLED;
     }
     flags = lpBlt->dwFlags;
@@ -3691,14 +3697,16 @@ static BOOLEAN igfx_d3d_vram_range_ok(const IGFX_PDEV *ppdev, FLATPTR fpVidMem, 
 }
 
 static BOOLEAN igfx_d3d_ensure_ctx_color(IGFX_PDEV *ppdev, IGFX_D3D_CTX *ctx) {
+    ULONGLONG needBytes64;
     ULONG needBytes, y, rowBytes;
     if (!ppdev || !ctx || ctx->rtW == 0UL || ctx->rtH == 0UL || ctx->rtPitch == 0UL) {
         return FALSE;
     }
-    needBytes = ctx->rtPitch * ctx->rtH;
-    if (needBytes == 0UL || needBytes > 0x02000000UL) {
+    needBytes64 = (ULONGLONG)ctx->rtPitch * (ULONGLONG)ctx->rtH;
+    if (needBytes64 == 0ULL || needBytes64 > 0x02000000ULL) {
         return FALSE;
     }
+    needBytes = (ULONG)needBytes64;
     if (!ctx->pvColorWork || ctx->cjColorWork < needBytes) {
         if (ctx->pvColorWork) {
             EngFreeMem(ctx->pvColorWork);
@@ -3764,14 +3772,16 @@ static BOOLEAN igfx_d3d_ensure_ctx_color(IGFX_PDEV *ppdev, IGFX_D3D_CTX *ctx) {
 }
 
 static BOOLEAN igfx_d3d_ensure_ctx_z(IGFX_PDEV *ppdev, IGFX_D3D_CTX *ctx) {
+    ULONGLONG needBytes64;
     ULONG needBytes;
     if (!ppdev || !ctx || ctx->hZBuffer == 0UL || ctx->zW == 0UL || ctx->zH == 0UL || ctx->zPitch == 0UL) {
         return FALSE;
     }
-    needBytes = ctx->zPitch * ctx->zH;
-    if (needBytes == 0UL || needBytes > 0x02000000UL) {
+    needBytes64 = (ULONGLONG)ctx->zPitch * (ULONGLONG)ctx->zH;
+    if (needBytes64 == 0ULL || needBytes64 > 0x02000000ULL) {
         return FALSE;
     }
+    needBytes = (ULONG)needBytes64;
     if (!ctx->pvZWork || ctx->cjZWork < needBytes) {
         if (ctx->pvZWork) {
             EngFreeMem(ctx->pvZWork);
@@ -3914,13 +3924,15 @@ static int igfx_d3d_host_resolve_surf(void *user, uint32_t handle, IGFX_D3D_SURF
         out->pvBits = (uint8_t *)(ULONG_PTR)e->fpVidMem;
     } else {
         ULONG pitch = (ULONG)e->lPitch;
-        ULONG needBytes = pitch * e->wHeight;
+        ULONGLONG needBytes64 = (ULONGLONG)pitch * (ULONGLONG)e->wHeight;
+        ULONG needBytes;
         if (!igfx_d3d_vram_range_ok(hc->ppdev, e->fpVidMem, e->lPitch, e->wHeight, e->wWidth, e->bpp)) {
             return 0;
         }
-        if (needBytes == 0UL || needBytes > 0x01000000UL) {
+        if (needBytes64 == 0ULL || needBytes64 > 0x01000000ULL) {
             return 0;
         }
+        needBytes = (ULONG)needBytes64;
         if (!e->pvTexCache || e->cjTexCache < needBytes) {
             if (e->pvTexCache) {
                 EngFreeMem(e->pvTexCache);

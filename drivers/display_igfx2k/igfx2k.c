@@ -1809,14 +1809,18 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
 
     case IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY: {
         PVIDEO_SHARE_MEMORY shareMem;
+        PVOID unmapProc;
         if (Vrp->InputBufferLength < sizeof(VIDEO_SHARE_MEMORY)) {
             sb->Status = ERROR_INSUFFICIENT_BUFFER;
             return TRUE;
         }
         shareMem = (PVIDEO_SHARE_MEMORY)Vrp->InputBuffer;
+        unmapProc = (shareMem->ProcessHandle != NULL)
+                    ? (PVOID)shareMem->ProcessHandle
+                    : (PVOID)(ULONG_PTR)-1;
         sb->Status = VideoPortUnmapMemory(HwDeviceExtension,
                                           shareMem->RequestedVirtualAddress,
-                                          shareMem->ProcessHandle);
+                                          unmapProc);
         return TRUE;
     }
 

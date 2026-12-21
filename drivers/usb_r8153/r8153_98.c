@@ -1761,8 +1761,8 @@ static VOID NTAPI R8153WorkerRoutine(PVOID Context) {
         a->WorkPendingFlags = 0;
         if (!flags || !a->Running) {
             InterlockedExchange((PLONG)&a->WorkScheduled, 0);
-            NdisReleaseSpinLock(&a->RxLock);
             KeSetEvent(&a->WorkDoneEvent, IO_NO_INCREMENT, FALSE);
+            NdisReleaseSpinLock(&a->RxLock);
             break;
         }
         NdisReleaseSpinLock(&a->RxLock);
@@ -1987,9 +1987,6 @@ static VOID R8153SubmitIntr(PR8153_ADAPTER a) {
         return;
     }
     a->IntrSubmitting = TRUE;
-    a->IntrIrp = irp;
-    a->IntrIrpRef = 1;
-    InterlockedIncrement(&a->PendingIrps);
     NdisReleaseSpinLock(&a->RxLock);
 
     NdisZeroMemory(&a->IntrUrb, sizeof(a->IntrUrb));
@@ -2008,6 +2005,14 @@ static VOID R8153SubmitIntr(PR8153_ADAPTER a) {
 
     NdisAcquireSpinLock(&a->RxLock);
     a->IntrSubmitting = FALSE;
+    if (!a->Running) {
+        NdisReleaseSpinLock(&a->RxLock);
+        IoFreeIrp(irp);
+        return;
+    }
+    a->IntrIrp = irp;
+    a->IntrIrpRef = 1;
+    InterlockedIncrement(&a->PendingIrps);
     NdisReleaseSpinLock(&a->RxLock);
 
     IoCallDriver(a->NextDevice, irp);
@@ -2021,6 +2026,7 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
     NTSTATUS status = Irp->IoStatus.Status;
     USBD_STATUS urbSt = a->RxUrb.Hdr.Status;
     ULONG totalBytes = a->RxUrb.TransferBufferLength;
+    if (totalBytes > R8153_RX_BUF_SIZE) totalBytes = R8153_RX_BUF_SIZE;
     BOOLEAN syncDone = !Irp->PendingReturned;
     BOOLEAN resubmit, needReset;
     LONG ref;
@@ -2132,9 +2138,6 @@ static VOID R8153SubmitRx(PR8153_ADAPTER a) {
         return;
     }
     a->RxSubmitting = TRUE;
-    a->RxIrp = irp;
-    a->RxIrpRef = 1;
-    InterlockedIncrement(&a->PendingIrps);
     NdisReleaseSpinLock(&a->RxLock);
 
     NdisZeroMemory(&a->RxUrb, sizeof(a->RxUrb));
@@ -2153,6 +2156,14 @@ static VOID R8153SubmitRx(PR8153_ADAPTER a) {
 
     NdisAcquireSpinLock(&a->RxLock);
     a->RxSubmitting = FALSE;
+    if (!a->Running) {
+        NdisReleaseSpinLock(&a->RxLock);
+        IoFreeIrp(irp);
+        return;
+    }
+    a->RxIrp = irp;
+    a->RxIrpRef = 1;
+    InterlockedIncrement(&a->PendingIrps);
     NdisReleaseSpinLock(&a->RxLock);
 
     IoCallDriver(a->NextDevice, irp);
@@ -2296,6 +2307,13 @@ static VOID R8153PumpTx(PR8153_ADAPTER a) {
         hdr->Opts1 = TX_FS | TX_LS | (totalLen & TX_LEN_MAX);
         hdr->Opts2 = 0;
         xferLen = sizeof(RTL8153_TX_DESC) + totalLen;
+        /* Avoid hanging RTL8153 Bulk-OUT when transfer is an exact multiple of BulkOutMaxPacket */
+        if (a->BulkOutMaxPacket > 0u &&
+            (xferLen % a->BulkOutMaxPacket) == 0u &&
+            xferLen + 4u <= R8153_TX_BUF_SIZE) {
+            NdisZeroMemory(slot->Buf + xferLen, 4u);
+            xferLen += 4u;
+        }
 
         slot->Adapter = a;
         slot->Packet = pkt;
@@ -2464,7 +2482,7 @@ static NDIS_STATUS NTAPI R8153QueryInfo(
     case OID_802_3_RCV_ERROR_ALIGNMENT:
     case OID_802_3_XMIT_ONE_COLLISION:
     case OID_802_3_XMIT_MORE_COLLISIONS: v = 0; break;
-    default: return NDIS_STATUS_NOT_SUPPORTED;
+    default: *Written = 0; *Needed = 0; return NDIS_STATUS_NOT_SUPPORTED;
     }
 
     if (BufLen < len) { *Needed = len; *Written = 0; return NDIS_STATUS_BUFFER_TOO_SHORT; }

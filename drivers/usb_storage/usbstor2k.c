@@ -1133,6 +1133,10 @@ static VOID Stor2kProbeAndCreatePdos(PUSBSTO2K_FDO_EXT fdo) {
     UCHAR lun;
     ULONG fixedFlag = 0;
 
+    if (fdo->NumLunPdos > 0u) {
+        return; /* PDOs already created; avoid duplicating on Stop->Start rebalance */
+    }
+
     if (Stor2kReadServiceDword(L"BootFixedDisk", &fixedFlag)) {
         fdo->BootFixedDisk = fixedFlag ? TRUE : FALSE;
     } else {
@@ -1207,6 +1211,10 @@ static VOID Stor2kProbeAndCreatePdos(PUSBSTO2K_FDO_EXT fdo) {
         pdoObj->Flags |= DO_DIRECT_IO;
         if (fdo->Self->Flags & DO_POWER_PAGABLE) {
             pdoObj->Flags |= DO_POWER_PAGABLE;
+        }
+        if (fdo->NumLunPdos >= USBSTO2K_MAX_LUNS) {
+            IoDeleteDevice(pdoObj);
+            break;
         }
         pdoObj->Flags &= ~DO_DEVICE_INITIALIZING;
         fdo->LunPdos[fdo->NumLunPdos++] = pdoObj;
@@ -1345,6 +1353,15 @@ static NTSTATUS Stor2kPdoPnp(PDEVICE_OBJECT Pdo, PIRP Irp) {
     case IRP_MN_REMOVE_DEVICE:
         pdo->Started = FALSE;
         if (!pdo->Present) {
+            if (fdo) {
+                ULONG idx;
+                for (idx = 0; idx < fdo->NumLunPdos; idx++) {
+                    if (fdo->LunPdos[idx] == Pdo) {
+                        fdo->LunPdos[idx] = NULL;
+                        break;
+                    }
+                }
+            }
             W98CompleteIrp(Irp, STATUS_SUCCESS, 0);
             IoDeleteDevice(Pdo);
             return STATUS_SUCCESS;
@@ -1521,18 +1538,24 @@ static NTSTATUS Stor2kPdoDeviceControl(PDEVICE_OBJECT Pdo, PIRP Irp) {
         if (q->PropertyId == StorageDeviceProperty) {
             UCHAR tmp[128];
             PSTORAGE_DEVICE_DESCRIPTOR dd = (PSTORAGE_DEVICE_DESCRIPTOR)tmp;
-            ULONG pos, venOff, prodOff, revOff, copyLen;
+            ULONG pos, venOff, venEnd, prodOff, prodEnd, revOff, revEnd, copyLen, rawStart;
             if (!sysBuf || outLen < sizeof(STORAGE_DESCRIPTOR_HEADER)) {
                 return W98CompleteIrp(Irp, STATUS_BUFFER_TOO_SMALL, 0);
             }
             RtlZeroMemory(tmp, sizeof(tmp));
-            pos = FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties);
+            rawStart = FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties);
+            pos = sizeof(STORAGE_DEVICE_DESCRIPTOR);
             venOff = pos;
             pos = AppendAsciiTrimmed((char *)tmp, pos, sizeof(tmp), pdo->Info.inq.vendor, 8);
+            venEnd = pos;
             prodOff = pos;
             pos = AppendAsciiTrimmed((char *)tmp, pos, sizeof(tmp), pdo->Info.inq.product, 16);
+            prodEnd = pos;
             revOff = pos;
             pos = AppendAsciiTrimmed((char *)tmp, pos, sizeof(tmp), pdo->Info.inq.rev, 4);
+            revEnd = pos;
+
+            copyLen = (outLen < pos) ? outLen : pos;
 
             dd->Version               = sizeof(STORAGE_DEVICE_DESCRIPTOR);
             dd->Size                  = pos;
@@ -1540,14 +1563,14 @@ static NTSTATUS Stor2kPdoDeviceControl(PDEVICE_OBJECT Pdo, PIRP Irp) {
             dd->DeviceTypeModifier    = 0;
             dd->RemovableMedia        = pdo->EffectiveRemovable;
             dd->CommandQueueing       = FALSE;
-            dd->VendorIdOffset        = venOff;
-            dd->ProductIdOffset       = prodOff;
-            dd->ProductRevisionOffset = revOff;
+            /* Only expose string offsets whose entire NUL-terminated string fits in caller buffer */
+            dd->VendorIdOffset        = (copyLen >= venEnd)  ? venOff  : 0u;
+            dd->ProductIdOffset       = (copyLen >= prodEnd) ? prodOff : 0u;
+            dd->ProductRevisionOffset = (copyLen >= revEnd)  ? revOff  : 0u;
             dd->SerialNumberOffset    = 0;
             dd->BusType               = BusTypeUsb;
-            dd->RawPropertiesLength   = pos - FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties);
+            dd->RawPropertiesLength   = (copyLen > rawStart) ? (copyLen - rawStart) : 0u;
 
-            copyLen = (outLen < pos) ? outLen : pos;
             RtlCopyMemory(sysBuf, tmp, copyLen);
             return W98CompleteIrp(Irp, STATUS_SUCCESS, copyLen);
         }

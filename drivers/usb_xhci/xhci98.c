@@ -190,7 +190,7 @@ typedef struct _XHCI_FDO_EXT {
 /* ---- Win98-safe helpers (zero CRT/XP imports) --------------------------- */
 
 static PVOID W98GetMdlVa(PMDL Mdl) {
-    if (!Mdl) return NULL;
+    if (!Mdl || Mdl->Next != NULL) return NULL;
     if (Mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) {
         return Mdl->MappedSystemVa;
     }
@@ -202,8 +202,9 @@ static PVOID W98GetMdlVa(PMDL Mdl) {
 }
 
 static PVOID W98GetUrbBuffer(PVOID TransferBuffer, PMDL TransferBufferMDL) {
-    if (TransferBuffer) return TransferBuffer;
+    /* Prefer locked TransferBufferMDL over TransferBuffer to avoid wrong-process VA translation */
     if (TransferBufferMDL) return W98GetMdlVa(TransferBufferMDL);
+    if (TransferBuffer) return TransferBuffer;
     return NULL;
 }
 
@@ -501,15 +502,25 @@ static VOID NTAPI XhciCancelIrp(PDEVICE_OBJECT DevObj, PIRP Irp) {
 /* ---- ISR, Event DPC, Hot-Plug Timer & Work Item ------------------------- */
 
 static VOID XhciQueueHotplugWork(PXHCI_FDO_EXT ext) {
-    if (ext->Stopping || !ext->Started || !ext->Takeover) return;
-    if (InterlockedExchange(&ext->HotplugQueued, 1) == 0) {
+    KIRQL oldIrql;
+    BOOLEAN doQueue = FALSE;
+
+    KeAcquireSpinLock(&ext->Lock, &oldIrql);
+    if (!ext->Stopping && ext->Started && ext->Takeover && ext->HotplugQueued == 0) {
+        ext->HotplugQueued = 1;
         KeClearEvent(&ext->HotplugIdleEvent);
+        doQueue = TRUE;
+    }
+    KeReleaseSpinLock(&ext->Lock, oldIrql);
+
+    if (doQueue) {
         ExQueueWorkItem(&ext->HotplugWork, DelayedWorkQueue);
     }
 }
 
 static VOID NTAPI XhciHotplugWorkRoutine(PVOID Context) {
     PXHCI_FDO_EXT ext = (PXHCI_FDO_EXT)Context;
+    KIRQL oldIrql;
     int changes = 0;
 
     if (!ext->Stopping && ext->Started && ext->Takeover) {
@@ -527,8 +538,10 @@ static VOID NTAPI XhciHotplugWorkRoutine(PVOID Context) {
         KeReleaseMutex(&ext->EnumMutex, FALSE);
     }
 
-    InterlockedExchange(&ext->HotplugQueued, 0);
+    KeAcquireSpinLock(&ext->Lock, &oldIrql);
+    ext->HotplugQueued = 0;
     KeSetEvent(&ext->HotplugIdleEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&ext->Lock, oldIrql);
 }
 
 static VOID NTAPI XhciHotplugTimerDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2) {
@@ -1038,9 +1051,11 @@ static NTSTATUS XhciParseAndFillInterface(
                     if (pi->MaximumTransferSize == 0 || pi->MaximumTransferSize > 65536u) {
                         pi->MaximumTransferSize = 65536u;
                     }
+                    (*epCount)++;
+                    pipeIdx++;
+                } else {
+                    pObj->Active = FALSE;
                 }
-                (*epCount)++;
-                pipeIdx++;
             }
         }
         off += blen;
@@ -1303,8 +1318,13 @@ static VOID NTAPI XhciPipeResetWorkRoutine(PVOID Context) {
                            (rc == XHCI_ERR_NO_DEV) ? STATUS_DEVICE_NOT_CONNECTED :
                            STATUS_UNSUCCESSFUL, 0);
     W98Free(w);
-    if (InterlockedDecrement(&fdo->PendingPipeResetWork) == 0) {
-        KeSetEvent(&fdo->PipeResetDoneEvent, IO_NO_INCREMENT, FALSE);
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&fdo->Lock, &oldIrql);
+        if (--fdo->PendingPipeResetWork == 0) {
+            KeSetEvent(&fdo->PipeResetDoneEvent, IO_NO_INCREMENT, FALSE);
+        }
+        KeReleaseSpinLock(&fdo->Lock, oldIrql);
     }
 }
 
@@ -1368,10 +1388,6 @@ static NTSTATUS XhciHandleUrb(PXHCI_PDO_EXT pdo, PIRP Irp, PURB urb) {
     case URB_FUNCTION_GET_DESCRIPTOR_FROM_ENDPOINT: {
         struct _URB_CONTROL_DESCRIPTOR_REQUEST *r = &urb->UrbControlDescriptorRequest;
         buf = W98GetUrbBuffer(r->TransferBuffer, r->TransferBufferMDL);
-        if (r->TransferBufferLength > 0 && !buf) {
-            urb->UrbHeader.Status = USBD_STATUS_INVALID_PARAMETER;
-            return W98CompleteIrp(Irp, STATUS_INVALID_PARAMETER, 0);
-        }
         if (r->TransferBufferLength > 0 && !buf) {
             urb->UrbHeader.Status = USBD_STATUS_INVALID_PARAMETER;
             return W98CompleteIrp(Irp, STATUS_INVALID_PARAMETER, 0);
@@ -1499,8 +1515,9 @@ static NTSTATUS XhciHandleUrb(PXHCI_PDO_EXT pdo, PIRP Irp, PURB urb) {
             return W98CompleteIrp(Irp, STATUS_INVALID_PARAMETER, 0);
         }
 
+        /* Preserve recipient bits [1:0] (inbox hidusb.sys may set reserved bits) */
         setup.bmRequestType = (UCHAR)((isIn ? 0x80u : 0x00u) | typeBits | recip |
-                                      (r->RequestTypeReservedBits & 0x1Fu));
+                                      (r->RequestTypeReservedBits & 0x1Cu));
         setup.bRequest      = r->Request;
         setup.wValue        = r->Value;
         setup.wIndex        = r->Index;
@@ -1587,8 +1604,13 @@ static NTSTATUS XhciHandleUrb(PXHCI_PDO_EXT pdo, PIRP Irp, PURB urb) {
             w->Dci    = pipe->Dci;
             w->EpAddr = pipe->EndpointAddress;
             ExInitializeWorkItem(&w->WorkItem, XhciPipeResetWorkRoutine, w);
-            if (InterlockedIncrement(&fdo->PendingPipeResetWork) == 1) {
-                KeClearEvent(&fdo->PipeResetDoneEvent);
+            {
+                KIRQL oldIrql;
+                KeAcquireSpinLock(&fdo->Lock, &oldIrql);
+                if (++fdo->PendingPipeResetWork == 1) {
+                    KeClearEvent(&fdo->PipeResetDoneEvent);
+                }
+                KeReleaseSpinLock(&fdo->Lock, oldIrql);
             }
             IoMarkIrpPending(Irp);
             ExQueueWorkItem(&w->WorkItem, DelayedWorkQueue);

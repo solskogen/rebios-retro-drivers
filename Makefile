@@ -48,10 +48,10 @@ CFLAGS_DRV := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
 CFLAGS_DRV2K := $(CFLAGS_DRV) -DWIN2K
 
 # Strict freestanding AMD64 kernel flags: -mno-red-zone, no MMX/x87 (keep SSE for mingw intrin-impl.h)
+# Keep x64 unwind tables (.pdata/.xdata) enabled so kernel SEH unwinding works on XP x64.
 CFLAGS_DRVXP64 := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                   -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
                   -mno-red-zone -mno-mmx -mno-80387 \
-                  -fno-asynchronous-unwind-tables \
                   -D_AMD64_=1 -D_WIN64 -DWIN2K -DWINXP64 $(DDK_INC64)
 
 # Shared PE32 kernel link flags (pe_fixup.py normalizes OS/Subsys, flags, checksum)

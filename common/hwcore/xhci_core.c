@@ -1017,12 +1017,18 @@ uint32_t xhci_handle_events(xhci_ctrl_t *hc) {
     }
 
     while (count < XHCI_EVT_TRBS) {
-        xhci_trb_t evt = hc->evt_ring[hc->evt_deq];
-        uint8_t cycle  = (uint8_t)(evt.ctrl & TRB_CYCLE);
+        volatile xhci_trb_t *evtp = &hc->evt_ring[hc->evt_deq];
+        uint32_t ctrl = evtp->ctrl;
+        uint8_t cycle = (uint8_t)(ctrl & TRB_CYCLE);
+        xhci_trb_t evt;
         uint32_t type;
 
         if (cycle != hc->evt_ccs) break;
         osal_mb();
+        evt.param_lo = evtp->param_lo;
+        evt.param_hi = evtp->param_hi;
+        evt.status   = evtp->status;
+        evt.ctrl     = ctrl;
 
         type = TRB_GET_TYPE(evt.ctrl);
         hc->evt_deq++;
@@ -1089,6 +1095,20 @@ static void enqueue_td_list(xhci_ep_t *ep, xhci_td_t *td) {
     }
 }
 
+/* Validate that every 4KB page of (buf, len) has a non-zero physical address */
+static int validate_buf_phys(const void *buf, uint32_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    uint32_t rem = len;
+    while (rem > 0) {
+        uint32_t chunk = 4096u - (uint32_t)((uintptr_t)p & 0xFFFu);
+        if (chunk > rem) chunk = rem;
+        if (osal_virt_to_phys(p) == 0u) return 0;
+        p += chunk;
+        rem -= chunk;
+    }
+    return 1;
+}
+
 /* Count how many 4KB-page-split TRBs a buffer of length len requires */
 static uint32_t count_buf_trbs(const void *buf, uint32_t len) {
     uint32_t n = 0;
@@ -1153,7 +1173,7 @@ int xhci_submit_control(xhci_ctrl_t *hc, uint8_t slot_id,
     if (!ep->ring || !ep->configured) return XHCI_ERR_PARAM;
     if (ep->halted) return XHCI_ERR_STALL;
 
-    if (len > 0 && !data) return XHCI_ERR_PARAM;
+    if (len > 0 && (!data || !validate_buf_phys(data, len))) return XHCI_ERR_PARAM;
     data_trbs  = count_buf_trbs(data, len);
     total_trbs = 2u + data_trbs; /* Setup + Data(s) + Status */
 
@@ -1275,7 +1295,7 @@ int xhci_submit_transfer(xhci_ctrl_t *hc, uint8_t slot_id, uint8_t dci,
     ep = &dev->eps[dci - 1u];
     if (!ep->ring || !ep->configured) return XHCI_ERR_PARAM;
     if (ep->halted) return XHCI_ERR_STALL;
-    if (len > 0 && !data) return XHCI_ERR_PARAM;
+    if (len > 0 && (!data || !validate_buf_phys(data, len))) return XHCI_ERR_PARAM;
 
     ntrbs = (len == 0) ? 1u : count_buf_trbs(data, len);
     if (ring_free_trbs(ep->enq, ep->deq) < ntrbs) {

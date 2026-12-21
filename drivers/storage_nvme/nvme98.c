@@ -72,9 +72,11 @@ typedef struct _NVME_DEV_EXT {
     /* Tagged I/O slot table (slot i <-> NVMe CID i+1) */
     PSCSI_REQUEST_BLOCK SlotSrb[NVME_PORT_SLOTS];
     USHORT              SlotTicks[NVME_PORT_SLOTS];
+    BOOLEAN             SlotUntagged[NVME_PORT_SLOTS];
     ULONG               MaxSlots;
     ULONG               InFlightCount;
     ULONG               NextSlotHint;
+    BOOLEAN             UntaggedActive;
     BOOLEAN             WatchdogArmed;
 
     /* Chunked 4 KiB bounce fallback for rare non-aligned / >MDTS SRBs */
@@ -117,13 +119,23 @@ static ULONG NvmeFillSense(PNVME_DEV_EXT e, PVOID buf, ULONG bufLen) {
     return n;
 }
 
+static BOOLEAN NvmeIsTaggedSrb(PSCSI_REQUEST_BLOCK Srb) {
+#ifdef WIN2K
+    return (Srb->QueueTag != SP_UNTAGGED &&
+            (Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) != 0u) ? TRUE : FALSE;
+#else
+    UNREFERENCED_PARAMETER(Srb);
+    return FALSE;
+#endif
+}
+
 static VOID NvmeSignalNext(PVOID HwDeviceExtension, PNVME_DEV_EXT e) {
     if (e->BounceMode) return;
 #ifdef WIN2K
-    if (e->InFlightCount < e->MaxSlots) {
+    if (!e->UntaggedActive && e->InFlightCount < e->MaxSlots) {
         ScsiPortNotification(NextLuRequest, HwDeviceExtension, 0u, 0u, 0u);
-        ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
     }
+    ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
 #else
     if (e->InFlightCount == 0u) {
         ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
@@ -291,9 +303,11 @@ static VOID NvmeClearAllSlots(PNVME_DEV_EXT e) {
     for (i = 0u; i < NVME_PORT_SLOTS; i++) {
         e->SlotSrb[i] = NULL;
         e->SlotTicks[i] = 0u;
+        e->SlotUntagged[i] = FALSE;
     }
     e->InFlightCount = 0u;
     e->NextSlotHint = 0u;
+    e->UntaggedActive = FALSE;
     e->WatchdogArmed = FALSE;
     e->BounceSrb = NULL;
     e->BounceMode = FALSE;
@@ -311,6 +325,10 @@ static BOOLEAN NvmeDrainCompletions(PVOID HwDeviceExtension, PNVME_DEV_EXT e) {
             PSCSI_REQUEST_BLOCK srb = e->SlotSrb[slot];
             e->SlotSrb[slot] = NULL;
             e->SlotTicks[slot] = 0u;
+            if (e->SlotUntagged[slot]) {
+                e->SlotUntagged[slot] = FALSE;
+                e->UntaggedActive = FALSE;
+            }
             if (e->InFlightCount > 0u) e->InFlightCount--;
 
             if (st == NVME_OK) {
@@ -446,9 +464,11 @@ static VOID NTAPI NvmeWatchdog(PVOID HwDeviceExtension) {
                 stuck[nStuck++] = e->SlotSrb[i];
                 e->SlotSrb[i] = NULL;
                 e->SlotTicks[i] = 0u;
+                e->SlotUntagged[i] = FALSE;
             }
         }
         e->InFlightCount = 0u;
+        e->UntaggedActive = FALSE;
         (void)nvme_init(&e->Dev, 1);
         for (i = 0u; i < nStuck; i++) {
             NvmeSetSense(e, SENSE_HARDWARE_ERROR, ASC_NO_ASC, 0u);
@@ -648,10 +668,16 @@ static BOOLEAN NvmeHandleReadWrite(
         return TRUE;
     }
 
-    totalBytes = blocks << e->Dev.lba_shift;
-    if (Srb->DataTransferLength < totalBytes) {
+    if (blocks > 65536u || ((ULONGLONG)blocks << e->Dev.lba_shift) > (ULONGLONG)Srb->DataTransferLength) {
         NvmeSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0u);
         NvmeCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_DATA_OVERRUN);
+        return TRUE;
+    }
+    totalBytes = blocks << e->Dev.lba_shift;
+
+    if (!NvmeIsTaggedSrb(Srb) && e->UntaggedActive) {
+        Srb->SrbStatus = SRB_STATUS_BUSY;
+        ScsiPortNotification(RequestComplete, HwDeviceExtension, Srb);
         return TRUE;
     }
 
@@ -669,6 +695,12 @@ static BOOLEAN NvmeHandleReadWrite(
         if (rc == NVME_OK) {
             e->SlotSrb[slot] = Srb;
             e->SlotTicks[slot] = 0u;
+            if (!NvmeIsTaggedSrb(Srb)) {
+                e->SlotUntagged[slot] = TRUE;
+                e->UntaggedActive = TRUE;
+            } else {
+                e->SlotUntagged[slot] = FALSE;
+            }
             e->InFlightCount++;
             NvmeEnsureWatchdog(HwDeviceExtension, e);
             NvmeSignalNext(HwDeviceExtension, e);
@@ -695,6 +727,7 @@ static BOOLEAN NvmeHandleReadWrite(
     e->BounceLba = lba;
     e->BounceTotalBlocks = blocks;
     e->BounceDoneBlocks = 0u;
+    e->WatchdogArmed = FALSE; /* RequestTimerCall replaces any pending NvmeWatchdog */
     ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeBounceTimer, NVME_BOUNCE_TICK_US);
     return TRUE;
 }
@@ -742,12 +775,13 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI) {
         if (Srb->Function == SRB_FUNCTION_FLUSH || Srb->Function == SRB_FUNCTION_SHUTDOWN) {
             NvmeWaitInFlight(HwDeviceExtension, e);
-            if (e->Dev.ready) {
+            if (e->Dev.ready && e->InFlightCount == 0u) {
                 (void)nvme_flush_sync(&e->Dev);
             }
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else if (Srb->Function == SRB_FUNCTION_RESET_DEVICE ||
                    Srb->Function == SRB_FUNCTION_RESET_LOGICAL_UNIT) {
+            NvmeWaitInFlight(HwDeviceExtension, e);
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
             Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
@@ -760,7 +794,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     if (Srb->PathId != 0 || Srb->TargetId != 0 || Srb->Lun != 0) {
         Srb->SrbStatus = SRB_STATUS_SELECTION_TIMEOUT;
         ScsiPortNotification(RequestComplete, HwDeviceExtension, Srb);
-        NvmeSignalNext(HwDeviceExtension, e);
+        ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
         return TRUE;
     }
 
@@ -889,6 +923,13 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     case SCSIOP_SYNCHRONIZE_CACHE: {
         LONG slot;
         if (!e->Dev.ready) break;
+        /* Drain prior in-flight writes first so NVMe FLUSH acts as a strict barrier
+         * and keep UntaggedActive set until flush completes (scsiport untagged contract). */
+        if (e->InFlightCount > 0u || e->UntaggedActive) {
+            Srb->SrbStatus = SRB_STATUS_BUSY;
+            ScsiPortNotification(RequestComplete, HwDeviceExtension, Srb);
+            return TRUE;
+        }
         slot = NvmeAllocSlot(e);
         if (slot < 0) {
             Srb->SrbStatus = SRB_STATUS_BUSY;
@@ -898,11 +939,15 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         if (nvme_submit_flush_slot(&e->Dev, (uint16_t)slot) == NVME_OK) {
             e->SlotSrb[slot] = Srb;
             e->SlotTicks[slot] = 0u;
+            e->SlotUntagged[slot] = TRUE;
+            e->UntaggedActive = TRUE;
             e->InFlightCount++;
             NvmeEnsureWatchdog(HwDeviceExtension, e);
-            NvmeSignalNext(HwDeviceExtension, e);
+            ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
             return TRUE;
         }
+        NvmeSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
+        status = SRB_STATUS_ERROR;
         break;
     }
 
@@ -963,9 +1008,12 @@ static SCSI_ADAPTER_CONTROL_STATUS NTAPI NvmeAdapterControl(
         return ScsiAdapterControlSuccess;
     }
     case ScsiStopAdapter:
+        ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
         NvmeWaitInFlight(HwDeviceExtension, e);
         if (e->Dev.ready) {
-            (void)nvme_flush_sync(&e->Dev);
+            if (e->InFlightCount == 0u) {
+                (void)nvme_flush_sync(&e->Dev);
+            }
             nvme_shutdown(&e->Dev);
         }
         NvmeClearAllSlots(e);

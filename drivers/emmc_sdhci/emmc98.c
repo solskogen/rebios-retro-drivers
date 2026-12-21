@@ -638,6 +638,8 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                    Srb->Function == SRB_FUNCTION_RESET_LOGICAL_UNIT) {
             EmmcResetControllerState(e);
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        } else if (Srb->Function == SRB_FUNCTION_ABORT_COMMAND) {
+            Srb->SrbStatus = SRB_STATUS_ABORT_FAILED;
         } else {
             Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         }
@@ -681,7 +683,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             break;
         }
         if (Srb->DataBuffer && Srb->DataTransferLength > 0) {
-            ULONG n = Srb->DataTransferLength < sizeof(inq) ? Srb->DataTransferLength : sizeof(inq);
+            ULONG n = Srb->DataTransferLength < sizeof(inqEmmc) ? Srb->DataTransferLength : sizeof(inqEmmc);
             ScsiPortMoveMemory(Srb->DataBuffer, (PVOID)inq, n);
             Srb->DataTransferLength = n;
         }
@@ -825,6 +827,7 @@ static SCSI_ADAPTER_CONTROL_STATUS NTAPI EmmcAdapterControl(
         return ScsiAdapterControlSuccess;
     }
     case ScsiStopAdapter:
+        ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
         sdhci_abort_async(&e->Host);
         if (e->Host.card_ready) {
             (void)sdhci_flush_cache(&e->Host);

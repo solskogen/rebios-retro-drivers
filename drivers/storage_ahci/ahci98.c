@@ -388,6 +388,8 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         } else if (Srb->Function == SRB_FUNCTION_RESET_DEVICE ||
                    Srb->Function == SRB_FUNCTION_RESET_LOGICAL_UNIT) {
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        } else if (Srb->Function == SRB_FUNCTION_ABORT_COMMAND) {
+            Srb->SrbStatus = SRB_STATUS_ABORT_FAILED;
         } else {
             Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         }
@@ -473,6 +475,8 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             ScsiPortNotification(RequestTimerCall, HwDeviceExtension, AhciWatchdog, AHCI_WD_PERIOD_US);
             return TRUE;
         }
+        AhciSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
+        status = SRB_STATUS_ERROR;
         break;
 
     case SCSIOP_READ:
@@ -541,6 +545,7 @@ static SCSI_ADAPTER_CONTROL_STATUS NTAPI AhciAdapterControl(
     }
     case ScsiStopAdapter: {
         uint8_t p;
+        ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
         for (p = 0u; p < AHCI_MAX_PORTS; p++) {
             if (e->Hba.ports[p].present) {
                 (void)ahci_flush_sync(&e->Hba, p);

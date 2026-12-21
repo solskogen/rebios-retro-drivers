@@ -644,6 +644,9 @@ static __inline int igfx_z_pass(
     if (!zb || !zb->pvBits || !st->rs[R_RS_ZENABLE]) {
         return 1;
     }
+    if (x >= zb->width || y >= zb->height) {
+        return 1;
+    }
     row = zb->pvBits + (uint64_t)y * (uint64_t)zb->pitch;
     if (zb->bpp == 16U) {
         incoming = z24 >> 8;

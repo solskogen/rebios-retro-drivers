@@ -455,7 +455,7 @@ int ahci_handle_irq(ahci_hba_t *h, int *completed_out, uint8_t *port_out, int *s
                 *status_out = ((pis & AHCI_PxIS_ERR_MASK) || (tfd & AHCI_PxTFD_ERR))
                               ? AHCI_ERR_IO : AHCI_OK;
             }
-            serviced = 1;
+            /* Note: do NOT set serviced=1 when GHC.IS==0, so shared PCI INTx is not stolen. */
         }
     }
 

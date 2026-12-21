@@ -16,7 +16,6 @@ CFLAGS_DDK2K_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
 CFLAGS_DDKXP64_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                       -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
                       -mno-red-zone -mno-mmx -mno-80387 \
-                      -fno-asynchronous-unwind-tables \
                       -D_AMD64_=1 -D_WIN64 -DWIN2K -DWINXP64 \
                       -Idrivers/display_igfx2k/inc
 

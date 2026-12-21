@@ -1661,7 +1661,7 @@ static NDIS_STATUS NTAPI R8168QueryInformation(
     case OID_802_3_RCV_ERROR_ALIGNMENT:
     case OID_802_3_XMIT_ONE_COLLISION:
     case OID_802_3_XMIT_MORE_COLLISIONS: v = 0; break;
-    default: return NDIS_STATUS_NOT_SUPPORTED;
+    default: *Written = 0; *Needed = 0; return NDIS_STATUS_NOT_SUPPORTED;
     }
 
     if (BufLen < len) { *Needed = len; *Written = 0; return NDIS_STATUS_BUFFER_TOO_SHORT; }

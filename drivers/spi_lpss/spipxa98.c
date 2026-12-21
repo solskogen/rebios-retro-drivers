@@ -275,6 +275,7 @@ static NTSTATUS NTAPI SpiPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
         if (NT_SUCCESS(status)) {
             PCM_RESOURCE_LIST res = sp->Parameters.StartDevice.AllocatedResourcesTranslated;
             if (!res) res = sp->Parameters.StartDevice.AllocatedResources;
+            KeWaitForSingleObject(&ext->Lock, Executive, KernelMode, FALSE, NULL);
             if (res && res->Count > 0) {
                 ULONG i;
                 PCM_PARTIAL_RESOURCE_LIST list = &res->List[0].PartialResourceList;
@@ -289,9 +290,17 @@ static NTSTATUS NTAPI SpiPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
             }
             ext->AllowTransfers = W98ReadDriverFlag(ext->Pdo, L"AllowWrites");
             if (ext->MmioBase) {
-                (void)SpiHwInit(ext);
-                ext->Started = TRUE;
+                NTSTATUS hwSt = SpiHwInit(ext);
+                if (NT_SUCCESS(hwSt)) {
+                    ext->Started = TRUE;
+                } else {
+                    MmUnmapIoSpace(ext->MmioBase, ext->MmioLength);
+                    ext->MmioBase = NULL;
+                    ext->MmioLength = 0u;
+                    status = hwSt;
+                }
             }
+            KeReleaseMutex(&ext->Lock, FALSE);
         }
         return W98CompleteIrp(Irp, status, 0);
 

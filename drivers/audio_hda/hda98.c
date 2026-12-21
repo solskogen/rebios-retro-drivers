@@ -1785,6 +1785,9 @@ static NTSTATUS NTAPI Topo_PropertyVolume(PPCPROPERTY_REQUEST PropertyRequest) {
             PropertyRequest->ValueSize = totalSize;
             return STATUS_BUFFER_OVERFLOW;
         }
+        if (!PropertyRequest->Value) {
+            return STATUS_INVALID_PARAMETER;
+        }
         if (PropertyRequest->ValueSize >= totalSize) {
             PKSPROPERTY_DESCRIPTION desc = (PKSPROPERTY_DESCRIPTION)PropertyRequest->Value;
             PKSPROPERTY_MEMBERSHEADER hdr = (PKSPROPERTY_MEMBERSHEADER)(desc + 1);
@@ -1834,6 +1837,10 @@ static NTSTATUS NTAPI Topo_PropertyVolume(PPCPROPERTY_REQUEST PropertyRequest) {
     }
 
     /* GET / SET volume level (1/65536 dB) */
+    if (PropertyRequest->ValueSize == 0) {
+        PropertyRequest->ValueSize = sizeof(LONG);
+        return STATUS_BUFFER_OVERFLOW;
+    }
     if (PropertyRequest->ValueSize < sizeof(LONG) || !PropertyRequest->Value)
         return STATUS_BUFFER_TOO_SMALL;
 
@@ -1843,6 +1850,11 @@ static NTSTATUS NTAPI Topo_PropertyVolume(PPCPROPERTY_REQUEST PropertyRequest) {
 
         if (PropertyRequest->InstanceSize >= sizeof(LONG) && PropertyRequest->Instance) {
             channel = *(PLONG)PropertyRequest->Instance;
+        }
+        /* Stereo topology (channels 0, 1, or -1 for master/all); reject out-of-range
+         * channels so wdmaud.sys / AudioSrv channel probing terminates cleanly at 2. */
+        if (channel < -1 || channel >= 2) {
+            return STATUS_INVALID_PARAMETER;
         }
 
         if (PropertyRequest->Verb & KSPROPERTY_TYPE_GET) {
@@ -1890,6 +1902,9 @@ static NTSTATUS NTAPI Topo_PropertyMute(PPCPROPERTY_REQUEST PropertyRequest) {
             PropertyRequest->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
             return STATUS_BUFFER_OVERFLOW;
         }
+        if (!PropertyRequest->Value) {
+            return STATUS_INVALID_PARAMETER;
+        }
         if (PropertyRequest->ValueSize >= sizeof(KSPROPERTY_DESCRIPTION)) {
             PKSPROPERTY_DESCRIPTION desc = (PKSPROPERTY_DESCRIPTION)PropertyRequest->Value;
             RtlZeroMemory(desc, sizeof(*desc));
@@ -1910,8 +1925,19 @@ static NTSTATUS NTAPI Topo_PropertyMute(PPCPROPERTY_REQUEST PropertyRequest) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
+    if (PropertyRequest->ValueSize == 0) {
+        PropertyRequest->ValueSize = sizeof(LONG);
+        return STATUS_BUFFER_OVERFLOW;
+    }
     if (PropertyRequest->ValueSize < sizeof(LONG) || !PropertyRequest->Value)
         return STATUS_BUFFER_TOO_SMALL;
+
+    if (PropertyRequest->InstanceSize >= sizeof(LONG) && PropertyRequest->Instance) {
+        LONG channel = *(PLONG)PropertyRequest->Instance;
+        if (channel < -1 || channel >= 2) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
 
     if (PropertyRequest->Verb & KSPROPERTY_TYPE_GET) {
         PLONG val = (PLONG)PropertyRequest->Value;
