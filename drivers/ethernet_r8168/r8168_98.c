@@ -183,7 +183,8 @@ _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxCompleteHandler) == 
 #define INT_TER                 0x0008u
 #define INT_RXOVERFLOW          0x0010u
 #define INT_LINKCHG             0x0020u
-#define RTL_INTR_EVENTS         (INT_ROK | INT_RER | INT_TOK | INT_TER | INT_LINKCHG)
+#define INT_RXFIFOOVER          0x0040u
+#define RTL_INTR_EVENTS         (INT_ROK | INT_RER | INT_TOK | INT_TER | INT_RXOVERFLOW | INT_LINKCHG | INT_RXFIFOOVER)
 
 /* RxConfig bits */
 #define RCR_ACCEPT_ALLPHYS      0x00000001u
@@ -244,10 +245,21 @@ _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxCompleteHandler) == 
 #define DESC_LS                 0x10000000u
 #define RX_RES                  (1u << 21)
 
-#define NUM_TX_DESC             16
+#ifdef WIN2K
+#define NUM_TX_CHUNKS           4
+#define TX_CHUNK_DESCS          16
+#define NUM_TX_DESC             (NUM_TX_CHUNKS * TX_CHUNK_DESCS) /* 64 TX descriptors (4 x 32 KiB) */
+#define NUM_RX_CHUNKS           8
+#define RX_CHUNK_DESCS          16
+#define NUM_RX_DESC             (NUM_RX_CHUNKS * RX_CHUNK_DESCS) /* 128 RX descriptors (8 x 32 KiB) */
+#else
+#define NUM_TX_CHUNKS           1
+#define TX_CHUNK_DESCS          16
+#define NUM_TX_DESC             (NUM_TX_CHUNKS * TX_CHUNK_DESCS) /* 16 TX descriptors (1 x 32 KiB) */
 #define NUM_RX_CHUNKS           2
 #define RX_CHUNK_DESCS          16
-#define NUM_RX_DESC             (NUM_RX_CHUNKS * RX_CHUNK_DESCS)
+#define NUM_RX_DESC             (NUM_RX_CHUNKS * RX_CHUNK_DESCS) /* 32 RX descriptors (2 x 32 KiB) */
+#endif
 #define PKT_BUF_SIZE            2048
 #define MAX_FRAME_SIZE          1514
 #define ETH_ADDR_LEN            6
@@ -300,15 +312,15 @@ typedef struct _R8168_ADAPTER {
     PVOID                   TxRingRaw;
     NDIS_PHYSICAL_ADDRESS   TxRingRawPhys;
     PRTL_DESC               TxRing;
-    ULONG                   TxRingPhysLo;
+    ULONGLONG               TxRingPhys;
 
     PVOID                   RxRingRaw;
     NDIS_PHYSICAL_ADDRESS   RxRingRawPhys;
     PRTL_DESC               RxRing;
-    ULONG                   RxRingPhysLo;
+    ULONGLONG               RxRingPhys;
 
-    PUCHAR                  TxBufs;
-    NDIS_PHYSICAL_ADDRESS   TxBufsPhys;
+    PUCHAR                  TxBufs[NUM_TX_CHUNKS];
+    NDIS_PHYSICAL_ADDRESS   TxBufsPhys[NUM_TX_CHUNKS];
     PUCHAR                  RxBufs[NUM_RX_CHUNKS];
     NDIS_PHYSICAL_ADDRESS   RxBufsPhys[NUM_RX_CHUNKS];
 
@@ -924,9 +936,10 @@ static VOID rtl8168g_set_pause_thresholds(PR8168_ADAPTER a, UCHAR low, UCHAR hig
     rtl_eri_write(a, 0xD0, ERIAR_MASK_0001, (ULONG)high);
 }
 
-static VOID rtl8168_config_eee_mac(PR8168_ADAPTER a) {
+static VOID rtl8168_disable_eee_mac(PR8168_ADAPTER a) {
+    /* Keep EEE disabled when running on built-in ROM DSP without rtl8168h-2.fw */
     rtl_w8(a, RTL_EEE_LED, (UCHAR)(rtl_r8(a, RTL_EEE_LED) & ~0x07u));
-    rtl_eri_set_bits(a, 0x1B0, 0x0003u);
+    rtl_eri_clear_bits(a, 0x1B0, 0x0003u);
 }
 
 static VOID rtl_pcie_state_l2l3_disable(PR8168_ADAPTER a) {
@@ -1027,8 +1040,9 @@ static VOID rtl8168h_2_hw_phy_config(PR8168_ADAPTER a) {
     /* rtl8168g_disable_aldps */
     rtl_phy_modify_paged(a, 0x0A43, 0x10, (USHORT)BIT(2), 0);
 
-    /* rtl8168g_config_eee_phy */
-    rtl_phy_modify_paged(a, 0x0A43, 0x11, 0x0000, (USHORT)BIT(4));
+    /* Keep EEE disabled on PHY (no external rtl8168h-2.fw microcode loaded) */
+    rtl_phy_modify_paged(a, 0x0A43, 0x11, (USHORT)BIT(4), 0);
+    rtl_phy_write_paged(a, 0x0A5D, 0x10, 0x0000);
 }
 
 /* Linux rtl8169_init_phy() + genphy_soft_reset() + genphy_config_aneg() */
@@ -1041,9 +1055,10 @@ static VOID rtl8169_init_phy(PR8168_ADAPTER a, BOOLEAN canSleep) {
     if (a->MacVer == RTL_MAC_VER_46) {
         rtl8168h_2_hw_phy_config(a);
     } else if (a->MacVer == RTL_MAC_VER_40_44) {
-        /* Disable ALDPS & enable EEE PHY on generic 8168g stepping */
+        /* Disable ALDPS & keep EEE disabled on generic 8168g stepping */
         rtl_phy_modify_paged(a, 0x0A43, 0x10, (USHORT)BIT(2), 0);
-        rtl_phy_modify_paged(a, 0x0A43, 0x11, 0x0000, (USHORT)BIT(4));
+        rtl_phy_modify_paged(a, 0x0A43, 0x11, (USHORT)BIT(4), 0);
+        rtl_phy_write_paged(a, 0x0A5D, 0x10, 0x0000);
     }
 
     /* Ensure standard MII page 0 */
@@ -1104,7 +1119,7 @@ static VOID rtl_hw_start_8168h_1(PR8168_ADAPTER a) {
     rtl_eri_write(a, 0xC0, ERIAR_MASK_0011, 0x0000u);
     rtl_eri_write(a, 0xB8, ERIAR_MASK_0011, 0x0000u);
 
-    rtl8168_config_eee_mac(a);
+    rtl8168_disable_eee_mac(a);
 
     rtl_w8(a, RTL_DLLPR, (UCHAR)(rtl_r8(a, RTL_DLLPR) & ~DLLPR_PFM_EN));
     rtl_w8(a, RTL_MISC_1, (UCHAR)(rtl_r8(a, RTL_MISC_1) & ~MISC_1_PFM_D3COLD_EN));
@@ -1143,7 +1158,7 @@ static VOID rtl_hw_start_8168g_generic(PR8168_ADAPTER a) {
     rtl_disable_rxdvgate(a);
     rtl_eri_write(a, 0xC0, ERIAR_MASK_0011, 0x0000u);
     rtl_eri_write(a, 0xB8, ERIAR_MASK_0011, 0x0000u);
-    rtl8168_config_eee_mac(a);
+    rtl8168_disable_eee_mac(a);
     rtl_w0w1_eri(a, 0x2FC, 0x01u, 0x06u);
     rtl_eri_clear_bits(a, 0x1B0, BIT(12));
     rtl_pcie_state_l2l3_disable(a);
@@ -1153,7 +1168,9 @@ static VOID rtl_init_rings(PR8168_ADAPTER a) {
     ULONG i;
 
     for (i = 0; i < NUM_TX_DESC; i++) {
-        ULONGLONG phys = (ULONGLONG)a->TxBufsPhys.QuadPart + (ULONGLONG)i * PKT_BUF_SIZE;
+        ULONG c = i / TX_CHUNK_DESCS;
+        ULONG s = i % TX_CHUNK_DESCS;
+        ULONGLONG phys = (ULONGLONG)a->TxBufsPhys[c].QuadPart + (ULONGLONG)s * PKT_BUF_SIZE;
         a->TxRing[i].Opts1 = (i == NUM_TX_DESC - 1) ? DESC_EOR : 0;
         a->TxRing[i].Opts2 = 0;
         a->TxRing[i].AddrLow = (ULONG)(phys & 0xFFFFFFFFULL);
@@ -1261,10 +1278,10 @@ static VOID RtlResetAndInitHw(PR8168_ADAPTER a, BOOLEAN canSleep, BOOLEAN initPh
     rtl_w16(a, RTL_RXMAXSIZE, MAX_FRAME_SIZE + 4);
 
     /* Program descriptor rings: High before Low (Linux rtl_set_rx_tx_desc_registers) */
-    rtl_w32(a, RTL_TXDESC_ADDR_HI, 0);
-    rtl_w32(a, RTL_TXDESC_ADDR_LO, a->TxRingPhysLo);
-    rtl_w32(a, RTL_RXDESC_ADDR_HI, 0);
-    rtl_w32(a, RTL_RXDESC_ADDR_LO, a->RxRingPhysLo);
+    rtl_w32(a, RTL_TXDESC_ADDR_HI, (ULONG)(a->TxRingPhys >> 32));
+    rtl_w32(a, RTL_TXDESC_ADDR_LO, (ULONG)(a->TxRingPhys & 0xFFFFFFFFULL));
+    rtl_w32(a, RTL_RXDESC_ADDR_HI, (ULONG)(a->RxRingPhys >> 32));
+    rtl_w32(a, RTL_RXDESC_ADDR_LO, (ULONG)(a->RxRingPhys & 0xFFFFFFFFULL));
 
     rtl_lock_config_regs(a);
     rtl_pci_commit(a);
@@ -1346,13 +1363,16 @@ static VOID NTAPI R8168HandleInterrupt(NDIS_HANDLE MiniportAdapterContext) {
     if (status & INT_TER) {
         a->TxErr++;
     }
+    if (status & (INT_RXOVERFLOW | INT_RXFIFOOVER)) {
+        a->RxErr++;
+    }
 
     /* Reclaim completed TX descriptors (Linux rtl_tx) */
     {
         BOOLEAN reclaimed = FALSE;
         NdisDprAcquireSpinLock(&a->Lock);
         while (a->TxTail != a->TxHead) {
-            if (a->TxRing[a->TxTail].Opts1 & DESC_OWN) {
+            if (((volatile RTL_DESC *)&a->TxRing[a->TxTail])->Opts1 & DESC_OWN) {
                 break;
             }
             a->TxOk++;
@@ -1372,10 +1392,10 @@ static VOID NTAPI R8168HandleInterrupt(NDIS_HANDLE MiniportAdapterContext) {
 
     /* Drain RX ring (Linux rtl_rx) */
     {
-        ULONG budget = NUM_RX_DESC;
+        ULONG budget = NUM_RX_DESC * 4u;
         BOOLEAN indicated = FALSE;
         while (budget--) {
-            PRTL_DESC d = &a->RxRing[a->RxIdx];
+            volatile RTL_DESC *d = &a->RxRing[a->RxIdx];
             ULONG opts1 = d->Opts1;
             if (opts1 & DESC_OWN) {
                 break;
@@ -1498,18 +1518,18 @@ static NDIS_STATUS NTAPI R8168Send(
     UNREFERENCED_PARAMETER(Flags);
 
     NdisAcquireSpinLock(&a->Lock);
-    while (a->TxTail != a->TxHead && !(a->TxRing[a->TxTail].Opts1 & DESC_OWN)) {
+    while (a->TxTail != a->TxHead && !(((volatile RTL_DESC *)&a->TxRing[a->TxTail])->Opts1 & DESC_OWN)) {
         a->TxOk++;
         a->TxTail = (a->TxTail + 1) % NUM_TX_DESC;
     }
     idx = a->TxHead;
     nextIdx = (idx + 1) % NUM_TX_DESC;
-    if (nextIdx == a->TxTail || (a->TxRing[idx].Opts1 & DESC_OWN)) {
+    if (nextIdx == a->TxTail || (((volatile RTL_DESC *)&a->TxRing[idx])->Opts1 & DESC_OWN)) {
         NdisReleaseSpinLock(&a->Lock);
         return NDIS_STATUS_RESOURCES;
     }
 
-    dst = a->TxBufs + idx * PKT_BUF_SIZE;
+    dst = a->TxBufs[idx / TX_CHUNK_DESCS] + (idx % TX_CHUNK_DESCS) * PKT_BUF_SIZE;
     NdisQueryPacket(Packet, NULL, NULL, &ndisBuf, NULL);
     while (ndisBuf) {
         NdisQueryBuffer(ndisBuf, &va, &bufLen);
@@ -1785,9 +1805,13 @@ static VOID NTAPI R8168Halt(NDIS_HANDLE Ctx) {
     }
     if (a->TxRingRaw) NdisMFreeSharedMemory(a->AdapterHandle, NUM_TX_DESC * sizeof(RTL_DESC) + RING_ALIGN, FALSE, a->TxRingRaw, a->TxRingRawPhys);
     if (a->RxRingRaw) NdisMFreeSharedMemory(a->AdapterHandle, NUM_RX_DESC * sizeof(RTL_DESC) + RING_ALIGN, FALSE, a->RxRingRaw, a->RxRingRawPhys);
-    if (a->TxBufs) NdisMFreeSharedMemory(a->AdapterHandle, NUM_TX_DESC * PKT_BUF_SIZE, FALSE, a->TxBufs, a->TxBufsPhys);
     {
         UINT c;
+        for (c = 0; c < NUM_TX_CHUNKS; c++) {
+            if (a->TxBufs[c]) {
+                NdisMFreeSharedMemory(a->AdapterHandle, TX_CHUNK_DESCS * PKT_BUF_SIZE, FALSE, a->TxBufs[c], a->TxBufsPhys[c]);
+            }
+        }
         for (c = 0; c < NUM_RX_CHUNKS; c++) {
             if (a->RxBufs[c]) {
                 NdisMFreeSharedMemory(a->AdapterHandle, RX_CHUNK_DESCS * PKT_BUF_SIZE, FALSE, a->RxBufs[c], a->RxBufsPhys[c]);
@@ -1947,13 +1971,19 @@ static NDIS_STATUS NTAPI R8168Initialize(
     }
     a->MapRegsAllocated = TRUE;
 
-    /* Over-allocate rings by RING_ALIGN (256B) and keep DMA chunks <= 32KB for Win98 */
+    /* Over-allocate rings by RING_ALIGN (256B) and keep every DMA chunk <= 32KB */
     NdisMAllocateSharedMemory(MiniportAdapterHandle, NUM_TX_DESC * sizeof(RTL_DESC) + RING_ALIGN,
                               FALSE, &a->TxRingRaw, &a->TxRingRawPhys);
     NdisMAllocateSharedMemory(MiniportAdapterHandle, NUM_RX_DESC * sizeof(RTL_DESC) + RING_ALIGN,
                               FALSE, &a->RxRingRaw, &a->RxRingRawPhys);
-    NdisMAllocateSharedMemory(MiniportAdapterHandle, NUM_TX_DESC * PKT_BUF_SIZE,
-                              FALSE, (PVOID *)&a->TxBufs, &a->TxBufsPhys);
+    for (i = 0; i < NUM_TX_CHUNKS; i++) {
+        NdisMAllocateSharedMemory(MiniportAdapterHandle, TX_CHUNK_DESCS * PKT_BUF_SIZE,
+                                  FALSE, (PVOID *)&a->TxBufs[i], &a->TxBufsPhys[i]);
+        if (!a->TxBufs[i]) {
+            R8168Halt(a);
+            return NDIS_STATUS_RESOURCES;
+        }
+    }
     for (i = 0; i < NUM_RX_CHUNKS; i++) {
         NdisMAllocateSharedMemory(MiniportAdapterHandle, RX_CHUNK_DESCS * PKT_BUF_SIZE,
                                   FALSE, (PVOID *)&a->RxBufs[i], &a->RxBufsPhys[i]);
@@ -1962,20 +1992,20 @@ static NDIS_STATUS NTAPI R8168Initialize(
             return NDIS_STATUS_RESOURCES;
         }
     }
-    if (!a->TxRingRaw || !a->RxRingRaw || !a->TxBufs) {
+    if (!a->TxRingRaw || !a->RxRingRaw) {
         R8168Halt(a);
         return NDIS_STATUS_RESOURCES;
     }
 
     {
-        ULONG txRawPa = NdisGetPhysicalAddressLow(a->TxRingRawPhys);
-        ULONG txOff = (RING_ALIGN - (txRawPa & (RING_ALIGN - 1u))) & (RING_ALIGN - 1u);
-        ULONG rxRawPa = NdisGetPhysicalAddressLow(a->RxRingRawPhys);
-        ULONG rxOff = (RING_ALIGN - (rxRawPa & (RING_ALIGN - 1u))) & (RING_ALIGN - 1u);
+        ULONGLONG txRawPa = (ULONGLONG)a->TxRingRawPhys.QuadPart;
+        ULONG txOff = (RING_ALIGN - ((ULONG)txRawPa & (RING_ALIGN - 1u))) & (RING_ALIGN - 1u);
+        ULONGLONG rxRawPa = (ULONGLONG)a->RxRingRawPhys.QuadPart;
+        ULONG rxOff = (RING_ALIGN - ((ULONG)rxRawPa & (RING_ALIGN - 1u))) & (RING_ALIGN - 1u);
         a->TxRing = (PRTL_DESC)((PUCHAR)a->TxRingRaw + txOff);
-        a->TxRingPhysLo = txRawPa + txOff;
+        a->TxRingPhys = txRawPa + (ULONGLONG)txOff;
         a->RxRing = (PRTL_DESC)((PUCHAR)a->RxRingRaw + rxOff);
-        a->RxRingPhysLo = rxRawPa + rxOff;
+        a->RxRingPhys = rxRawPa + (ULONGLONG)rxOff;
     }
 
     /* Early init matching Linux rtl_init_one(): RxConfig -> mask/ack IRQs ->
