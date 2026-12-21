@@ -50,7 +50,7 @@
 #define NUM_GROUPS      7
 
 static const char * const g_GroupLabels[NUM_GROUPS] = {
-    "Chipset / UART / ACPI stubs (3 INFs)",
+    "Chipset / Win98 PCI IRQ Steering miniport / UART / ACPI stubs",
     "Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvme98 / ahci98 / emmc98)",
     "Intel xHCI USB 3.0 + USB Mass Storage (xhci98 / usbsto98 / usbmsc98)",
     "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda98.sys)",
@@ -1599,6 +1599,77 @@ static void RepairInstalledR8168Net(BOOL *pRebootRequired) {
     RegCloseKey(hNet);
 }
 
+static void RegisterPciIrqMiniport(BOOL *pRebootRequired) {
+    HKEY hKey = NULL;
+    DWORD disp = 0;
+    static const char kMiniportKey[] =
+        "System\\CurrentControlSet\\Services\\VxD\\PCI\\IRQMiniports\\31F08086";
+    static const char kPciKey[] =
+        "System\\CurrentControlSet\\Services\\VxD\\PCI";
+    static const char kPath[] = "X2LIRQ98.PCI";
+    static const char kName[] = "Radxa X2L / ReBIOS Fixed PCI IRQ Router";
+    static const BYTE kInst[4] = { 0, 0, 0, 0 };
+
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kMiniportKey, 0, NULL, 0,
+                        KEY_READ | KEY_WRITE, NULL, &hKey, &disp) == ERROR_SUCCESS) {
+        BOOL changed = (disp == REG_CREATED_NEW_KEY);
+        DWORD type = 0, cb;
+        BYTE curInst[4];
+
+        memset(g_DrvVal, 0, sizeof(g_DrvVal));
+        cb = sizeof(g_DrvVal) - 1;
+        if (RegQueryValueExA(hKey, "Path", NULL, &type, (LPBYTE)g_DrvVal, &cb) != ERROR_SUCCESS ||
+            type != REG_SZ || lstrcmpiA(g_DrvVal, kPath) != 0) {
+            if (RegSetValueExA(hKey, "Path", 0, REG_SZ, (const BYTE *)kPath, sizeof(kPath)) == ERROR_SUCCESS) {
+                changed = TRUE;
+            }
+        }
+        cb = sizeof(curInst);
+        if (RegQueryValueExA(hKey, "Instance", NULL, &type, curInst, &cb) != ERROR_SUCCESS ||
+            cb != 4 || curInst[0] != 0 || curInst[1] != 0 || curInst[2] != 0 || curInst[3] != 0) {
+            if (RegSetValueExA(hKey, "Instance", 0, REG_BINARY, kInst, sizeof(kInst)) == ERROR_SUCCESS) {
+                changed = TRUE;
+            }
+        }
+        memset(g_DrvVal, 0, sizeof(g_DrvVal));
+        cb = sizeof(g_DrvVal) - 1;
+        if (RegQueryValueExA(hKey, "Name", NULL, &type, (LPBYTE)g_DrvVal, &cb) != ERROR_SUCCESS ||
+            type != REG_SZ || lstrcmpiA(g_DrvVal, kName) != 0) {
+            (void)RegSetValueExA(hKey, "Name", 0, REG_SZ, (const BYTE *)kName, sizeof(kName));
+        }
+        RegCloseKey(hKey);
+
+        if (changed) {
+            *pRebootRequired = TRUE;
+            LogLine("  [REG]    VxD\\PCI\\IRQMiniports\\31F08086 -> X2LIRQ98.PCI (PCI IRQ Steering enabled)");
+        } else {
+            LogLine("  [OK]     VxD\\PCI\\IRQMiniports\\31F08086 -> X2LIRQ98.PCI");
+        }
+    } else {
+        LogLine("  [WARN]   Failed registering VxD\\PCI\\IRQMiniports\\31F08086");
+    }
+
+    /* Ensure PCI.VXD IRQ Steering (bit 1 = 0x02) is enabled and MS $PIR table
+     * scan (bit 8 = 0x100 disable flag) is clear. Stored as 4-byte REG_BINARY. */
+    hKey = NULL;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kPciKey, 0, NULL, 0,
+                        KEY_READ | KEY_WRITE, NULL, &hKey, &disp) == ERROR_SUCCESS) {
+        DWORD opts = 0;
+        DWORD newOpts;
+        DWORD type = 0, cb = sizeof(opts);
+        BOOL hasOpts = (RegQueryValueExA(hKey, "Options", NULL, &type, (LPBYTE)&opts, &cb) == ERROR_SUCCESS &&
+                        cb == sizeof(opts));
+        newOpts = (opts | 0x00000002u) & ~0x00000100u;
+        if (!hasOpts || newOpts != opts) {
+            if (RegSetValueExA(hKey, "Options", 0, REG_BINARY, (const BYTE *)&newOpts, sizeof(newOpts)) == ERROR_SUCCESS) {
+                *pRebootRequired = TRUE;
+                LogLine("  [REG]    VxD\\PCI\\Options -> enabled PCI IRQ Steering + MS $PIR table");
+            }
+        }
+        RegCloseKey(hKey);
+    }
+}
+
 static void EnsureSystemIniRamSetting(
     const char *section, const char *key, const char *val, const char *desc, BOOL *pRebootRequired)
 {
@@ -1817,6 +1888,7 @@ static BOOL RunInstall(UINT groupMask) {
     ScanBusAndMarkReinstall("ACPI", groupMask, &matchedCount, &markedCount, &rebootRequired);
     if (groupMask & GRP_CHIPSET) {
         RepairInstalledPciBridge(&rebootRequired);
+        RegisterPciIrqMiniport(&rebootRequired);
     }
     if (groupMask & GRP_USB) {
         UpdateInstalledXhciTakeover(g_bXhciTakeover, &rebootRequired);

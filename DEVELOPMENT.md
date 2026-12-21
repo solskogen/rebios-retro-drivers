@@ -36,6 +36,11 @@ All three OS targets share portable, freestanding, zero-OS-header hardware cores
    - **`usbstor2k.sys` `DO_POWER_PAGABLE` inheritance:** `Stor2kAddDevice` and `Stor2kCreateLunPdos` inherit `DO_POWER_PAGABLE` from `LowerDevice` / `fdo->Self` and only clear it after `Stor2kForwardUsageDown()` succeeds on `DeviceUsageTypePaging`. Previously, clearing `DO_POWER_PAGABLE` unconditionally caused `STOP 0x9F (0x00000100, ...)` on shutdown/reboot whenever booting from NVMe with a non-paging USB storage drive attached.
    - **`hda98.c` hardware-native PCM rates (`44100/48000/96000/192000 Hz`, 2-ch stereo render):** Replaced the continuous `8000–192000 Hz` range with 4 discrete `KSDATARANGE_AUDIO` entries matching the exact hardware intersection of ALC269VC (`0x560`) and Intel GLK HDMI (`0x7F0`), enforcing stereo on render and preferring `44100 Hz` on wildcard intersections with round-to-nearest software gain scaling (`+16384`). Verified crisp HDMI audio on real Radxa X2L hardware under Windows XP x64.
 
+8. **Windows 98 SE Non-ACPI PCI IRQ Steering Miniport (`drivers/chipset/x2lirq98.c` → `x2lirq98.pci`):**
+   - ReBIOS builds a valid Microsoft `$PIR` table (`F0000–FFFFF`) where every PCI pin uses `link = isa_irq + 1` and `bitmap = (1 << isa_irq)` with router `00:00.0` (`8086:31F0`, `compatible_router = 0`) and virtual ELCR at `0x4D0/0x4D1`.
+   - `x2lirq98.pci` is a zero-import PE32 native DLL exporting `DriverEntry` (`__stdcall`) and the 7 `__cdecl` `PCIMP_IRQ*` entry points (`PCIMP_IRQInitialize`, `PCIMP_IRQExit`, `PCIMP_SetIRQ`, `PCIMP_GetIRQ`, `PCIMP_SetTrigger`, `PCIMP_GetTrigger`, `PCIMP_ValidateTable`), verified against Win98 SE `PCI.VXD` and `PCIMP.PCI`.
+   - `x2l98.exe` deploys `x2lirq98.pci` to `%WINDIR%\SYSTEM\` and registers `HKLM\System\CurrentControlSet\Services\VxD\PCI\IRQMiniports\31F08086` (`Path="X2LIRQ98.PCI"`, `Instance=00 00 00 00`) plus `Options` (`bit 1` enabled, `bit 8` cleared) so Win98 `PCI.VXD` enables **IRQ Holder for PCI Steering** in non-ACPI mode without disabling any devices.
+
 ## Verification Suite
 
 - **Static Verification:**

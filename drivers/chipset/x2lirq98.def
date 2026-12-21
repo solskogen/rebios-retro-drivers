@@ -1,0 +1,10 @@
+LIBRARY X2LIRQ98.PCI
+EXPORTS
+    DriverEntry=DriverEntry@8 @1
+    PCIMP_IRQInitialize       @2
+    PCIMP_IRQExit             @3
+    PCIMP_SetIRQ              @4
+    PCIMP_GetIRQ              @5
+    PCIMP_SetTrigger          @6
+    PCIMP_GetTrigger          @7
+    PCIMP_ValidateTable       @8

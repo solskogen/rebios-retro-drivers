@@ -407,14 +407,52 @@ def _verify_pe_common(path, whitelist, expected_subsys, subsys_label, require_re
                 if "DriverInit" not in exp_names:
                     errors.append(f"vmhal9x.dll missing undecorated DriverInit export (got {exp_names})")
 
+    if bname == "x2lirq98.pci":
+        if imports_summary:
+            errors.append(f"PCI IRQ miniport must have zero external imports, got {sorted(imports_summary.keys())}")
+        if exp_rva == 0 or exp_size == 0:
+            errors.append("x2lirq98.pci missing export directory")
+        else:
+            eoff = rva_to_off(exp_rva, sections)
+            if eoff is None or eoff + 40 > len(data):
+                errors.append("Cannot map x2lirq98.pci export directory RVA")
+            else:
+                num_names = struct.unpack_from("<I", data, eoff + 24)[0]
+                names_rva = struct.unpack_from("<I", data, eoff + 32)[0]
+                noff = rva_to_off(names_rva, sections)
+                exp_names = set()
+                if noff is not None:
+                    for ni in range(num_names):
+                        srva = struct.unpack_from("<I", data, noff + ni * 4)[0]
+                        soff = rva_to_off(srva, sections)
+                        if soff is not None:
+                            exp_names.add(read_cstr(data, soff))
+                required_pcimp = {
+                    "DriverEntry",
+                    "PCIMP_IRQInitialize",
+                    "PCIMP_IRQExit",
+                    "PCIMP_SetIRQ",
+                    "PCIMP_GetIRQ",
+                    "PCIMP_SetTrigger",
+                    "PCIMP_GetTrigger",
+                    "PCIMP_ValidateTable",
+                }
+                missing = sorted(required_pcimp - exp_names)
+                if missing:
+                    errors.append(f"x2lirq98.pci missing required PCIMP exports: {missing}")
+
     if not errors:
-        imp_str = ", ".join(f"{k}({v})" for k, v in sorted(imports_summary.items()))
+        imp_str = ", ".join(f"{k}({v})" for k, v in sorted(imports_summary.items())) or "none"
         print(f"  [PASS {tag}] {os.path.basename(path):18s} {len(data):6d} B  csum=0x{csum:08x}  imports: {imp_str}")
     return errors
 
 
 def verify_pe(path):
     return _verify_pe_common(path, WIN98_WHITELIST, 1, "NATIVE", True, "PE32")
+
+
+def verify_pci_miniport(path):
+    return _verify_pe_common(path, WIN98_WHITELIST, 1, "NATIVE", True, "PCI ", expect_dll=True)
 
 
 def verify_dll(path):
@@ -930,6 +968,13 @@ def main():
         if not is_valid_dos_83(path):
             all_errors.append(f"{os.path.basename(path)}: Binary filename violates strict DOS 8.3")
         errs = verify_dll(path)
+        for e in errs:
+            all_errors.append(f"{os.path.basename(path)}: {e}")
+
+    for path in sorted(glob.glob(os.path.join(dist_dir, "**", "*.pci"), recursive=True)):
+        if not is_valid_dos_83(path):
+            all_errors.append(f"{os.path.basename(path)}: Binary filename violates strict DOS 8.3")
+        errs = verify_pci_miniport(path)
         for e in errs:
             all_errors.append(f"{os.path.basename(path)}: {e}")
 

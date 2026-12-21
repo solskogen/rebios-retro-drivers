@@ -28,8 +28,9 @@ DEST_SYSTEM      = 4  # Stage + pre-deploy to %WINDIR%\SYSTEM\
 
 # Complete manifest: (rel_path_in_dist, install_name, group_bit, dest_kind)
 PAYLOAD_MANIFEST = [
-    # Chipset / Ports / ACPI stubs
+    # Chipset / Ports / ACPI stubs + Win98 PCI IRQ Steering miniport (ReBIOS $PIR)
     ("x2l_chipset.inf",              "x2l_chipset.inf",        GRP_CHIPSET,  DEST_INF),
+    ("x2lirq98.pci",                 "x2lirq98.pci",           GRP_CHIPSET,  DEST_SYSTEM),
     ("x2l_ports.inf",                "x2l_ports.inf",          GRP_CHIPSET,  DEST_INF),
     ("x2l_acpi.inf",                 "x2l_acpi.inf",           GRP_CHIPSET,  DEST_INF),
     # Storage: NVMe, SATA AHCI, eMMC / SD SDHCI

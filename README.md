@@ -31,7 +31,7 @@ Single-file driver packs for the **Radxa X2L** (Intel Celeron J4125 / Gemini Lak
 | Intel SMBus (`i801`) & TXE/MEI | `8086:31D4`, `8086:319A` | `i801sm98.sys`, `mei98.sys` | `i801sm2k.sys`, `mei2k.sys` |
 | Intel Gemini Lake Host Bridge & HWP Turbo | `PCI\VEN_8086&DEV_31F0` | `hwp98.sys` | `hwp2k.sys` (HWP/EIST turbo + telemetry) |
 | Intel Gemini Lake GPIO (4 communities) | `ACPI\INT3453` | `gpio98.sys` (`\\.\X2LGPIO0..3`) | `gpio2k.sys` (`\\.\X2LGPIO0..3`) |
-| Chipset Bridges & ACPI Stubs | `31D8/31D6/31D7/31E8/31D0`, `INT33A1`, `PNP0103`, `ACPI0007` | `x2l_chipset.inf`, `x2l_acpi.inf`, `x2l_ports.inf` | `x2l_chipset2k.inf`, `x2l_acpi2k.inf` |
+| Chipset Bridges, Win98 IRQ Steering & ACPI Stubs | `31D8/31D6/31D7/31E8/31D0`, `INT33A1`, `PNP0103`, `ACPI0007` | `x2l_chipset.inf`, `x2lirq98.pci`, `x2l_acpi.inf`, `x2l_ports.inf` | `x2l_chipset2k.inf`, `x2l_acpi2k.inf` |
 
 ## Preparing the Drive & Installing ReBIOS
 
