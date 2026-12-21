@@ -1,0 +1,29 @@
+CompileFlags:
+  Remove:
+    - -mno-stack-arg-probe
+    - -mpreferred-stack-boundary=*
+    - -fno-asynchronous-unwind-tables
+Diagnostics:
+  UnusedIncludes: None
+  ClangTidy:
+    Add:
+      - bugprone-sizeof-expression
+      - bugprone-branch-clone
+      - bugprone-suspicious-memset-usage
+      - bugprone-infinite-loop
+      - bugprone-integer-division
+      - bugprone-redundant-branch-condition
+      - bugprone-too-small-loop-variable
+      - clang-analyzer-core.*
+      - clang-analyzer-deadcode.*
+    Remove:
+      - clang-analyzer-core.NullDereference
+      - clang-analyzer-core.StackAddressEscape
+---
+# Open Watcom 16-bit Win98 files use __far / __segname / #pragma aux not supported by Clang
+If:
+  PathMatch:
+    - drivers/display_igfx/(?!vmhal9x\.c).*
+    - drivers/usb_storage/usbmsc98\.c
+Diagnostics:
+  Suppress: "*"

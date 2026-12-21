@@ -110,7 +110,7 @@ DIST_INFS     := $(addprefix $(DIST)/,$(notdir $(INF_SRCS)))
 DIST_INFS2K   := $(addprefix $(DIST2K)/,$(notdir $(INF_SRCS2K)))
 DIST_INFSXP64 := $(addprefix $(DISTXP64)/,$(notdir $(INF_SRCSXP64)))
 
-.PHONY: all win98 win2k winxp64 verify verify-win2k verify-winxp64 clean dirs dirs2k dirsxp64 infs infs2k infsxp64 host-tests qemu-tests
+.PHONY: all win98 win2k winxp64 verify verify-win2k verify-winxp64 clean dirs dirs2k dirsxp64 infs infs2k infsxp64 host-tests qemu-tests analyze
 
 all: win98 win2k winxp64
 
@@ -255,6 +255,12 @@ host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
 # Bare-metal hardware-core tests in QEMU (no Windows needed)
 qemu-tests:
 	$(MAKE) -C tests/qemu check
+
+compile_commands.json: $(NDIS_FIX) $(NDIS_FIX_XP64) $(BUILD)/installer/payload_data.c $(BUILDXP64)/installer/payloadxp64_data.c tools/gen_compile_commands.py
+	$(PYTHON) tools/gen_compile_commands.py $@
+
+analyze: compile_commands.json tools/analyze.py
+	$(PYTHON) tools/analyze.py
 
 clean:
 	rm -rf $(BUILD) $(BUILD2K) $(BUILDXP64) $(DIST_ROOT)

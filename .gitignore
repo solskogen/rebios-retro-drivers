@@ -10,3 +10,4 @@ __pycache__/
 *.pyc
 docs/WORKSTREAM_CONTEXT.md
 legacy_win_hw_context*.txt
+compile_commands.json
