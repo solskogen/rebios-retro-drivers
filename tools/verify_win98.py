@@ -728,7 +728,6 @@ REQUIRED_HWIDS = [
     "PCI\\VEN_8086&DEV_F1A5",
     "PCI\\VEN_10EC&DEV_8168",
     # USB devices (observed on X2L + onboard RP2040)
-    "USB\\VID_0BDA&PID_8153",
     "USB\\VID_2E8A&PID_0005",
     "USB\\VID_2E8A&PID_000A",
     "USB\\VID_090C&PID_1000",

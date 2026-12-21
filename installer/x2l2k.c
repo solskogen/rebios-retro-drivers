@@ -76,7 +76,7 @@ static const char * const g_GroupLabels[NUM_GROUPS] = {
     "Intel xHCI USB 3.0 (xhci2k.sys + usbsto2k.sys boot BOT)",
     "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda2k.sys)",
     "Intel UHD 600 Display Miniport (igfx2k.sys + shadow igfx2kd.dll)",
-    "Networking: Realtek RTL8168h GbE + RTL8153 USB GbE",
+    "Networking: Realtek RTL8111H / RTL8168h PCIe GbE (r8168_2k.sys)",
     "Platform buses, HWP && RP2040 (I2C, UART, SPI, SMBus, TXE, HWP, GPIO)"
 };
 

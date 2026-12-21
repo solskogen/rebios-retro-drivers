@@ -493,6 +493,7 @@ int nvme_poll_cqe(nvme_dev_t *d, uint16_t *slot_out, int *status_out) {
     if ((status & 1u) != d->iocq_phase) {
         return 0;
     }
+    osal_mb(); /* ensure cid read strictly after phase bit observed */
 
     got_cid = cqe->cid;
     sc = (uint16_t)(status >> 1);

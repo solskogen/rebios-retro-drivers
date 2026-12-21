@@ -25,8 +25,8 @@
 
 #include "nvme_core.h"
 
-#define NVME_MAX_TRANSFER_LEN       131072u /* 128 KiB per SRB (matches MDTS>=5, covers all NT5 I/O) */
-#define NVME_MAX_PHYS_BREAKS        32u     /* <= 33 SG segments -> fits in 1 256-byte slot PRP list */
+#define NVME_MAX_TRANSFER_LEN       65536u  /* 64 KiB per SRB (<=17 pages -> never touches 0xFF8 PRP slot end, fits MDTS>=4) */
+#define NVME_MAX_PHYS_BREAKS        16u     /* <= 17 SG segments (16 PRP-list entries + PRP1) */
 #define NVME_DMA_UNCACHED_BYTES     (NVME_DMA_BYTES + NVME_PAGE_SIZE)
 
 #ifdef WIN2K
@@ -77,6 +77,7 @@ typedef struct _NVME_DEV_EXT {
     ULONG               InFlightCount;
     ULONG               NextSlotHint;
     BOOLEAN             UntaggedActive;
+    BOOLEAN             DrainForBarrier;
     BOOLEAN             WatchdogArmed;
 
     /* Chunked 4 KiB bounce fallback for rare non-aligned / >MDTS SRBs */
@@ -132,10 +133,18 @@ static BOOLEAN NvmeIsTaggedSrb(PSCSI_REQUEST_BLOCK Srb) {
 static VOID NvmeSignalNext(PVOID HwDeviceExtension, PNVME_DEV_EXT e) {
     if (e->BounceMode) return;
 #ifdef WIN2K
+    if (e->DrainForBarrier) {
+        if (e->InFlightCount > 0u) {
+            return; /* Let in-flight slots reach 0 before waking scsiport (avoids BUSY retry exhaustion) */
+        }
+        e->DrainForBarrier = FALSE;
+    }
     if (!e->UntaggedActive && e->InFlightCount < e->MaxSlots) {
         ScsiPortNotification(NextLuRequest, HwDeviceExtension, 0u, 0u, 0u);
+        ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
+    } else if (e->InFlightCount < e->MaxSlots) {
+        ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
     }
-    ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
 #else
     if (e->InFlightCount == 0u) {
         ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
@@ -308,6 +317,7 @@ static VOID NvmeClearAllSlots(PNVME_DEV_EXT e) {
     e->InFlightCount = 0u;
     e->NextSlotHint = 0u;
     e->UntaggedActive = FALSE;
+    e->DrainForBarrier = FALSE;
     e->WatchdogArmed = FALSE;
     e->BounceSrb = NULL;
     e->BounceMode = FALSE;
@@ -469,6 +479,7 @@ static VOID NTAPI NvmeWatchdog(PVOID HwDeviceExtension) {
         }
         e->InFlightCount = 0u;
         e->UntaggedActive = FALSE;
+        e->DrainForBarrier = FALSE;
         (void)nvme_init(&e->Dev, 1);
         for (i = 0u; i < nStuck; i++) {
             NvmeSetSense(e, SENSE_HARDWARE_ERROR, ASC_NO_ASC, 0u);
@@ -716,6 +727,7 @@ static BOOLEAN NvmeHandleReadWrite(
     /* Rare fallback: 4 KiB bounce-buffer transfer via scratch page.
      * Require all tagged slots to drain first so scratch_va & ordering stay exclusive. */
     if (e->InFlightCount > 0u) {
+        e->DrainForBarrier = TRUE;
         Srb->SrbStatus = SRB_STATUS_BUSY;
         ScsiPortNotification(RequestComplete, HwDeviceExtension, Srb);
         return TRUE;
@@ -926,6 +938,9 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         /* Drain prior in-flight writes first so NVMe FLUSH acts as a strict barrier
          * and keep UntaggedActive set until flush completes (scsiport untagged contract). */
         if (e->InFlightCount > 0u || e->UntaggedActive) {
+            if (e->InFlightCount > 0u) {
+                e->DrainForBarrier = TRUE;
+            }
             Srb->SrbStatus = SRB_STATUS_BUSY;
             ScsiPortNotification(RequestComplete, HwDeviceExtension, Srb);
             return TRUE;

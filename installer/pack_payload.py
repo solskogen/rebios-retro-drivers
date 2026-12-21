@@ -55,11 +55,9 @@ PAYLOAD_MANIFEST = [
     ("igfx98.vxd",                   "igfx98.vxd",             GRP_DISPLAY,  DEST_SYSTEM),
     ("vmhal9x.dll",                  "vmhal9x.dll",            GRP_DISPLAY,  DEST_SYSTEM),
     ("experimental/igfx98_vga.inf",  "igfx98_vga.inf",         GRP_DISPLAY,  DEST_EXP_INF),
-    # Networking (RTL8168h + RTL8153)
+    # Networking (onboard RTL8111H / RTL8168h PCIe GbE)
     ("r8168_98.inf",                 "r8168_98.inf",           GRP_NET,      DEST_INF),
     ("r8168_98.sys",                 "r8168_98.sys",           GRP_NET,      DEST_SYSTEM),
-    ("r8153_98.inf",                 "r8153_98.inf",           GRP_NET,      DEST_INF),
-    ("r8153_98.sys",                 "r8153_98.sys",           GRP_NET,      DEST_SYS_DRIVERS),
     # Platform Buses, CPU HWP & RP2040 CDC
     ("rp2040cdc98.inf",              "rp2040cdc98.inf",        GRP_PLATFORM, DEST_INF),
     ("rpcdc98.sys",                  "rpcdc98.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),
@@ -103,11 +101,9 @@ PAYLOAD_MANIFEST_WIN2K = [
     ("igfx2k.inf",                   "igfx2k.inf",             GRP_DISPLAY,  DEST_INF),
     ("igfx2k.sys",                   "igfx2k.sys",             GRP_DISPLAY,  DEST_SYS_DRIVERS),
     ("igfx2kd.dll",                  "igfx2kd.dll",            GRP_DISPLAY,  DEST_SYSTEM),
-    # Networking (RTL8168h + RTL8153)
+    # Networking (onboard RTL8111H / RTL8168h PCIe GbE)
     ("r8168_2k.inf",                 "r8168_2k.inf",           GRP_NET,      DEST_INF),
     ("r8168_2k.sys",                 "r8168_2k.sys",           GRP_NET,      DEST_SYS_DRIVERS),
-    ("r8153_2k.inf",                 "r8153_2k.inf",           GRP_NET,      DEST_INF),
-    ("r8153_2k.sys",                 "r8153_2k.sys",           GRP_NET,      DEST_SYS_DRIVERS),
     # Platform Buses, CPU HWP & RP2040 CDC
     ("rp2040cdc2k.inf",              "rp2040cdc2k.inf",        GRP_PLATFORM, DEST_INF),
     ("rpcdc2k.sys",                  "rpcdc2k.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),

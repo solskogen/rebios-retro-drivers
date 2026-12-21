@@ -24,7 +24,6 @@ Single-file driver packs for the **Radxa X2L** (Intel Celeron J4125 / Gemini Lak
 | USB Hubs, Billboard & HID | `05E3:0608`, `0BDA:5411/5412/5418`, `USB\Class_09` | `x2l_usb_periph.inf` + inbox `INPUT.INF` | `x2l_usb_periph2k.inf` + inbox `HidUsb` |
 | Intel HD Audio + ALC269VC + GLK HDMI | `PCI\VEN_8086&DEV_3198` (`SUBSYS_115A10EC`) | `hda98.sys` | `hda2k.sys` (ALC269VC + GLK Display v10 HDMI `8086:280D`) |
 | Realtek RTL8111H / RTL8168h GbE | `PCI\VEN_10EC&DEV_8168` (rev 15, XID 541) | `r8168_98.sys` | `r8168_2k.sys` |
-| Realtek RTL8153 / 8152 / 8156 USB GbE | `USB\VID_0BDA&PID_8153` (+ `8152`, `8156`) | `r8153_98.sys` | `r8153_2k.sys` |
 | Onboard RP2040 CDC-ACM Serial | `USB\VID_2E8A&PID_0005`, `PID_000A` | `rpcdc98.sys` (`COM5`) | `rpcdc2k.sys` (`COM5`) |
 | Intel LPSS I2C 0–7 (8 controllers) | `PCI\VEN_8086&DEV_31AC..31BA` | `i2cdw98.sys` (`\\.\X2LI2C0..7`) | `i2cdw2k.sys` (`\\.\X2LI2C0..7`) |
 | Intel LPSS UART 0–3 (4 controllers) | `PCI\VEN_8086&DEV_31BC/31BE/31C0/31EE` | `uartdw98.sys` (`\\.\X2LUART0..3`) | `uartdw2k.sys` (`\\.\X2LUART0..3`) |

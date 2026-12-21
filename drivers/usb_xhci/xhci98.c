@@ -11,7 +11,7 @@
  *   trees (up to 5 tiers) via xhci_core, and creates a child PDO per USB device
  *   (and per interface for composite devices with bDeviceClass==0 &&
  *   bNumInterfaces>1). Standard Win98 USB class/function drivers (inbox
- *   hidusb.sys, usbsto98.sys, r8153_98.sys, rpcdc98.sys) bind to these
+ *   hidusb.sys, usbsto98.sys, rpcdc98.sys) bind to these
  *   PDOs by HardwareID/CompatibleID and submit standard URBs via
  *   IOCTL_INTERNAL_USB_SUBMIT_URB.
  */

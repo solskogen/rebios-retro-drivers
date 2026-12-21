@@ -55,7 +55,7 @@ static const char * const g_GroupLabels[NUM_GROUPS] = {
     "Intel xHCI USB 3.0 + USB Mass Storage (xhci98 / usbsto98 / usbmsc98)",
     "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda98.sys)",
     "Intel UHD 600 VBE/GOP + DirectDraw 2D HAL (igfx98.drv / igfx98.vxd / vmhal9x.dll)",
-    "Networking: Realtek RTL8168h GbE + RTL8153 USB GbE",
+    "Networking: Realtek RTL8111H / RTL8168h PCIe GbE (r8168_98.sys)",
     "Platform buses, HWP && RP2040 (I2C, UART, SPI, SMBus, TXE, HWP, GPIO)"
 };
 
