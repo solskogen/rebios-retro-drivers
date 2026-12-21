@@ -16,7 +16,7 @@ Single-file driver packs for the **Radxa X2L** (Intel Celeron J4125 / Gemini Lak
 | Device | Hardware ID | Windows 98 SE | Win2k / XP x86 / XP x64 |
 |---|---|---|---|
 | Intel UHD Graphics 600 (Gemini Lake) | `PCI\VEN_8086&DEV_3185` | `igfx98.drv` + `igfx98.vxd` + `vmhal9x.dll` | `igfx2k.sys` + `igfx2kd.dll` (WC MTRR + DDraw 2D HAL + SW D3D 7/8/9 HAL) |
-| NVMe SSD (Intel 600p & generic) | `PCI\VEN_8086&DEV_F1A5`, `PCI\CC_010802` | `nvme98.mpd` | `nvme2k.sys` (`Start=0` boot-capable, QD=32 tagged queuing, 64-bit DMA) |
+| NVMe SSD (Intel 600p & generic) | `PCI\VEN_8086&DEV_F1A5`, `PCI\CC_010802` | `nvme98.mpd` | `nvme2k.sys` (`Start=0` boot-capable, strictly ordered QD=1, 32-bit DMA) |
 | Intel Gemini Lake SATA AHCI | `PCI\VEN_8086&DEV_31E3`, `PCI\CC_010601` | `ahci98.mpd` | `ahci2k.sys` (`Start=0` boot-capable) |
 | Intel Gemini Lake eMMC & SD Card | `PCI\VEN_8086&DEV_31CC` (eMMC), `31CA` (SD) | `emmc98.mpd` | `emmc2k.sys` (`Start=0` boot-capable) |
 | Intel Gemini Lake USB 3.0 xHCI | `PCI\VEN_8086&DEV_31A8` | `xhci98.sys` | `xhci2k.sys` (`Start=0` USB boot) |

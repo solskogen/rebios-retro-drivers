@@ -76,9 +76,12 @@ static int nv_submit_admin_sync(nvme_dev_t *d, const nvme_sqe_t *cmd, uint32_t *
         osal_mb();
         status = cqe->status;
         if ((status & 1u) == d->acq_phase) {
-            uint16_t sc = (uint16_t)(status >> 1);
-            uint16_t got_cid = cqe->cid;
-            uint32_t res = cqe->result;
+            uint16_t sc, got_cid;
+            uint32_t res;
+            osal_mb(); /* ensure cid/result read strictly after phase bit observed */
+            sc = (uint16_t)(status >> 1);
+            got_cid = cqe->cid;
+            res = cqe->result;
 
             d->acq_head = (uint16_t)(d->acq_head + 1u);
             if (d->acq_head >= d->admin_depth) {
@@ -371,12 +374,12 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
     rc = nv_submit_admin_sync(d, &cmd, NULL);
     if (rc != NVME_OK) return rc;
 
-    /* 8. Create I/O SQ #1 (PC=1, CQID=1) */
+    /* 8. Create I/O SQ #1 (PC=1, QPRIO=Medium [Intel 600p/SM2260 quirk], CQID=1) */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADMIN_CREATE_SQ;
     cmd.prp1 = d->iosq_phys;
     cmd.cdw10 = (((uint32_t)(d->io_depth - 1u)) << 16) | 1u; /* QID=1 */
-    cmd.cdw11 = (1u << 16) | 1u;                             /* CQID=1, PC=1 */
+    cmd.cdw11 = (1u << 16) | (2u << 1) | 1u;                 /* CQID=1, QPRIO=MEDIUM, PC=1 */
     rc = nv_submit_admin_sync(d, &cmd, NULL);
     if (rc != NVME_OK) return rc;
 
@@ -610,6 +613,7 @@ int nvme_handle_irq(nvme_dev_t *d, int *completed_out, int *status_out) {
         if ((status & 1u) != d->iocq_phase) {
             break;
         }
+        osal_mb(); /* ensure cid read strictly after phase bit observed */
         serviced = 1;
         got_cid = cqe->cid;
         sc = (uint16_t)(status >> 1);
