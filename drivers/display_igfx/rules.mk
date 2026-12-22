@@ -7,7 +7,6 @@ IGFX_BUILD := $(BUILD)/display_igfx
 TARGETS  += $(DIST)/igfx98.drv
 TARGETS  += $(DIST)/igfx98.vxd
 TARGETS  += $(DIST)/vmhal9x.dll
-TARGETS  += $(EXP)/igfx98_vga.inf
 INF_SRCS += $(IGFX_SRC)/igfx98.inf
 
 IGFX_WCC    := $(WATCOM_BIN)/wcc
@@ -19,7 +18,7 @@ IGFX_WRC    := $(WATCOM_BIN)/wrc
 
 IGFX_INCS     := -I$(WATCOM)/h/win -I$(IGFX_SRC)/ddk -I$(IGFX_SRC) -Icommon -I$(WATCOM)/h
 IGFX_VERFLAGS := -DDRV_VER_BUILD=130
-IGFX_CFLAGS16 := -q -wx -s -zu -zls -6 -fp6 -wcd=303 -zW -DVESA $(IGFX_VERFLAGS) $(IGFX_INCS)
+IGFX_CFLAGS16 := -q -wx -s -zu -zls -6 -fp6 -wcd=303 -zW -DVESA -DHWBLT $(IGFX_VERFLAGS) $(IGFX_INCS)
 IGFX_CFLAGS32 := -q -wx -s -zls -mf -DVXD32 -DVESA -fpi87 -ei -oeatxhn -6s -fp6 -d0 -wcd=303 $(IGFX_VERFLAGS) $(IGFX_INCS)
 
 IGFX_DRV_C_OBJS := \
@@ -71,7 +70,7 @@ $(IGFX_DRV_C_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.c $(IGFX_HDRS) | $(IGFX_B
 	$(IGFX_WCC) $(IGFX_CFLAGS16) -fo=$@ $<
 
 $(IGFX_DRV_ASM_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.asm | $(IGFX_BUILD)/dirs.stamp
-	$(IGFX_WASM) -q $(IGFX_VERFLAGS) -fo=$@ $<
+	$(IGFX_WASM) -q -DHWBLT $(IGFX_VERFLAGS) -fo=$@ $<
 
 # 32-bit PM32 ring-0 MiniVDD objects
 $(IGFX_VXD_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.c $(IGFX_HDRS) common/rebios_mtrr.h | $(IGFX_BUILD)/dirs.stamp
@@ -192,15 +191,15 @@ $(DIST)/igfx98.vxd: $(IGFX_VXD_OBJS) $(IGFX_BUILD)/igfx98_vxd.lnk $(IGFX_SRC)/fi
 	$(IGFX_WLINK) op quiet @$(IGFX_BUILD)/igfx98_vxd.lnk
 	$(PYTHON) $(IGFX_SRC)/fixlink.py -vxd32 $@
 
-# 32-bit DirectDraw 2D HAL DLL (freestanding MinGW, kernel32-only + CRT_OBJ)
-$(IGFX_BUILD)/vmhal9x.o: $(IGFX_SRC)/vmhal9x.c $(IGFX_SRC)/3d_accel.h | $(IGFX_BUILD)/dirs.stamp
-	$(CC) $(CFLAGS_APP) -mpreferred-stack-boundary=2 -I$(IGFX_SRC) -c $< -o $@
+# 32-bit DirectDraw + Direct3D 7/8/9 HAL DLL (freestanding MinGW, kernel32-only + CRT_OBJ)
+$(IGFX_BUILD)/vmhal9x.o: $(IGFX_SRC)/vmhal9x.c $(IGFX_SRC)/3d_accel.h drivers/display_igfx2k/igfx_d3d_rast.h | $(IGFX_BUILD)/dirs.stamp
+	$(CC) $(CFLAGS_APP) -mpreferred-stack-boundary=2 -I$(IGFX_SRC) -Idrivers/display_igfx2k -c $< -o $@
 
-$(DIST)/vmhal9x.dll: $(IGFX_BUILD)/vmhal9x.o $(IGFX_SRC)/vmhal9x.def $(CRT_OBJ) tools/pe_fixup.py | dirs
+$(IGFX_BUILD)/igfx_d3d_rast98.o: drivers/display_igfx2k/igfx_d3d_rast.c drivers/display_igfx2k/igfx_d3d_rast.h | $(IGFX_BUILD)/dirs.stamp
+	$(CC) $(CFLAGS_APP) -mpreferred-stack-boundary=2 -Idrivers/display_igfx2k -c $< -o $@
+
+$(DIST)/vmhal9x.dll: $(IGFX_BUILD)/vmhal9x.o $(IGFX_BUILD)/igfx_d3d_rast98.o $(IGFX_SRC)/vmhal9x.def $(CRT_OBJ) tools/pe_fixup.py | dirs
 	$(CC) -nostdlib -shared -Wl,--entry,_DllMain@12 -Wl,--kill-at -Wl,--enable-stdcall-fixup \
-		-Wl,--image-base,0x6E800000 -Wl,--subsystem,windows:4.0 -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \
-		-Wl,--strip-debug $(IGFX_BUILD)/vmhal9x.o $(CRT_OBJ) $(IGFX_SRC)/vmhal9x.def -lkernel32 -o $@
-	$(PYTHON) tools/pe_fixup.py --dll $@
-
-$(EXP)/igfx98_vga.inf: $(IGFX_SRC)/igfx98_vga.inf | dirs
-	cp $< $@
+		-Wl,--image-base,0xB1000000 -Wl,--subsystem,windows:4.0 -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \
+		-Wl,--strip-debug $(IGFX_BUILD)/vmhal9x.o $(IGFX_BUILD)/igfx_d3d_rast98.o $(CRT_OBJ) $(IGFX_SRC)/vmhal9x.def -lkernel32 -o $@
+	$(PYTHON) tools/pe_fixup.py --shared-dll $@

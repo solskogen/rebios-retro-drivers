@@ -219,6 +219,7 @@ void __declspec(naked) Device_IO_Control_entry()
 		push esi /* struct DIOCParams */
 		push ebx /* VMHandle */
 		call Device_IO_Control_proc
+		clc
 		retn
 	}
 }
@@ -403,6 +404,18 @@ WORD __stdcall VXD_API_Proc(PCRS_32 state)
 			FBHDA_access_rect(state->Client_EBX, state->Client_ECX, state->Client_ESI, state->Client_EDI);
 			rc = 1;
 			break;
+		case OP_FBHDA_BLIT_COPY:
+			{
+				DWORD dx = state->Client_EBX & 0xFFFFUL;
+				DWORD dy = (state->Client_EBX >> 16) & 0xFFFFUL;
+				DWORD sx = state->Client_ECX & 0xFFFFUL;
+				DWORD sy = (state->Client_ECX >> 16) & 0xFFFFUL;
+				DWORD w  = state->Client_ESI & 0xFFFFUL;
+				DWORD h  = (state->Client_ESI >> 16) & 0xFFFFUL;
+				state->Client_ECX = FBHDA_blit_copy(dx, dy, sx, sy, w, h) ? 1UL : 0UL;
+				rc = 1;
+				break;
+			}
 		case OP_FBHDA_SWAP:
 			{
 				BOOL rs;

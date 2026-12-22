@@ -49,6 +49,7 @@ RGBQUAD FAR *lpColorTable = 0;      /* Current color table. */
 
 static BYTE bReEnabling = 0;        /* Set when re-enabling PDEV. */
 static WORD wDIBPdevSize = 0;
+static WORD wLastEnabledBpp = 0;
 
 
 /* 1bpp Color Table (non-palettized). */
@@ -164,7 +165,10 @@ VOID WINAPI __loadds EndAccess_VXD( LPPDEVICE lpDevice, WORD wFlags )
 	}
 	if(wFlags & CURSOREXCLUDE)
 	{
-		FBHDA_access_end(0);
+		if(hda == NULL || (hda->res0 & FBHDA_RES0_ASYNC_ACTIVE) == 0UL)
+		{
+			FBHDA_access_end(0);
+		}
 	}
 }
 
@@ -235,7 +239,7 @@ UINT WINAPI __loadds Enable( LPVOID lpDevice, UINT style, LPSTR lpDeviceType,
             }
             lpColorTable = &lpInfo->bmiColors;
 
-            if( !bReEnabling ) {
+            if( !bReEnabling || wLastEnabledBpp > 8 ) {
                 _fmemcpy( lpColorTable, lpDefaultClr, wPalCnt );
                 /* For 8bpp, fix up the rest of the palette. */
                 if( wBpp == 8 ) {
@@ -313,6 +317,7 @@ UINT WINAPI __loadds Enable( LPVOID lpDevice, UINT style, LPSTR lpDeviceType,
         
         DDCreateDriverObject(1);
         
+        wLastEnabledBpp = wBpp;
         wEnabled = 1;
         
         return( 1 );
@@ -420,7 +425,8 @@ UINT WINAPI __loadds Enable( LPVOID lpDevice, UINT style, LPSTR lpDeviceType,
             lpInfo->dpPalReserved = 0;
             lpInfo->dpColorRes    = 0;
             lpInfo->dpRaster     |= RC_DIBTODEV;
-            lpInfo->dpDEVICEsize += sizeof( BITMAPINFOHEADER );
+            /* Always reserve 256-entry color table space so dynamic 32bpp->8bpp ReEnable never overflows lpDevice */
+            lpInfo->dpDEVICEsize += sizeof( BITMAPINFOHEADER ) + 256 * 4;
         } else if( wBpp < 8 ) {
             WORD    wCount;
 

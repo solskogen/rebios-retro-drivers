@@ -854,3 +854,24 @@ void __cdecl Time_Slice_Sleep(DWORD timeoutMS)
 	_asm mov eax, [timeoutMS];
 	VMMCall(Time_Slice_Sleep);
 }
+
+DWORD Get_Cur_Thread_Handle(void)
+{
+	DWORD th = 0;
+	_asm push edi
+	VMMCall(Get_Cur_Thread_Handle);
+	_asm mov [th], edi
+	_asm pop edi
+	return th;
+}
+
+void Adjust_Thread_Exec_Priority(DWORD thread_handle, LONG delta)
+{
+	_asm push eax
+	_asm push edi
+	_asm mov edi, [thread_handle]
+	_asm mov eax, [delta]
+	VMMCall(Adjust_Thread_Exec_Priority);
+	_asm pop edi
+	_asm pop eax
+}

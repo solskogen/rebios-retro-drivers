@@ -9,13 +9,13 @@ Single-file driver packs for the **Radxa X2L** (Intel Celeron J4125 / Gemini Lak
 > **Real-hardware status (Radxa X2L under stock ReBIOS, UEFI HPET = Disabled):**
 > - **Windows XP x64 (NT 5.2, AMD64):** **Verified working** — NVMe boot (`nvme2k.sys`), clean reboots with USB storage attached (`usbsto2k.sys`), crisp HDMI audio (`hda2k.sys`), display, networking, and platform drivers all working on real hardware.
 > - **Windows 2000 SP4:** NVMe boot, desktop, drivers, and HDMI audio verified on real hardware (shares the `usbsto2k.sys` and `hda2k.sys` fixes).
-> - **Windows 98 SE:** Built and verified via static + 14/14 QEMU hardware-core tests; real-hardware testing pending.
+> - **Windows 98 SE:** **Verified working** on real hardware — NVMe boot (`nvme98.mpd`), SATA AHCI (`ahci98.mpd`), Realtek GbE (`r8168_98.sys`), display (`igfx98` with WC MTRR, 2D WRAM blits, DirectDraw, and Direct3D 7/8/9 HAL), audio, and platform drivers all working with zero Device Manager conflicts.
 
 ## Included Drivers
 
 | Device | Hardware ID | Windows 98 SE | Win2k / XP x86 / XP x64 |
 |---|---|---|---|
-| Intel UHD Graphics 600 (Gemini Lake) | `PCI\VEN_8086&DEV_3185` | `igfx98.drv` + `igfx98.vxd` + `vmhal9x.dll` | `igfx2k.sys` + `igfx2kd.dll` (WC MTRR + DDraw 2D HAL + SW D3D 7/8/9 HAL) |
+| Intel UHD Graphics 600 (Gemini Lake) | `PCI\VEN_8086&DEV_3185` | `igfx98.drv` + `igfx98.vxd` + `vmhal9x.dll` (WC MTRR + DDraw 2D HAL + SW D3D 7/8/9 HAL) | `igfx2k.sys` + `igfx2kd.dll` (WC MTRR + DDraw 2D HAL + SW D3D 7/8/9 HAL) |
 | NVMe SSD (Intel 600p & generic) | `PCI\VEN_8086&DEV_F1A5`, `PCI\CC_010802` | `nvme98.mpd` | `nvme2k.sys` (`Start=0` boot-capable, strictly ordered QD=1, 32-bit DMA) |
 | Intel Gemini Lake SATA AHCI | `PCI\VEN_8086&DEV_31E3`, `PCI\CC_010601` | `ahci98.mpd` | `ahci2k.sys` (`Start=0` boot-capable) |
 | Intel Gemini Lake eMMC & SD Card | `PCI\VEN_8086&DEV_31CC` (eMMC), `31CA` (SD) | `emmc98.mpd` | `emmc2k.sys` (`Start=0` boot-capable) |
@@ -52,7 +52,9 @@ Use an **MBR (`msdos`)** partition table with two primary partitions:
 4. Once on the desktop, run `x2l98.exe` and reboot (`x2l98.exe` automatically applies `MaxPhysPage=20000` / `MaxFileCache=65536` to `SYSTEM.INI`). Leave **Enable xHCI full USB 3.0 takeover** *unchecked* when booting from USB; check it when booting from internal NVMe/eMMC.
 
 - **CLI flags:** `/S` (`/SILENT`), `/NOREBOOT`, `/NOIGFX`, `/XHCITAKEOVER`, `/NORAMLIMIT`, `/REINSTALL`, `/EXTRACT:<dir>`, `/?` (`/H`).
-- **Safe Mode VGA fallback:** `dist/win98/experimental/igfx98_vga.inf`.
+- **Entering MS-DOS mode when booting from NVMe:** Once `nvme98.mpd` initializes the NVMe controller, it replaces SeaBIOS's real-mode NVMe queues, so a warm **Start → Shut Down → Restart in MS-DOS mode** (which exits protected mode without rebooting through BIOS) will hang or fail to read `COMMAND.COM`. To enter real-mode MS-DOS cleanly:
+  - Hold `Ctrl` (or press `F8`) at boot and select **Command prompt only** (or set `BootGUI=0` in `C:\MSDOS.SYS` and launch Windows manually with `win`), **or**
+  - Edit `C:\WINDOWS\Exit to Dos.pif` (or any DOS `.pif` shortcut) → **Properties → Program → Advanced → MS-DOS mode → Specify a new MS-DOS configuration** so Windows 98 performs a full reboot through SeaBIOS when switching to/from MS-DOS mode.
 
 ## How to Install Windows 2000 SP4 / Windows XP (32-bit) / XP x64
 
@@ -76,6 +78,7 @@ make win2k         # Build Windows 2000 SP4 / XP x86 pack only
 make winxp64       # Build Windows XP x64 pack only
 make host-tests    # Run host ASan+UBSan, ABI, FP-safety, and kernel stack-frame tests
 make qemu-tests    # Run all 14 bare-metal QEMU hardware-core tests
+make analyze       # Run clang-tidy + Clang Static Analyzer across all C sources
 ```
 
 Requires `i686-w64-mingw32-gcc`, `x86_64-w64-mingw32-gcc`, Open Watcom v2 (`/opt/watcom`), `qemu-system-i386`, and Python 3. See [DEVELOPMENT.md](DEVELOPMENT.md) for technical architecture and verification notes.

@@ -207,6 +207,44 @@ void FBHDA_access_rect(DWORD left, DWORD top, DWORD right, DWORD bottom)
 	}
 }
 
+BOOL FBHDA_blit_copy(DWORD dx, DWORD dy, DWORD sx, DWORD sy, DWORD w, DWORD h)
+{
+	static DWORD sDst;
+	static DWORD sSrc;
+	static DWORD sExt;
+	static WORD status;
+
+	sDst = (dx & 0xFFFFUL) | ((dy & 0xFFFFUL) << 16);
+	sSrc = (sx & 0xFFFFUL) | ((sy & 0xFFFFUL) << 16);
+	sExt = (w  & 0xFFFFUL) | ((h  & 0xFFFFUL) << 16);
+	status = 0;
+
+	_asm
+	{
+		.386
+		push eax
+		push edx
+		push ebx
+		push ecx
+		push esi
+
+		mov edx, OP_FBHDA_BLIT_COPY
+		mov ebx, [sDst]
+		mov ecx, [sSrc]
+		mov esi, [sExt]
+		call dword ptr [VXD_VM]
+		mov [status], cx
+
+		pop esi
+		pop ecx
+		pop ebx
+		pop edx
+		pop eax
+	}
+
+	return status == 0 ? FALSE : TRUE;
+}
+
 BOOL FBHDA_swap(DWORD offset, DWORD flags)
 {
 	static DWORD sOffset;

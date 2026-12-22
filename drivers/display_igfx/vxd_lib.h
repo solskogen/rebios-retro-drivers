@@ -118,6 +118,9 @@ void Cancel_Time_Out(DWORD handle);
 #ifndef ERROR_SUCCESS
 #define ERROR_SUCCESS 0
 #endif
+#ifndef REG_DWORD
+#define REG_DWORD 0x0004
+#endif
 
 /* debug */
 #ifdef DBGPRINT
@@ -143,6 +146,8 @@ void critical_section_enter();
 void critical_section_leave();
 
 void __cdecl Time_Slice_Sleep(DWORD timeoutMS);
+DWORD Get_Cur_Thread_Handle(void);
+void Adjust_Thread_Exec_Priority(DWORD thread_handle, LONG delta);
 
 /* VWIN32 */
 DWORD __cdecl VWIN32_CreateRing0Thread(DWORD stack_size, DWORD data, void *entry, void *fail_callback_async, DWORD *pR0Handle);

@@ -142,25 +142,33 @@ void WINAPI __loadds CheckCursor( void )
  */
 #ifdef HWBLT
 
-extern BOOL WINAPI (* BitBltDevProc)( LPDIBENGINE, WORD, WORD, LPPDEVICE, WORD, WORD,
-                                      WORD, WORD, DWORD, LPBRUSH, LPDRAWMODE );
+#define ROP3_SRCCOPY    0x00CC0020UL
 
-/* See if a hardware BitBlt can be done. */
+/* Fast 32-bit ring-0 BitBlt for primary-screen SRCCOPY (window moves/scrolls).
+ * Solid/pattern fills go through DIB_BitBlt directly into WB-cached WRAM so
+ * DIBENG handles brush realization and color formats accurately at all bpps. */
 BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDestDev, WORD wDestX, WORD wDestY, LPPDEVICE lpSrcDev,
                     WORD wSrcX, WORD wSrcY, WORD wXext, WORD wYext, DWORD dwRop3,
                     LPBRUSH lpPBrush, LPDRAWMODE lpDrawMode )
 {
-    WORD    dstFlags = lpDestDev->deFlags;
-
-    /* The destination must be video memory and not busy. */
-    if( (dstFlags & VRAM) && !(dstFlags & BUSY) ) {
-        /* If palette translation is needed, only proceed if source
-         * and destination device are identical.
-         */
-        if( !(dstFlags & PALETTE_XLAT) || (lpDestDev == lpSrcDev) ) {
-            /* If there is a hardware acceleration callback, use it. */
-            if( BitBltDevProc ) {
-                return( BitBltDevProc( lpDestDev, wDestX, wDestY, lpSrcDev, wSrcX, wSrcY, wXext, wYext, dwRop3, lpPBrush, lpDrawMode ) );
+    if( dwRop3 == ROP3_SRCCOPY && wEnabled && mouse_vxd && hda != NULL &&
+        lpDestDev != NULL && lpDestDev == lpDriverPDevice &&
+        lpSrcDev == (LPPDEVICE)lpDestDev &&
+        wXext > 0 && wYext > 0 ) {
+        WORD dstFlags = lpDestDev->deFlags;
+        if( (dstFlags & (VRAM | BUSY | PALETTE_XLAT | BANKEDVRAM | NOT_FRAMEBUFFER)) == VRAM &&
+            lpDestDev->deBitsOffset == hda->surface &&
+            (short)wDestX >= 0 && (short)wDestY >= 0 &&
+            (short)wSrcX >= 0 && (short)wSrcY >= 0 &&
+            ((DWORD)wDestX + (DWORD)wXext) <= lpDestDev->deWidth &&
+            ((DWORD)wDestY + (DWORD)wYext) <= lpDestDev->deHeight &&
+            ((DWORD)wSrcX + (DWORD)wXext) <= lpDestDev->deWidth &&
+            ((DWORD)wSrcY + (DWORD)wYext) <= lpDestDev->deHeight ) {
+            if( wDestX == wSrcX && wDestY == wSrcY ) {
+                return( TRUE );
+            }
+            if( FBHDA_blit_copy( wDestX, wDestY, wSrcX, wSrcY, wXext, wYext ) ) {
+                return( TRUE );
             }
         }
     }

@@ -19,9 +19,8 @@ GRP_DISPLAY  = 1 << 4
 GRP_NET      = 1 << 5
 GRP_PLATFORM = 1 << 6
 
-# Destination kinds (must match installer/lpiota98.c)
+# Destination kinds (must match installer/x2l98.c)
 DEST_INF         = 0  # Stage in %WINDIR%\X2L98\ only
-DEST_EXP_INF     = 1  # Stage in %WINDIR%\X2L98\EXP\ only
 DEST_SYS_DRIVERS = 2  # Stage + pre-deploy to %WINDIR%\SYSTEM32\DRIVERS\
 DEST_IOSUBSYS    = 3  # Stage + pre-deploy to %WINDIR%\SYSTEM\IOSUBSYS\
 DEST_SYSTEM      = 4  # Stage + pre-deploy to %WINDIR%\SYSTEM\
@@ -50,12 +49,11 @@ PAYLOAD_MANIFEST = [
     # Audio HDA + ALC269VC + GLK HDMI
     ("hda98.inf",                    "hda98.inf",              GRP_AUDIO,    DEST_INF),
     ("hda98.sys",                    "hda98.sys",              GRP_AUDIO,    DEST_SYS_DRIVERS),
-    # Display VBE/GOP + DirectDraw 2D HAL + Safe VGA fallback INF
+    # Display VBE/GOP + DirectDraw 2D + Direct3D 7/8/9 HAL
     ("igfx98.inf",                   "igfx98.inf",             GRP_DISPLAY,  DEST_INF),
     ("igfx98.drv",                   "igfx98.drv",             GRP_DISPLAY,  DEST_SYSTEM),
     ("igfx98.vxd",                   "igfx98.vxd",             GRP_DISPLAY,  DEST_SYSTEM),
     ("vmhal9x.dll",                  "vmhal9x.dll",            GRP_DISPLAY,  DEST_SYSTEM),
-    ("experimental/igfx98_vga.inf",  "igfx98_vga.inf",         GRP_DISPLAY,  DEST_EXP_INF),
     # Networking (onboard RTL8111H / RTL8168h PCIe GbE)
     ("r8168_98.inf",                 "r8168_98.inf",           GRP_NET,      DEST_INF),
     ("r8168_98.sys",                 "r8168_98.sys",           GRP_NET,      DEST_SYSTEM),
@@ -224,7 +222,6 @@ def main() -> int:
         "#define GRP_ALL       0x7Fu",
         "",
         "#define DEST_INF         0u",
-        "#define DEST_EXP_INF     1u",
         "#define DEST_SYS_DRIVERS 2u",
         "#define DEST_IOSUBSYS    3u",
         "#define DEST_SYSTEM      4u",

@@ -171,6 +171,7 @@ typedef struct _blit_t
 	DWORD src_ex;
 	DWORD src_sy;
 	DWORD src_ey;
+	DWORD src_fbstart;
 	DWORD num_changes;
 	blit_rect_t rects[BLIT_MAX_RECTS];
 	DWORD num_rects;
@@ -187,6 +188,7 @@ void wram_clear_target(blit_t *blit);
 void wram_clear();
 BOOL wram_swap(void *virtptr, blit_t *blit);
 void wram_changes(blit_t *blit, DWORD sx, DWORD sy, DWORD ex, DWORD ey);
+BOOL wram_copy_rect(DWORD dx, DWORD dy, DWORD sx, DWORD sy, DWORD w, DWORD h);
 
 #define WRAM_MIN_MB 4
 

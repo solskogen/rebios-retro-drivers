@@ -91,33 +91,33 @@ void wram_free(void)
 	}
 }
 
-static DWORD readpx8(DWORD x, DWORD y)
+static DWORD readpx8(DWORD fbstart, DWORD x, DWORD y)
 {
-	BYTE index = ((BYTE*)wram)[wram->regs.s.fbstart + wram->regs.s.pitch*y + x];
+	BYTE index = ((BYTE*)wram)[fbstart + wram->regs.s.pitch*y + x];
 	return wram->palette[index].dw;
 }
 
-static DWORD readpx32(DWORD x, DWORD y)
+static DWORD readpx32(DWORD fbstart, DWORD x, DWORD y)
 {
-	DWORD *ptr32 = (DWORD*)(&(((BYTE*)wram)[wram->regs.s.fbstart + wram->regs.s.pitch*y]));
+	DWORD *ptr32 = (DWORD*)(&(((BYTE*)wram)[fbstart + wram->regs.s.pitch*y]));
 	return ptr32[x];
 }
 
-static DWORD readpx24(DWORD x, DWORD y)
+static DWORD readpx24(DWORD fbstart, DWORD x, DWORD y)
 {
-	DWORD *ptr32 = (DWORD*)(&(((BYTE*)wram)[wram->regs.s.fbstart + wram->regs.s.pitch*y + x*3]));
+	DWORD *ptr32 = (DWORD*)(&(((BYTE*)wram)[fbstart + wram->regs.s.pitch*y + x*3]));
 	return (*ptr32) & 0x00FFFFFF; /* little endian only */
 }
 
-static DWORD readpx16(DWORD x, DWORD y)
+static DWORD readpx16(DWORD fbstart, DWORD x, DWORD y)
 {
-	WORD px16 = ((WORD*)(&(((BYTE*)wram)[wram->regs.s.fbstart + wram->regs.s.pitch*y])))[x];
+	WORD px16 = ((WORD*)(&(((BYTE*)wram)[fbstart + wram->regs.s.pitch*y])))[x];
 	return ((px16 & 0xF800) << 8) | ((px16 & 0x07E0) << 5) | ((px16 & 0x001F) << 3);
 }
 
-static DWORD readpx15(DWORD x, DWORD y)
+static DWORD readpx15(DWORD fbstart, DWORD x, DWORD y)
 {
-	WORD px16 = ((WORD*)(&(((BYTE*)wram)[wram->regs.s.fbstart + wram->regs.s.pitch*y])))[x];
+	WORD px16 = ((WORD*)(&(((BYTE*)wram)[fbstart + wram->regs.s.pitch*y])))[x];
 	return ((px16 & 0x7C00) << 9) | ((px16 & 0x03E0) << 6) | ((px16 & 0x001F) << 3);
 }
 
@@ -146,7 +146,7 @@ static void writepx24(blit_t *blit, DWORD x, DWORD y, DWORD px32)
 	ptr8[2] = (BYTE)((px32 >> 16) & 0xFF);
 }
 
-typedef DWORD (*readfn_h)(DWORD x, DWORD y);
+typedef DWORD (*readfn_h)(DWORD fbstart, DWORD x, DWORD y);
 typedef void (*writefn_h)(blit_t *blit, DWORD x, DWORD y, DWORD px32);
 
 #define SWAP_RB32(_px) ((((_px) & 0x0000FFUL) << 16) | ((_px) & 0x00FF00UL) | \
@@ -182,9 +182,26 @@ void wram_blit(blit_t *blit)
 	LONG cursor_ey = wram->regs.s.cursor_y + wram->regs.s.cursor_h;
 	DWORD scans = blit->dst_scans;
 	DWORD row_px;
+	DWORD fbstart;
 
-	if(blit->src_sx >= blit->src_ex || blit->src_sy >= blit->src_ey) return;
+	if(wram == NULL || blit == NULL) return;
+	fbstart = (blit->src_fbstart >= WRAM_FB_TOP && blit->src_fbstart < wram->regs.s.size)
+		? blit->src_fbstart : wram->regs.s.fbstart;
 	if(scans == 0) scans = 1;
+	if(blit->src_ex > wram->regs.s.width)  blit->src_ex = wram->regs.s.width;
+	if(blit->src_ey > wram->regs.s.height) blit->src_ey = wram->regs.s.height;
+	if(blit->dst_padx < blit->dst_w && blit->dst_pady < blit->dst_h)
+	{
+		DWORD max_x = (blit->dst_w - blit->dst_padx) / scans;
+		DWORD max_y = (blit->dst_h - blit->dst_pady) / scans;
+		if(blit->src_ex > max_x) blit->src_ex = max_x;
+		if(blit->src_ey > max_y) blit->src_ey = max_y;
+	}
+	else
+	{
+		return;
+	}
+	if(blit->src_sx >= blit->src_ex || blit->src_sy >= blit->src_ey) return;
 	row_px = blit->src_ex - blit->src_sx;
 
 	/* Fast scanline path: 32bpp -> 32bpp unscaled without gamma (typical GOP 1920x1080x32).
@@ -193,7 +210,7 @@ void wram_blit(blit_t *blit)
 	if(wram->regs.s.mode == MODE_32 && blit->dst_mode == MODE_32 &&
 		scans == 1 && !wram->regs.s.gamma_enable)
 	{
-		BYTE *src_base = &(((BYTE*)wram)[wram->regs.s.fbstart]);
+		BYTE *src_base = &(((BYTE*)wram)[fbstart]);
 		BYTE *dst_base = blit->dst[0].px8;
 		DWORD src_pitch = wram->regs.s.pitch;
 		DWORD dst_pitch = blit->dst_pitch;
@@ -256,7 +273,7 @@ void wram_blit(blit_t *blit)
 		 wram->regs.s.mode == MODE_8) &&
 		row_px <= WRAM_ROW_BUF_PX && scans <= (WRAM_ROW_BUF_PX / row_px))
 	{
-		BYTE *src_base = &(((BYTE*)wram)[wram->regs.s.fbstart]);
+		BYTE *src_base = &(((BYTE*)wram)[fbstart]);
 		BYTE *dst_base = blit->dst[0].px8;
 		DWORD src_pitch = wram->regs.s.pitch;
 		DWORD dst_pitch = blit->dst_pitch;
@@ -353,7 +370,7 @@ void wram_blit(blit_t *blit)
 	/* Direct 8bpp -> 8bpp path (for 8bpp-only VBE hardware modes) */
 	if(wram->regs.s.mode == MODE_8 && blit->dst_mode == MODE_8)
 	{
-		BYTE *src_base = &(((BYTE*)wram)[wram->regs.s.fbstart]);
+		BYTE *src_base = &(((BYTE*)wram)[fbstart]);
 		BYTE *dst_base = blit->dst[0].px8;
 		DWORD src_pitch = wram->regs.s.pitch;
 		DWORD dst_pitch = blit->dst_pitch;
@@ -410,7 +427,7 @@ void wram_blit(blit_t *blit)
 	{
 		for(x = blit->src_sx; x < blit->src_ex; x++)
 		{
-			px.dw = readfn(x, y);
+			px.dw = readfn(fbstart, x, y);
 			if(wram->regs.s.gamma_enable)
 			{
 				px.c.r = wram->gamma.red[px.c.r];
@@ -611,4 +628,126 @@ void wram_changes(blit_t *blit, DWORD sx, DWORD sy, DWORD ex, DWORD ey)
 	}
 
 	blit->num_changes++;
+}
+
+static void copy_row_backward(BYTE *dst, const BYTE *src, DWORD len)
+{
+	DWORD dw_count = len >> 2;
+	DWORD tail = len & 3;
+	const BYTE *src_end = src + len;
+	BYTE *dst_end = dst + len;
+
+	if(tail > 0)
+	{
+		_asm
+		{
+			push esi
+			push edi
+			push ecx
+			std
+			mov esi, [src_end]
+			dec esi
+			mov edi, [dst_end]
+			dec edi
+			mov ecx, [tail]
+			rep movsb
+			cld
+			pop ecx
+			pop edi
+			pop esi
+		}
+		src_end -= tail;
+		dst_end -= tail;
+	}
+	if(dw_count > 0)
+	{
+		_asm
+		{
+			push esi
+			push edi
+			push ecx
+			std
+			mov esi, [src_end]
+			sub esi, 4
+			mov edi, [dst_end]
+			sub edi, 4
+			mov ecx, [dw_count]
+			rep movsd
+			cld
+			pop ecx
+			pop edi
+			pop esi
+		}
+	}
+}
+
+BOOL wram_copy_rect(DWORD dx, DWORD dy, DWORD sx, DWORD sy, DWORD w, DWORD h)
+{
+	DWORD bpp_bytes;
+	DWORD row_bytes;
+	DWORD pitch;
+	BYTE *fb;
+	DWORD y;
+
+	if(wram == NULL || w == 0 || h == 0)
+	{
+		return FALSE;
+	}
+	if(dx >= wram->regs.s.width || dy >= wram->regs.s.height ||
+	   sx >= wram->regs.s.width || sy >= wram->regs.s.height ||
+	   w > (wram->regs.s.width - dx) || h > (wram->regs.s.height - dy) ||
+	   w > (wram->regs.s.width - sx) || h > (wram->regs.s.height - sy))
+	{
+		return FALSE;
+	}
+
+	switch(wram->regs.s.mode)
+	{
+		case MODE_32: bpp_bytes = 4; break;
+		case MODE_24: bpp_bytes = 3; break;
+		case MODE_16:
+		case MODE_15: bpp_bytes = 2; break;
+		case MODE_8:  bpp_bytes = 1; break;
+		default:      return FALSE;
+	}
+
+	if(dx == sx && dy == sy)
+	{
+		return TRUE;
+	}
+
+	pitch = wram->regs.s.pitch;
+	row_bytes = w * bpp_bytes;
+	fb = ((BYTE*)wram) + wram->regs.s.fbstart;
+
+	if(dy > sy)
+	{
+		for(y = h; y > 0; y--)
+		{
+			DWORD row = y - 1;
+			BYTE *dst_row = fb + pitch * (dy + row) + dx * bpp_bytes;
+			const BYTE *src_row = fb + pitch * (sy + row) + sx * bpp_bytes;
+			memcpy(dst_row, src_row, row_bytes);
+		}
+	}
+	else if(dy == sy && dx > sx && dx < (sx + w))
+	{
+		for(y = 0; y < h; y++)
+		{
+			BYTE *dst_row = fb + pitch * (dy + y) + dx * bpp_bytes;
+			const BYTE *src_row = fb + pitch * (sy + y) + sx * bpp_bytes;
+			copy_row_backward(dst_row, src_row, row_bytes);
+		}
+	}
+	else
+	{
+		for(y = 0; y < h; y++)
+		{
+			BYTE *dst_row = fb + pitch * (dy + y) + dx * bpp_bytes;
+			const BYTE *src_row = fb + pitch * (sy + y) + sx * bpp_bytes;
+			memcpy(dst_row, src_row, row_bytes);
+		}
+	}
+
+	return TRUE;
 }

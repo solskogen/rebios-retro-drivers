@@ -90,6 +90,10 @@ typedef struct VMDAHAL
   DDHAL_DDEXEBUFCALLBACKS_t d3dhal_exebuffcallbacks;
   
 	BOOL invalid;
+	WORD pad_d3d;
+	BYTE d3d_global_buf[192];
+	BYTE d3d_callbacks_buf[140];
+	BYTE d3d_texfmts_buf[6 * 108];
 } VMDAHAL_t;
 #pragma pack(pop)
 

@@ -51,7 +51,6 @@ THE SOFTWARE.
 
 WORD wScreenX       = 0;
 WORD wScreenY       = 0;
-WORD BitBltDevProc  = 0;
 WORD wPDeviceFlags  = 0;
 
 /* FBHDA structure pointers */
@@ -229,8 +228,6 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
         wScreenX = hda->width;
         wScreenY = hda->height;
         wScreenPitchBytes = hda->pitch;
-
-        BitBltDevProc     = NULL;       /* No acceleration implemented. */
 
         wPDeviceFlags     = MINIDRIVER | VRAM | OFFSCREEN;
         if( wBpp == 16 ) {

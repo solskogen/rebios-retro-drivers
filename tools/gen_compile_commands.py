@@ -103,6 +103,7 @@ def build_entries() -> list[dict]:
                 "-Wno-unused-parameter", "-fno-builtin", "-march=i586", "-D_X86_=1",
                 "-isystem", "/usr/i686-w64-mingw32/include",
                 f"-I{ROOT}/drivers/display_igfx",
+                f"-I{ROOT}/drivers/display_igfx2k",
             ])
         elif rel.startswith("drivers/display_igfx2k/"):
             add(rel, XP64_COMMON + [f"-I{ROOT}/drivers/display_igfx2k/inc"])

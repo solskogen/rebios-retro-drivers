@@ -35,6 +35,8 @@ THE SOFTWARE.
 #include "wram.h"
 #include "async.h"
 
+extern FBHDA_t *hda;
+
 static DWORD screen_time = ASYNC_DEFAULT; // 60 Hz
 static blit_t *blit = NULL;
 static draw_callback_h draw_callback = NULL;
@@ -47,6 +49,7 @@ static BOOL thead_init = FALSE;
 static volatile BOOL async_active = FALSE;
 
 #define TIME_MIN_PLAN 4
+#define ASYNC_HIGH_PRI_BOOST 0x1000L
 
 BOOL async_blit_init(blit_t *blitptr, draw_callback_h cbptr)
 {
@@ -86,25 +89,35 @@ BOOL async_is_active()
 
 void __stdcall async_thread_main(DWORD dwStartParam)
 {
+	DWORD cur_th;
+
+	(void)dwStartParam;
 	dbg_printf("async_thread_main\n");
+
+	cur_th = Get_Cur_Thread_Handle();
+	if(cur_th != 0)
+	{
+		Adjust_Thread_Exec_Priority(cur_th, ASYNC_HIGH_PRI_BOOST);
+	}
+	if(hda != NULL)
+	{
+		hda->res0 |= FBHDA_RES0_ASYNC_ACTIVE;
+	}
+
 	target_time = *curtime;
 	for(;;)
 	{
 		DWORD wait_time = 0;
 		DWORD act = *curtime;
-		
-		if((LONG)(act - target_time) >= 0)
+
+		if((LONG)(act - target_time) >= -2)
 		{
-			if(draw_callback)
+			if(draw_callback && blit != NULL && blit->num_changes != 0)
 			{
 				draw_callback(blit);
 			}
 
-			target_time += screen_time;
-			if((LONG)(*curtime - target_time) > (LONG)screen_time)
-			{
-				target_time = *curtime + screen_time;
-			}
+			target_time = *curtime + screen_time;
 		}
 		{
 			LONG rem = (LONG)(target_time - *curtime);
@@ -121,7 +134,6 @@ void __stdcall async_thread_main(DWORD dwStartParam)
 				wait_time = (DWORD)rem;
 			}
 		}
-		//dbg_printf("wt: %d\n", wait_time);
 
 		/* task switch */
 		Time_Slice_Sleep(wait_time);

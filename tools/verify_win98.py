@@ -169,6 +169,7 @@ WIN98_USER_WHITELIST = {
         "FindFirstFileA",
         "FindNextFileA",
         "GetCommandLineA",
+        "GetCurrentProcessId",
         "GetFileSize",
         "GetLastError",
         "GetModuleHandleA",
@@ -389,6 +390,19 @@ def _verify_pe_common(path, whitelist, expected_subsys, subsys_label, require_re
         errors.append(f"xHCI monolithic bus driver must have zero usbd.sys imports, got {sorted(imports_summary.keys())}")
 
     if bname == "vmhal9x.dll":
+        img_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+        if img_base < 0x80000000 or img_base >= 0xC0000000:
+            errors.append(
+                f"vmhal9x.dll ImageBase 0x{img_base:08x} must be in Win98 shared arena (0x80000000-0xBFFFFFFF)"
+            )
+        for si in range(nsec):
+            so = sec_off + si * 40
+            s_name = data[so : so + 8].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            s_chars = struct.unpack_from("<I", data, so + 36)[0]
+            if (s_chars & 0x02000000) == 0 and (s_chars & 0x10000000) == 0:
+                errors.append(
+                    f"vmhal9x.dll section '{s_name}' missing IMAGE_SCN_MEM_SHARED (0x10000000)"
+                )
         if exp_rva == 0 or exp_size == 0:
             errors.append("vmhal9x.dll missing export directory")
         else:

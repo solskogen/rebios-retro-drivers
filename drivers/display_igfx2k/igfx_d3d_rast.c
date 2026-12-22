@@ -182,6 +182,29 @@ static __inline uint32_t rast_clamp_u8(int32_t v) {
     return (uint32_t)v;
 }
 
+static __inline uint32_t rast_div255(uint32_t v) {
+    /* Exact (v + 127) / 255 for all v in [0, 65535] without integer division */
+    v += 128U;
+    return (v + (v >> 8)) >> 8;
+}
+
+static __inline int64_t igfx_sar64(int64_t v, int s) {
+    if (s <= 0) return v;
+    if (v >= 0LL) return (int64_t)((uint64_t)v >> s);
+    return -(int64_t)((uint64_t)(-v) >> s);
+}
+
+static uint32_t igfx_pow2_shift(uint32_t n) {
+    uint32_t s = 0U;
+    if (n == 0U || (n & (n - 1U)) != 0U || n > 4096U) {
+        return 0xFFFFFFFFU;
+    }
+    while ((1U << s) < n) {
+        s++;
+    }
+    return s;
+}
+
 /* Portable unsigned 64-bit division (never emits __udivdi3 on 32-bit i586) */
 #if !defined(__x86_64__) && !defined(_WIN64)
 static uint64_t igfx_udiv64(uint64_t num, uint64_t den) {
@@ -236,6 +259,39 @@ static int64_t igfx_sdiv64(int64_t num, int64_t den) {
     }
     return (int64_t)uq;
 #endif
+}
+
+static __inline void igfx_persp_uv(
+    int64_t cpuw,
+    int64_t cpvw,
+    int64_t cpw,
+    int32_t *outU,
+    int32_t *outV)
+{
+    if (cpw <= 0LL) {
+        *outU = 0;
+        *outV = 0;
+        return;
+    }
+    /* Fast single 32-bit hardware DIV path: normalize cpw into [16, 65535] so
+     * rcp = 2^31 / den gives full 15-bit+ accuracy without 64-bit bit-loop division. */
+    if (cpw >= 16LL && cpw < 0x100000000LL) {
+        uint32_t den = (uint32_t)cpw;
+        int sh = 0;
+        uint32_t rcp;
+        int64_t su, sv;
+        if (den >= 0x01000000U) { den >>= 8; sh += 8; }
+        if (den >= 0x00100000U) { den >>= 4; sh += 4; }
+        while (den >= 0x00010000U) { den >>= 1; sh++; }
+        rcp = 0x80000000U / den;
+        su = igfx_sar64(cpuw, sh);
+        sv = igfx_sar64(cpvw, sh);
+        *outU = (int32_t)igfx_sar64(su * (int64_t)rcp, 15);
+        *outV = (int32_t)igfx_sar64(sv * (int64_t)rcp, 15);
+        return;
+    }
+    *outU = (int32_t)igfx_sdiv64(cpuw * 65536LL, cpw);
+    *outV = (int32_t)igfx_sdiv64(cpvw * 65536LL, cpw);
 }
 
 /* ---- Integer-only IEEE-754 float32 conversion helpers ------------------- */
@@ -631,35 +687,29 @@ static __inline int igfx_cmp_u32(uint32_t func, uint32_t a, uint32_t b) {
     }
 }
 
-static __inline int igfx_z_pass(
-    const IGFX_D3D_STATE *st,
-    const IGFX_D3D_SURF_DESC *zb,
+static __inline int igfx_z_pass_row(
+    uint32_t zFunc,
+    uint32_t zWrite,
+    uint32_t zBpp,
+    uint32_t zMask,
+    uint8_t *row,
     uint32_t x,
-    uint32_t y,
     uint32_t z24)
 {
-    uint8_t *row;
     uint32_t cur, incoming;
 
-    if (!zb || !zb->pvBits || !st->rs[R_RS_ZENABLE]) {
-        return 1;
-    }
-    if (x >= zb->width || y >= zb->height) {
-        return 1;
-    }
-    row = zb->pvBits + (uint64_t)y * (uint64_t)zb->pitch;
-    if (zb->bpp == 16U) {
+    if (zBpp == 16U) {
         incoming = z24 >> 8;
         cur = ((const uint16_t *)row)[x];
-        if (!igfx_cmp_u32(st->rs[R_RS_ZFUNC], incoming, cur)) {
+        if (!igfx_cmp_u32(zFunc, incoming, cur)) {
             return 0;
         }
-        if (st->rs[R_RS_ZWRITEENABLE]) {
+        if (zWrite) {
             ((uint16_t *)row)[x] = (uint16_t)incoming;
         }
         return 1;
-    } else if (zb->bpp == 32U) {
-        uint32_t mask = (zb->zBitMask != 0U) ? zb->zBitMask : 0x00FFFFFFU;
+    } else if (zBpp == 32U) {
+        uint32_t mask = (zMask != 0U) ? zMask : 0x00FFFFFFU;
         uint32_t raw;
         if (mask == 0x00FFFFFFU) {
             incoming = z24;
@@ -669,15 +719,35 @@ static __inline int igfx_z_pass(
         }
         raw = ((const uint32_t *)row)[x];
         cur = raw & mask;
-        if (!igfx_cmp_u32(st->rs[R_RS_ZFUNC], incoming, cur)) {
+        if (!igfx_cmp_u32(zFunc, incoming, cur)) {
             return 0;
         }
-        if (st->rs[R_RS_ZWRITEENABLE]) {
+        if (zWrite) {
             ((uint32_t *)row)[x] = (raw & ~mask) | incoming;
         }
         return 1;
     }
     return 1;
+}
+
+static __inline int igfx_z_pass(
+    const IGFX_D3D_STATE *st,
+    const IGFX_D3D_SURF_DESC *zb,
+    uint32_t x,
+    uint32_t y,
+    uint32_t z24)
+{
+    uint8_t *row;
+
+    if (!zb || !zb->pvBits || !st->rs[R_RS_ZENABLE]) {
+        return 1;
+    }
+    if (x >= zb->width || y >= zb->height) {
+        return 1;
+    }
+    row = zb->pvBits + (uint64_t)y * (uint64_t)zb->pitch;
+    return igfx_z_pass_row(st->rs[R_RS_ZFUNC], st->rs[R_RS_ZWRITEENABLE],
+                           zb->bpp, zb->zBitMask, row, x, z24);
 }
 
 static __inline int32_t igfx_tex_addr(int32_t coord16, uint32_t dim, uint32_t mode, int *outBorder) {
@@ -774,7 +844,7 @@ static __inline uint32_t igfx_combine_chan(uint32_t op, uint32_t a1, uint32_t a2
     switch (op) {
     case R_TOP_SELECTARG1: return a1;
     case R_TOP_SELECTARG2: return a2;
-    case R_TOP_MODULATE:   return (a1 * a2 + 127U) / 255U;
+    case R_TOP_MODULATE:   return rast_div255(a1 * a2);
     case R_TOP_MODULATE2X: return rast_clamp_u8((int32_t)((a1 * a2 * 2U + 127U) / 255U));
     case R_TOP_MODULATE4X: return rast_clamp_u8((int32_t)((a1 * a2 * 4U + 127U) / 255U));
     case R_TOP_ADD:        return rast_clamp_u8((int32_t)a1 + (int32_t)a2);
@@ -783,7 +853,7 @@ static __inline uint32_t igfx_combine_chan(uint32_t op, uint32_t a1, uint32_t a2
     case R_TOP_BLENDDIFFUSEALPHA:
     case R_TOP_BLENDTEXTUREALPHA:
     case R_TOP_BLENDFACTORALPHA:
-        return (a1 * f + a2 * (255U - f) + 127U) / 255U;
+        return rast_div255(a1 * f + a2 * (255U - f));
     case R_TOP_DISABLE:
     default:
         return a2;
@@ -906,10 +976,10 @@ static __inline void igfx_write_pixel(
         uint32_t dfb = igfx_blend_factor(db, sbv, dbv, srcA, dstA);
         uint32_t dfa = igfx_blend_factor(db, srcA, dstA, srcA, dstA);
 
-        uint32_t rr = rast_clamp_u8((int32_t)((sr * sfr + dr * dfr + 127U) / 255U));
-        uint32_t rg = rast_clamp_u8((int32_t)((sg * sfg + dg * dfg + 127U) / 255U));
-        uint32_t rb = rast_clamp_u8((int32_t)((sbv * sfb + dbv * dfb + 127U) / 255U));
-        uint32_t ra = rast_clamp_u8((int32_t)((srcA * sfa + dstA * dfa + 127U) / 255U));
+        uint32_t rr = rast_clamp_u8((int32_t)rast_div255(sr * sfr + dr * dfr));
+        uint32_t rg = rast_clamp_u8((int32_t)rast_div255(sg * sfg + dg * dfg));
+        uint32_t rb = rast_clamp_u8((int32_t)rast_div255(sbv * sfb + dbv * dfb));
+        uint32_t ra = rast_clamp_u8((int32_t)rast_div255(srcA * sfa + dstA * dfa));
         srcArgb = (ra << 24) | (rr << 16) | (rg << 8) | rb;
     }
 
@@ -1012,8 +1082,23 @@ void igfx_d3d_clear(
                 } else if (rt->bpp == 16U) {
                     uint16_t *d = (uint16_t *)row + l;
                     uint16_t v = (uint16_t)nativeFill;
-                    for (x = l; x < r; x++) {
+                    int32_t cnt = r - l;
+                    if (cnt > 0 && (((uintptr_t)d) & 2U) != 0U) {
                         *d++ = v;
+                        cnt--;
+                    }
+                    if (cnt >= 2) {
+                        uint32_t pair = ((uint32_t)v << 16) | (uint32_t)v;
+                        uint32_t *d32 = (uint32_t *)d;
+                        int32_t pairs = cnt >> 1;
+                        while (pairs--) {
+                            *d32++ = pair;
+                        }
+                        d = (uint16_t *)d32;
+                        cnt &= 1;
+                    }
+                    if (cnt > 0) {
+                        *d = v;
                     }
                 }
             }
@@ -1029,8 +1114,23 @@ void igfx_d3d_clear(
                 if (zb->bpp == 16U) {
                     uint16_t *d = (uint16_t *)row + l;
                     uint16_t v = (uint16_t)zFill;
-                    for (x = l; x < zr; x++) {
+                    int32_t cnt = zr - l;
+                    if (cnt > 0 && (((uintptr_t)d) & 2U) != 0U) {
                         *d++ = v;
+                        cnt--;
+                    }
+                    if (cnt >= 2) {
+                        uint32_t pair = ((uint32_t)v << 16) | (uint32_t)v;
+                        uint32_t *d32 = (uint32_t *)d;
+                        int32_t pairs = cnt >> 1;
+                        while (pairs--) {
+                            *d32++ = pair;
+                        }
+                        d = (uint16_t *)d32;
+                        cnt &= 1;
+                    }
+                    if (cnt > 0) {
+                        *d = v;
                     }
                 } else if (zb->bpp == 32U) {
                     uint32_t *d = (uint32_t *)row + l;
@@ -1447,51 +1547,285 @@ void igfx_d3d_raster_tri(
         }
     }
 
-    for (y = minY; y < maxY; y++) {
-        int64_t e0 = row_e0, e1 = row_e1, e2 = row_e2;
-        int32_t cz = row_z;
-        int32_t ca = row_a, cr = row_r, cg = row_g, cb = row_b;
-        int32_t csr = row_sr, csg = row_sg, csb = row_sb;
-        int64_t cpw = row_pw, cpuw = row_puw, cpvw = row_pvw;
-        int insideAny = 0;
+    {
+        /* Precompute hoisted per-triangle state for fast scanline inner loops */
+        int zEnable    = (zb != 0 && zb->pvBits != 0 && st->rs[R_RS_ZENABLE] != 0U);
+        uint32_t zFunc = st->rs[R_RS_ZFUNC];
+        uint32_t zWr   = st->rs[R_RS_ZWRITEENABLE];
+        uint32_t zBpp  = zEnable ? zb->bpp : 0U;
+        uint32_t zMask = zEnable ? zb->zBitMask : 0U;
+        uint32_t zW    = zEnable ? zb->width : 0U;
+        uint32_t zH    = zEnable ? zb->height : 0U;
+        int alphaTest  = (st->rs[R_RS_ALPHATESTENABLE] != 0U);
+        int alphaBlend = (st->rs[R_RS_ALPHABLENDENABLE] != 0U);
+        uint32_t cOp   = st->tss0[R_TSS_COLOROP];
+        uint32_t cA1   = st->tss0[R_TSS_COLORARG1];
+        uint32_t cA2   = st->tss0[R_TSS_COLORARG2];
+        uint32_t addrU = st->tss0[R_TSS_ADDRESSU];
+        uint32_t addrV = st->tss0[R_TSS_ADDRESSV];
+        uint32_t twSh  = hasTex ? igfx_pow2_shift(tex0->width) : 0xFFFFFFFFU;
+        uint32_t thSh  = hasTex ? igfx_pow2_shift(tex0->height) : 0xFFFFFFFFU;
+        uint32_t twMsk = hasTex ? (tex0->width - 1U) : 0U;
+        uint32_t thMsk = hasTex ? (tex0->height - 1U) : 0U;
+        int texClampU  = (addrU == R_TADDRESS_CLAMP);
+        int texClampV  = (addrV == R_TADDRESS_CLAMP);
+        int texFastAddr = hasTex && (twSh <= 12U) && (thSh <= 12U) &&
+                          (addrU == R_TADDRESS_WRAP || addrU == R_TADDRESS_CLAMP) &&
+                          (addrV == R_TADDRESS_WRAP || addrV == R_TADDRESS_CLAMP);
+        int texSelectOnly = hasTex && (cOp == R_TOP_SELECTARG1 && cA1 == R_TA_TEXTURE);
+        int texModulate   = hasTex && (cOp == R_TOP_MODULATE && cA1 == R_TA_TEXTURE &&
+                                       (cA2 == R_TA_CURRENT || cA2 == R_TA_DIFFUSE));
+        int constColor = flat || (dr_dx == 0 && dg_dx == 0 && db_dx == 0 &&
+                                  dr_dy == 0 && dg_dy == 0 && db_dy == 0);
+        uint32_t constR = constColor ? rast_clamp_u8(row_r >> 8) : 0U;
+        uint32_t constG = constColor ? rast_clamp_u8(row_g >> 8) : 0U;
+        uint32_t constB = constColor ? rast_clamp_u8(row_b >> 8) : 0U;
+        int fastOpaque = (!alphaTest && !alphaBlend && !useSpec &&
+                          (rt->pf == IGFX_PF_R5G6B5 || rt->pf == IGFX_PF_X8R8G8B8) &&
+                          (!hasTex || (texFastAddr && (texSelectOnly || texModulate) &&
+                                       (tex0->pf == IGFX_PF_R5G6B5 ||
+                                        tex0->pf == IGFX_PF_X8R8G8B8 ||
+                                        tex0->pf == IGFX_PF_A8R8G8B8))));
+        int fastTexUnmod = fastOpaque && hasTex &&
+                           (texSelectOnly || (constColor && constR == 255U && constG == 255U && constB == 255U));
+        uint32_t uRsh = (twSh <= 12U) ? (16U - twSh) : 0U;
+        uint32_t vRsh = (thSh <= 12U) ? (16U - thSh) : 0U;
 
-        for (x = minX; x < maxX; x++) {
-            if (e0 + bias0 >= 0LL && e1 + bias1 >= 0LL && e2 + bias2 >= 0LL) {
-                uint32_t z24 = (cz < 0) ? 0U : ((cz > 0x00FFFFFF) ? 0x00FFFFFFU : (uint32_t)cz);
-                uint32_t diff = (rast_clamp_u8(ca >> 8) << 24) |
-                                (rast_clamp_u8(cr >> 8) << 16) |
-                                (rast_clamp_u8(cg >> 8) << 8)  |
-                                rast_clamp_u8(cb >> 8);
-                uint32_t spec = useSpec ? ((rast_clamp_u8(csr >> 8) << 16) |
-                                           (rast_clamp_u8(csg >> 8) << 8)  |
-                                           rast_clamp_u8(csb >> 8)) : 0U;
-                uint32_t texel = 0xFFFFFFFFU;
-                uint32_t finalC;
+        for (y = minY; y < maxY; y++) {
+            int64_t e0 = row_e0, e1 = row_e1, e2 = row_e2;
+            int32_t xStart, xEnd;
 
-                insideAny = 1;
-                if (hasTex && cpw > 0LL) {
-                    int32_t u16 = (int32_t)(igfx_sdiv64(cpuw << 16, cpw));
-                    int32_t v16 = (int32_t)(igfx_sdiv64(cpvw << 16, cpw));
-                    texel = igfx_sample_tex0(st, tex0, u16, v16);
-                }
-                finalC = igfx_tex_stage0(st, diff, spec, texel, hasTex);
-                igfx_write_pixel(st, rt, zb, (uint32_t)x, (uint32_t)y, z24, finalC);
-            } else if (insideAny) {
-                /* Convex triangle: once we exit a scanline, we're done with this row */
-                break;
+            /* Find exact interior span [xStart, xEnd) stepping only 3 edge functions */
+            x = minX;
+            while (x < maxX && (e0 + bias0 < 0LL || e1 + bias1 < 0LL || e2 + bias2 < 0LL)) {
+                e0 += e0_dx;
+                e1 += e1_dx;
+                e2 += e2_dx;
+                x++;
             }
-            e0 += e0_dx; e1 += e1_dx; e2 += e2_dx;
-            cz += dz_dx;
-            ca += da_dx; cr += dr_dx; cg += dg_dx; cb += db_dx;
-            csr += dsr_dx; csg += dsg_dx; csb += dsb_dx;
-            cpw += pw_dx; cpuw += puw_dx; cpvw += pvw_dx;
-        }
+            if (x < maxX) {
+                int32_t skip = x - minX;
+                int32_t cz = row_z + skip * dz_dx;
+                int32_t ca = flat ? row_a : (row_a + skip * da_dx);
+                int32_t cr = flat ? row_r : (row_r + skip * dr_dx);
+                int32_t cg = flat ? row_g : (row_g + skip * dg_dx);
+                int32_t cb = flat ? row_b : (row_b + skip * db_dx);
+                int32_t csr = (flat || !useSpec) ? row_sr : (row_sr + skip * dsr_dx);
+                int32_t csg = (flat || !useSpec) ? row_sg : (row_sg + skip * dsg_dx);
+                int32_t csb = (flat || !useSpec) ? row_sb : (row_sb + skip * dsb_dx);
+                int64_t cpw  = hasTex ? (row_pw  + (int64_t)skip * pw_dx)  : 0LL;
+                int64_t cpuw = hasTex ? (row_puw + (int64_t)skip * puw_dx) : 0LL;
+                int64_t cpvw = hasTex ? (row_pvw + (int64_t)skip * pvw_dx) : 0LL;
+                uint8_t *rtRow = rt->pvBits + (uint64_t)(uint32_t)y * (uint64_t)rt->pitch;
+                uint8_t *zRow  = (zEnable && (uint32_t)y < zH)
+                                 ? (zb->pvBits + (uint64_t)(uint32_t)y * (uint64_t)zb->pitch) : 0;
+                int32_t uCur = 0, vCur = 0;
 
-        row_e0 += e0_dy; row_e1 += e1_dy; row_e2 += e2_dy;
-        row_z += dz_dy;
-        row_a += da_dy; row_r += dr_dy; row_g += dg_dy; row_b += db_dy;
-        row_sr += dsr_dy; row_sg += dsg_dy; row_sb += dsb_dy;
-        row_pw += pw_dy; row_puw += puw_dy; row_pvw += pvw_dy;
+                xStart = x;
+                while (x < maxX && e0 + bias0 >= 0LL && e1 + bias1 >= 0LL && e2 + bias2 >= 0LL) {
+                    e0 += e0_dx;
+                    e1 += e1_dx;
+                    e2 += e2_dx;
+                    x++;
+                }
+                xEnd = x;
+
+                if (hasTex) {
+                    igfx_persp_uv(cpuw, cpvw, cpw, &uCur, &vCur);
+                }
+
+                x = xStart;
+                if (fastOpaque && !hasTex) {
+                    /* Fast opaque untextured Gouraud / flat span */
+                    if (rt->pf == IGFX_PF_R5G6B5) {
+                        uint16_t *dst16 = (uint16_t *)rtRow;
+                        uint16_t flat16 = (uint16_t)(((constR >> 3) << 11) | ((constG >> 2) << 5) | (constB >> 3));
+                        for (; x < xEnd; x++) {
+                            if (zRow && (uint32_t)x < zW) {
+                                uint32_t z24 = (cz < 0) ? 0U : ((cz > 0x00FFFFFF) ? 0x00FFFFFFU : (uint32_t)cz);
+                                if (!igfx_z_pass_row(zFunc, zWr, zBpp, zMask, zRow, (uint32_t)x, z24)) {
+                                    cz += dz_dx; cr += dr_dx; cg += dg_dx; cb += db_dx;
+                                    continue;
+                                }
+                            }
+                            if (constColor) {
+                                dst16[x] = flat16;
+                            } else {
+                                uint32_t rr = rast_clamp_u8(cr >> 8);
+                                uint32_t gg = rast_clamp_u8(cg >> 8);
+                                uint32_t bb = rast_clamp_u8(cb >> 8);
+                                dst16[x] = (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb >> 3));
+                                cr += dr_dx; cg += dg_dx; cb += db_dx;
+                            }
+                            cz += dz_dx;
+                        }
+                    } else {
+                        uint32_t *dst32 = (uint32_t *)rtRow;
+                        uint32_t flat32 = (constR << 16) | (constG << 8) | constB;
+                        for (; x < xEnd; x++) {
+                            if (zRow && (uint32_t)x < zW) {
+                                uint32_t z24 = (cz < 0) ? 0U : ((cz > 0x00FFFFFF) ? 0x00FFFFFFU : (uint32_t)cz);
+                                if (!igfx_z_pass_row(zFunc, zWr, zBpp, zMask, zRow, (uint32_t)x, z24)) {
+                                    cz += dz_dx; cr += dr_dx; cg += dg_dx; cb += db_dx;
+                                    continue;
+                                }
+                            }
+                            if (constColor) {
+                                dst32[x] = flat32;
+                            } else {
+                                uint32_t rr = rast_clamp_u8(cr >> 8);
+                                uint32_t gg = rast_clamp_u8(cg >> 8);
+                                uint32_t bb = rast_clamp_u8(cb >> 8);
+                                dst32[x] = (rr << 16) | (gg << 8) | bb;
+                                cr += dr_dx; cg += dg_dx; cb += db_dx;
+                            }
+                            cz += dz_dx;
+                        }
+                    }
+                } else {
+                    /* 16-pixel perspective-correct span subdivision */
+                    while (x < xEnd) {
+                        int32_t rem = xEnd - x;
+                        int32_t chunk = (rem > 16) ? 16 : rem;
+                        int32_t du = 0, dv = 0;
+                        int32_t uNext = uCur, vNext = vCur;
+                        int32_t xLim = x + chunk;
+
+                        if (hasTex && chunk > 1) {
+                            if (rem > 16) {
+                                cpw  += pw_dx  * 16LL;
+                                cpuw += puw_dx * 16LL;
+                                cpvw += pvw_dx * 16LL;
+                                igfx_persp_uv(cpuw, cpvw, cpw, &uNext, &vNext);
+                                du = (int32_t)igfx_sar64((int64_t)uNext - (int64_t)uCur, 4);
+                                dv = (int32_t)igfx_sar64((int64_t)vNext - (int64_t)vCur, 4);
+                            } else {
+                                int32_t steps = chunk - 1;
+                                cpw  += pw_dx  * (int64_t)steps;
+                                cpuw += puw_dx * (int64_t)steps;
+                                cpvw += pvw_dx * (int64_t)steps;
+                                igfx_persp_uv(cpuw, cpvw, cpw, &uNext, &vNext);
+                                du = (uNext - uCur) / steps;
+                                dv = (vNext - vCur) / steps;
+                            }
+                        }
+
+                        if (fastOpaque) {
+                            const uint8_t *tBits = tex0->pvBits;
+                            uint32_t tPitch = tex0->pitch;
+                            uint32_t tPf = tex0->pf;
+                            int32_t u = uCur, v = vCur;
+
+                            if (fastTexUnmod && !zRow && tPf == rt->pf) {
+                                /* Ultra-fast direct opaque textured copy (white diffuse / SELECTARG1, no Z) */
+                                if (rt->pf == IGFX_PF_R5G6B5) {
+                                    uint16_t *dst16 = (uint16_t *)rtRow;
+                                    for (; x < xLim; x++) {
+                                        uint32_t tx = texClampU
+                                            ? ((u <= 0) ? 0U : ((u >= 65536) ? twMsk : ((uint32_t)u >> uRsh)))
+                                            : (((uint32_t)u >> uRsh) & twMsk);
+                                        uint32_t ty = texClampV
+                                            ? ((v <= 0) ? 0U : ((v >= 65536) ? thMsk : ((uint32_t)v >> vRsh)))
+                                            : (((uint32_t)v >> vRsh) & thMsk);
+                                        dst16[x] = ((const uint16_t *)(tBits + ty * tPitch))[tx];
+                                        u += du; v += dv;
+                                    }
+                                } else {
+                                    uint32_t *dst32 = (uint32_t *)rtRow;
+                                    for (; x < xLim; x++) {
+                                        uint32_t tx = texClampU
+                                            ? ((u <= 0) ? 0U : ((u >= 65536) ? twMsk : ((uint32_t)u >> uRsh)))
+                                            : (((uint32_t)u >> uRsh) & twMsk);
+                                        uint32_t ty = texClampV
+                                            ? ((v <= 0) ? 0U : ((v >= 65536) ? thMsk : ((uint32_t)v >> vRsh)))
+                                            : (((uint32_t)v >> vRsh) & thMsk);
+                                        dst32[x] = ((const uint32_t *)(tBits + ty * tPitch))[tx] & 0x00FFFFFFU;
+                                        u += du; v += dv;
+                                    }
+                                }
+                            } else {
+                                /* Fast opaque modulated textured span (with optional Z-test & Gouraud/flat color) */
+                                for (; x < xLim; x++) {
+                                    if (zRow && (uint32_t)x < zW) {
+                                        uint32_t z24 = (cz < 0) ? 0U : ((cz > 0x00FFFFFF) ? 0x00FFFFFFU : (uint32_t)cz);
+                                        if (!igfx_z_pass_row(zFunc, zWr, zBpp, zMask, zRow, (uint32_t)x, z24)) {
+                                            cz += dz_dx; cr += dr_dx; cg += dg_dx; cb += db_dx;
+                                            u += du; v += dv;
+                                            continue;
+                                        }
+                                    }
+                                    {
+                                        uint32_t tx = texClampU
+                                            ? ((u <= 0) ? 0U : ((u >= 65536) ? twMsk : ((uint32_t)u >> uRsh)))
+                                            : (((uint32_t)u >> uRsh) & twMsk);
+                                        uint32_t ty = texClampV
+                                            ? ((v <= 0) ? 0U : ((v >= 65536) ? thMsk : ((uint32_t)v >> vRsh)))
+                                            : (((uint32_t)v >> vRsh) & thMsk);
+                                        uint32_t tr, tg, tb;
+                                        if (tPf == IGFX_PF_R5G6B5) {
+                                            uint32_t p = ((const uint16_t *)(tBits + ty * tPitch))[tx];
+                                            tr = (p >> 11) & 0x1FU; tr = (tr << 3) | (tr >> 2);
+                                            tg = (p >> 5)  & 0x3FU; tg = (tg << 2) | (tg >> 4);
+                                            tb = p & 0x1FU;         tb = (tb << 3) | (tb >> 2);
+                                        } else {
+                                            uint32_t p = ((const uint32_t *)(tBits + ty * tPitch))[tx];
+                                            tr = (p >> 16) & 0xFFU;
+                                            tg = (p >> 8)  & 0xFFU;
+                                            tb = p & 0xFFU;
+                                        }
+                                        if (!fastTexUnmod) {
+                                            uint32_t mr = constColor ? constR : rast_clamp_u8(cr >> 8);
+                                            uint32_t mg = constColor ? constG : rast_clamp_u8(cg >> 8);
+                                            uint32_t mb = constColor ? constB : rast_clamp_u8(cb >> 8);
+                                            tr = rast_div255(tr * mr);
+                                            tg = rast_div255(tg * mg);
+                                            tb = rast_div255(tb * mb);
+                                        }
+                                        if (rt->pf == IGFX_PF_R5G6B5) {
+                                            ((uint16_t *)rtRow)[x] = (uint16_t)(((tr >> 3) << 11) | ((tg >> 2) << 5) | (tb >> 3));
+                                        } else {
+                                            ((uint32_t *)rtRow)[x] = (tr << 16) | (tg << 8) | tb;
+                                        }
+                                    }
+                                    cz += dz_dx;
+                                    cr += dr_dx; cg += dg_dx; cb += db_dx;
+                                    u += du; v += dv;
+                                }
+                            }
+                        } else {
+                            /* General path: alpha blend, alpha test, specular, border/mirror, all formats */
+                            int32_t u = uCur, v = vCur;
+                            for (; x < xLim; x++) {
+                                uint32_t z24 = (cz < 0) ? 0U : ((cz > 0x00FFFFFF) ? 0x00FFFFFFU : (uint32_t)cz);
+                                uint32_t diff = (rast_clamp_u8(ca >> 8) << 24) |
+                                                (rast_clamp_u8(cr >> 8) << 16) |
+                                                (rast_clamp_u8(cg >> 8) << 8)  |
+                                                rast_clamp_u8(cb >> 8);
+                                uint32_t spec = useSpec ? ((rast_clamp_u8(csr >> 8) << 16) |
+                                                           (rast_clamp_u8(csg >> 8) << 8)  |
+                                                           rast_clamp_u8(csb >> 8)) : 0U;
+                                uint32_t texel = hasTex ? igfx_sample_tex0(st, tex0, u, v) : 0xFFFFFFFFU;
+                                uint32_t finalC = igfx_tex_stage0(st, diff, spec, texel, hasTex);
+                                igfx_write_pixel(st, rt, zb, (uint32_t)x, (uint32_t)y, z24, finalC);
+                                cz += dz_dx;
+                                ca += da_dx; cr += dr_dx; cg += dg_dx; cb += db_dx;
+                                csr += dsr_dx; csg += dsg_dx; csb += dsb_dx;
+                                u += du; v += dv;
+                            }
+                        }
+
+                        uCur = uNext;
+                        vCur = vNext;
+                    }
+                }
+            }
+
+            row_e0 += e0_dy; row_e1 += e1_dy; row_e2 += e2_dy;
+            row_z += dz_dy;
+            row_a += da_dy; row_r += dr_dy; row_g += dg_dy; row_b += db_dy;
+            row_sr += dsr_dy; row_sg += dsg_dy; row_sb += dsb_dy;
+            row_pw += pw_dy; row_puw += puw_dy; row_pvw += pvw_dy;
+        }
     }
 }
 
@@ -1881,8 +2215,10 @@ int32_t igfx_d3d_exec_dp2(
         case R_DP2OP_LINELIST_IMM: {
             uint32_t vCount = count * 2U;
             uint32_t vBytes = vCount * stride;
+            uint32_t alignPad = (uint32_t)((0U - (uintptr_t)(cmdBuf + pos)) & 3U);
             uint32_t i;
-            if (stride == 0U || !igfx_avail(pos, vBytes, cmdLen)) goto unparsed;
+            if (stride == 0U || !igfx_avail(pos, alignPad + vBytes, cmdLen)) goto unparsed;
+            pos += alignPad;
             if (hasRT) {
                 for (i = 0U; i < count; i++) {
                     IGFX_D3D_VERT a, b;
@@ -1966,9 +2302,13 @@ int32_t igfx_d3d_exec_dp2(
         case R_DP2OP_TRIANGLEFAN_IMM: {
             uint32_t vCount = count + 2U;
             uint32_t vBytes = vCount * stride;
+            uint32_t alignPad;
             uint32_t i;
-            if (stride == 0U || !igfx_avail(pos, 4U + vBytes, cmdLen)) goto unparsed;
+            if (stride == 0U || !igfx_avail(pos, 4U, cmdLen)) goto unparsed;
             pos += 4U; /* dwEdgeFlags */
+            alignPad = (uint32_t)((0U - (uintptr_t)(cmdBuf + pos)) & 3U);
+            if (!igfx_avail(pos, alignPad + vBytes, cmdLen)) goto unparsed;
+            pos += alignPad;
             if (hasRT && count > 0U) {
                 IGFX_D3D_VERT a;
                 igfx_decode_vert(cmdBuf + pos, stride, fvf, 0U, &a);

@@ -28,7 +28,6 @@ WATCOM_BIN := $(WATCOM)/binl64
 BUILD     := build
 DIST_ROOT := dist
 DIST      := $(DIST_ROOT)/win98
-EXP       := $(DIST)/experimental
 
 BUILD2K   := build2k
 DIST2K    := $(DIST_ROOT)/win2k
@@ -121,7 +120,7 @@ win2k: dirs2k $(NDIS_FIX) $(PORTCLS_LIB) $(CRT_OBJ) $(TARGETS2K) $(DIST_INFS2K) 
 winxp64: dirsxp64 $(NDIS_FIX_XP64) $(PORTCLS_LIB_XP64) $(SCSIPORT_LIB_XP64) $(VIDEOPRT_LIB_XP64) $(WIN32K_LIB_XP64) $(CRT_OBJ_XP64) $(TARGETSXP64) $(DIST_INFSXP64) $(INSTALLERXP64) verify-winxp64
 
 dirs:
-	@mkdir -p $(BUILD)/fix_inc $(BUILD)/hwcore $(BUILD)/lib $(BUILD)/installer $(DIST) $(EXP)
+	@mkdir -p $(BUILD)/fix_inc $(BUILD)/hwcore $(BUILD)/lib $(BUILD)/installer $(DIST)
 
 dirs2k: dirs
 	@mkdir -p $(BUILD2K)/hwcore $(BUILD2K)/installer $(DIST2K)

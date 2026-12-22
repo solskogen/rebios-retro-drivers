@@ -102,7 +102,6 @@ static char   g_CabProbeBuf[MAX_PATH];
 static char   g_SysDir[MAX_PATH];
 static char   g_SysDriversDir[MAX_PATH];
 static char   g_IoSubsysDir[MAX_PATH];
-static char   g_ExpDir[MAX_PATH];
 static char   g_InfDir[MAX_PATH];
 static char   g_DefDevPath[MAX_PATH];
 static char   g_CabCands[9][MAX_PATH];
@@ -769,11 +768,15 @@ static BOOL WriteWholeFile(const char *path, const unsigned char *data, DWORD si
 
 static void BuildShortRenamePath(const char *dirPath, const char *shortName, char *out, size_t cap) {
     char shortDir[MAX_PATH];
+    size_t i;
     DWORD rc = GetShortPathNameA(dirPath, shortDir, sizeof(shortDir));
     if (rc == 0 || rc >= sizeof(shortDir)) {
         s_copy(shortDir, sizeof(shortDir), dirPath);
     }
     s_join_path(out, cap, shortDir, shortName);
+    for (i = 0; out[i] != '\0'; i++) {
+        out[i] = to_upper_ch(out[i]);
+    }
 }
 
 static char g_BakPath[MAX_PATH];
@@ -847,7 +850,7 @@ static BOOL DeployWithWinInitFallback(
         return TRUE;
     }
 
-    if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
+    if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED || err == ERROR_LOCK_VIOLATION) {
         /* Destination driver/VxD is currently locked in memory; queue WININIT.INI rename */
         char ext0;
         char newExt[5];
@@ -875,6 +878,8 @@ static BOOL DeployWithWinInitFallback(
             BuildShortRenamePath(destDir, fileName, g_ShortDest, sizeof(g_ShortDest));
             BuildShortRenamePath(destDir, newName, g_ShortNew, sizeof(g_ShortNew));
             if (WritePrivateProfileStringA("Rename", g_ShortDest, g_ShortNew, g_WinInit)) {
+                /* Flush Win98 INI cache so WININIT.INI is committed to disk before reboot */
+                WritePrivateProfileStringA(NULL, NULL, NULL, g_WinInit);
                 if (pRebootRequired) *pRebootRequired = TRUE;
                 LogKV("  [LOCKED -> WININIT.INI] ", g_TmpPath);
                 return TRUE;
@@ -1336,16 +1341,12 @@ static BOOL RunExtractOnly(const char *targetDir, UINT groupMask) {
     }
 
     EnsureDirTree(targetDir);
-    s_join_path(g_ExpDir, sizeof(g_ExpDir), targetDir, "EXP");
-    EnsureDirTree(g_ExpDir);
 
     LogKV("Extracting files to: ", targetDir);
     for (i = 0; i < PAYLOAD_COUNT; i++) {
         const PAYLOAD_ENTRY *e = &g_PayloadEntries[i];
-        const char *destDir;
         if (!(e->group_mask & groupMask)) continue;
-        destDir = (e->dest_kind == DEST_EXP_INF) ? g_ExpDir : targetDir;
-        s_join_path(g_TmpPath, sizeof(g_TmpPath), destDir, e->name);
+        s_join_path(g_TmpPath, sizeof(g_TmpPath), targetDir, e->name);
         if (!WriteWholeFile(g_TmpPath, e->data, e->size, &err)) {
             u32_to_dec(err, num, sizeof(num));
             LogAppendRaw("  [FAIL] ");
@@ -1745,14 +1746,12 @@ static BOOL RunInstall(UINT groupMask) {
     }
 
     s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, "X2L98");
-    s_join_path(g_ExpDir, sizeof(g_ExpDir), g_StageDir, "EXP");
     s_join_path(g_SysDir, sizeof(g_SysDir), g_WinDir, "SYSTEM");
     s_join_path(g_SysDriversDir, sizeof(g_SysDriversDir), g_WinDir, "SYSTEM32\\DRIVERS");
     s_join_path(g_IoSubsysDir, sizeof(g_IoSubsysDir), g_WinDir, "SYSTEM\\IOSUBSYS");
     s_join_path(g_InfDir, sizeof(g_InfDir), g_WinDir, "INF");
 
     EnsureDirTree(g_StageDir);
-    EnsureDirTree(g_ExpDir);
     EnsureDirTree(g_SysDir);
     EnsureDirTree(g_SysDriversDir);
     EnsureDirTree(g_IoSubsysDir);
@@ -1811,18 +1810,16 @@ static BOOL RunInstall(UINT groupMask) {
         }
         for (i = 0; i < PAYLOAD_COUNT; i++) {
             const PAYLOAD_ENTRY *e = &g_PayloadEntries[i];
-            const char *dstDir;
             BOOL stripCopy;
             BOOL xhciTakeoverInf;
             BOOL stripWdmInclude;
             if (!(e->group_mask & groupMask)) continue;
-            dstDir = (e->dest_kind == DEST_EXP_INF) ? g_ExpDir : g_StageDir;
             stripCopy = (e->dest_kind == DEST_INF && deployOk);
             xhciTakeoverInf = (e->dest_kind == DEST_INF && g_bXhciTakeover &&
                                lstrcmpiA(e->name, "xhci98.inf") == 0);
             stripWdmInclude = (e->dest_kind == DEST_INF && deployOk && wdmAudioReady &&
                                lstrcmpiA(e->name, "hda98.inf") == 0);
-            s_join_path(g_TmpPath, sizeof(g_TmpPath), dstDir, e->name);
+            s_join_path(g_TmpPath, sizeof(g_TmpPath), g_StageDir, e->name);
             if (!WriteStagedInf(g_TmpPath, e->data, e->size, stripCopy, xhciTakeoverInf, stripWdmInclude, &err)) {
                 u32_to_dec(err, num, sizeof(num));
                 LogAppendRaw("  [FAIL] ");
@@ -2047,7 +2044,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         SetFocus(hBtnInstall);
 
         LogLine("Radxa X2L Windows 98 / 98SE Driver Pack Ready.");
-        LogLine("Contains 17 driver binaries, 18 INFs, and experimental/igfx98_vga.inf fallback.");
+        LogLine("Contains 20 driver binaries and 20 INFs for Radxa X2L.");
         return 0;
     }
 

@@ -64,6 +64,7 @@ THE SOFTWARE.
 #define OP_FBHDA_SURFACE_MODIFY 0x1125 /* VXD, ESCAPE_DRV_NT */
 #define OP_FBHDA_SURFACE_NOTIFY 0x1126 /* VXD, ESCAPE_DRV_NT */
 #define OP_FBHDA_SURFACE_WATCH  0x1127 /* VXD, ESCAPE_DRV_NT */
+#define OP_FBHDA_BLIT_COPY      0x1128 /* VXD, DRV */
 
 #define OP_SVGA_VALID         0x2000  /* VXD, DRV, ESCAPE_DRV_NT */
 #define OP_SVGA_SETMODE       0x2001  /* DRV */
@@ -223,6 +224,8 @@ typedef struct FBHDA_mode
 #define FB_SUPPORT_TRIPLE   65536
 #define FB_ACCEL_VIRGL     131072
 
+#define FBHDA_RES0_ASYNC_ACTIVE 1UL
+
 /* for internal use in RING-0 by VXD only */
 BOOL FBHDA_init_hw(); 
 void FBHDA_release_hw();
@@ -251,6 +254,7 @@ void FBHDA_free();
 void FBHDA_access_begin(DWORD flags);
 void FBHDA_access_end(DWORD flags);
 void FBHDA_access_rect(DWORD left, DWORD top, DWORD right, DWORD bottom);
+BOOL FBHDA_blit_copy(DWORD dx, DWORD dy, DWORD sx, DWORD sy, DWORD w, DWORD h);
 BOOL FBHDA_swap(DWORD offset, DWORD flags);
 void FBHDA_clean();
 void  FBHDA_palette_set(unsigned char index, DWORD rgb);

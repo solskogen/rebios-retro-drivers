@@ -39,6 +39,7 @@ def fixup_pe(
     gui: bool = False,
     dll: bool = False,
     native_dll: bool = False,
+    shared_dll: bool = False,
     win2k: bool = False,
     winxp64: bool = False,
 ) -> None:
@@ -111,6 +112,20 @@ def fixup_pe(
     # DllCharacteristics (+70) = 0 for clean legacy PELDR / NT5 loading
     struct.pack_into("<H", buf, opt_off + 70, 0)
 
+    # For Win9x global shared-arena DLLs (e.g. 32-bit DirectDraw HAL vmhal9x.dll):
+    # mark all non-discardable sections IMAGE_SCN_MEM_SHARED (0x10000000) so the
+    # DLL is mapped at the same address across DDHELP.EXE and all client processes.
+    if shared_dll:
+        sec_off = opt_off + opt_size
+        for si in range(num_sections):
+            sh = sec_off + si * 40
+            if sh + 40 > len(buf):
+                raise ValueError(f"{path}: Truncated section header #{si}")
+            s_chars = struct.unpack_from("<I", buf, sh + 36)[0]
+            if (s_chars & 0x02000000) == 0:  # not IMAGE_SCN_MEM_DISCARDABLE
+                s_chars |= 0x10000000  # IMAGE_SCN_MEM_SHARED
+                struct.pack_into("<I", buf, sh + 36, s_chars)
+
     # Recompute PE checksum (+64 in Optional Header)
     csum_off = opt_off + 64
     struct.pack_into("<I", buf, csum_off, 0)
@@ -126,6 +141,7 @@ def main() -> int:
     gui = False
     dll = False
     native_dll = False
+    shared_dll = False
     win2k = False
     winxp64 = False
     while args and args[0].startswith("--"):
@@ -134,6 +150,9 @@ def main() -> int:
             gui = True
         elif opt == "--dll":
             dll = True
+        elif opt == "--shared-dll":
+            dll = True
+            shared_dll = True
         elif opt == "--native-dll":
             native_dll = True
         elif opt == "--win2k":
@@ -145,7 +164,7 @@ def main() -> int:
             return 1
     if not args:
         print(
-            "Usage: pe_fixup.py [--gui|--dll|--native-dll] [--win2k|--winxp64] <binary> [...]",
+            "Usage: pe_fixup.py [--gui|--dll|--shared-dll|--native-dll] [--win2k|--winxp64] <binary> [...]",
             file=sys.stderr,
         )
         return 1
@@ -155,6 +174,7 @@ def main() -> int:
             gui=gui,
             dll=dll,
             native_dll=native_dll,
+            shared_dll=shared_dll,
             win2k=win2k,
             winxp64=winxp64,
         )

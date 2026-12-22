@@ -285,7 +285,10 @@ static void buildDDHALInfo(VMDAHAL_t __far *hal, int modeidx)
 	hal->vidMem[0].fpEnd   = hda->vram_pm32 + hda->vram_size_virt - hda->overlays_size - 1;
 	if(hal->vidMem[0].fpStart < hal->vidMem[0].fpEnd)
 	{
+		DWORD heapBytes = (hal->vidMem[0].fpEnd - hal->vidMem[0].fpStart) + 1UL;
 		hal->ddHALInfo.vmiData.dwNumHeaps = 1;
+		hal->ddHALInfo.ddCaps.dwVidMemTotal = heapBytes;
+		hal->ddHALInfo.ddCaps.dwVidMemFree  = heapBytes;
 	}
 
 	/*
@@ -325,10 +328,10 @@ static void buildDDHALInfo(VMDAHAL_t __far *hal, int modeidx)
 
 	hal->ddHALInfo.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN;
 
-	/* 3D support */
-	if(hal->d3dhal_global != NULL)
+	/* 3D support (only in 16/32bpp direct-color modes, never 8bpp palettized) */
+	if(hal->d3dhal_global != 0 && hda->bpp > 8)
 	{
-		hal->ddHALInfo.ddCaps.dwCaps         |= DDCAPS_3D | DDCAPS_ALPHA;
+		hal->ddHALInfo.ddCaps.dwCaps         |= DDCAPS_3D | DDCAPS_ALPHA | DDCAPS_BLTDEPTHFILL;
 		hal->ddHALInfo.ddCaps.dwCaps2         = hal->d3dhal_flags.caps2;
 		
   	hal->ddHALInfo.ddCaps.ddsCaps.dwCaps |= hal->d3dhal_flags.ddscaps;
@@ -400,19 +403,28 @@ static void buildDDHALInfo(VMDAHAL_t __far *hal, int modeidx)
 	hal->ddHALInfo.lpModeInfo = VMDAHAL_modes(hal);
 	
 	/*
-	 * D3D HAL
-	 */
-	hal->ddHALInfo.lpD3DGlobalDriverData = (ULONG_PTR)hal->d3dhal_global;
-	hal->ddHALInfo.lpD3DHALCallbacks     = (ULONG_PTR)hal->d3dhal_callbacks;
-	
-	/*
-	 * Exec Buffers (active when fill)
+	 * D3D HAL & Exec Buffers (only when 3D is active and > 8bpp)
 	 */
 	_fmemset(&cbDDExeBufCallbacks, 0, sizeof(DDHAL_DDEXEBUFCALLBACKS_t));
 	cbDDExeBufCallbacks.dwSize = sizeof(DDHAL_DDEXEBUFCALLBACKS_t);
-	if(hal->ddHALInfo.lpDDExeBufCallbacks == NULL)
+	if(hal->d3dhal_global != 0 && hda->bpp > 8)
 	{
-		hal->ddHALInfo.lpDDExeBufCallbacks = &cbDDExeBufCallbacks;
+		hal->ddHALInfo.lpD3DGlobalDriverData = (ULONG_PTR)hal->d3dhal_global;
+		hal->ddHALInfo.lpD3DHALCallbacks     = (ULONG_PTR)hal->d3dhal_callbacks;
+		if(hal->d3dhal_exebuffcallbacks.CreateExecuteBuffer != NULL)
+		{
+			hal->ddHALInfo.lpDDExeBufCallbacks = &cbDDExeBufCallbacks;
+		}
+		else
+		{
+			hal->ddHALInfo.lpDDExeBufCallbacks = NULL;
+		}
+	}
+	else
+	{
+		hal->ddHALInfo.lpD3DGlobalDriverData = 0;
+		hal->ddHALInfo.lpD3DHALCallbacks     = 0;
+		hal->ddHALInfo.lpDDExeBufCallbacks   = NULL;
 	}
 } /* buildDDHALInfo */
 
@@ -674,7 +686,26 @@ BOOL DDCreateDriverObject(int bReset)
 	dbg_printf("  WaitForVerticalBlank = %lX\n", cbDDCallbacks.WaitForVerticalBlank);
 	dbg_printf("  DestroyDriver = %lX\n\n", cbDDCallbacks.DestroyDriver);
 
-	return lpDDHAL_SetInfo(&(hal->ddHALInfo), bReset);
+	{
+		BOOL ok = lpDDHAL_SetInfo(&(hal->ddHALInfo), bReset);
+		if(!ok && hal->ddHALInfo.lpD3DGlobalDriverData != 0)
+		{
+			/* Fallback to 2D-only DirectDraw HAL on older DirectX runtimes */
+			hal->ddHALInfo.lpD3DGlobalDriverData = 0;
+			hal->ddHALInfo.lpD3DHALCallbacks     = 0;
+			hal->ddHALInfo.lpDDExeBufCallbacks   = NULL;
+			hal->ddHALInfo.ddCaps.dwCaps &= ~(DDCAPS_3D | DDCAPS_ALPHA | DDCAPS_BLTDEPTHFILL);
+			hal->ddHALInfo.ddCaps.dwCaps2 = 0;
+			hal->ddHALInfo.ddCaps.dwZBufferBitDepths = 0;
+			hal->ddHALInfo.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN;
+			if(hda->flags & FB_SUPPORT_FLIPING)
+			{
+				hal->ddHALInfo.ddCaps.ddsCaps.dwCaps |= DDSCAPS_FLIP | DDSCAPS_PRIMARYSURFACE;
+			}
+			ok = lpDDHAL_SetInfo(&(hal->ddHALInfo), bReset);
+		}
+		return ok;
+	}
 }
 
 BOOL DDGet32BitDriverName(DD32BITDRIVERDATA_t __far *dd32)
