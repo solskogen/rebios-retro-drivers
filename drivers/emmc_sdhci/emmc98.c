@@ -63,6 +63,7 @@ typedef struct _EMMC_DEV_EXT {
     sdhci_sg_entry_t    SgBuf[EMMC_ADMA_DESCS];
 #ifndef WIN2K
     UCHAR               MapPhysThunk[32];
+    UCHAR               PioBounce[SDHCI_SECTOR_SIZE];
 #else
     ULONG               BusNumber;
     ULONG               SlotNumber;
@@ -136,9 +137,15 @@ static BOOLEAN EmmcBuildSgList(
         ULONG chunk;
 
         pa = ScsiPortGetPhysicalAddress(HwDeviceExtension, Srb, curVa, &segLen);
+#ifdef WIN2K
         if (segLen == 0u || pa.HighPart != 0) {
             return FALSE;
         }
+#else
+        if (segLen == 0u) {
+            return FALSE;
+        }
+#endif
         phys = ScsiPortConvertPhysicalAddressToUlong(pa);
         if (phys == 0u || (phys & 3u) != 0u) {
             return FALSE;
@@ -276,7 +283,7 @@ static ULONG NTAPI HwFindAdapter(
             USHORT did = pciHdr[1];
             USHORT pciCmd = pciHdr[2];
             USHORT want = (USHORT)((pciCmd | 0x0006u) & (USHORT)~0x0400u);
-            if (vid == 0x8086u && did != 0x31CCu && did != 0x31CAu && did != 0x54C4u) {
+            if (vid == 0x8086u && did != 0x31CCu && did != 0x31CAu) {
                 return SP_RETURN_NOT_FOUND;
             }
             if (vid == 0x8086u && did == 0x31CAu) {
@@ -322,12 +329,17 @@ static ULONG NTAPI HwFindAdapter(
         ULONG physLen = 0u;
         SCSI_PHYSICAL_ADDRESS pa = ScsiPortGetPhysicalAddress(
             HwDeviceExtension, NULL, (PVOID)alignedAddr, &physLen);
-        if (pa.HighPart == 0 &&
-            ScsiPortConvertPhysicalAddressToUlong(pa) != 0u &&
+        ULONG physLow = ScsiPortConvertPhysicalAddressToUlong(pa);
+#ifdef WIN2K
+        if (pa.HighPart == 0 && physLow != 0u &&
             physLen >= EMMC_ADMA_DESCS * sizeof(sdhci_adma2_desc_t)) {
+#else
+        if (physLow != 0u &&
+            physLen >= EMMC_ADMA_DESCS * sizeof(sdhci_adma2_desc_t)) {
+#endif
             sdhci_attach_adma(&e->Host,
                               (sdhci_adma2_desc_t *)alignedAddr,
-                              ScsiPortConvertPhysicalAddressToUlong(pa),
+                              physLow,
                               EMMC_ADMA_DESCS);
         }
     }
@@ -417,11 +429,35 @@ static VOID NTAPI EmmcPioTimer(PVOID HwDeviceExtension) {
     chunk = (rem > EMMC_PIO_CHUNK_BLOCKS) ? (USHORT)EMMC_PIO_CHUNK_BLOCKS : rem;
     buf = (PUCHAR)srb->DataBuffer + (ULONG)e->PioDoneBlocks * SDHCI_SECTOR_SIZE;
 
+#ifndef WIN2K
+    {
+        USHORT s;
+        rc = SDHCI_OK;
+        for (s = 0u; s < chunk; s++) {
+            PUCHAR srbPtr = buf + (ULONG)s * SDHCI_SECTOR_SIZE;
+            if (e->ActiveIsWrite) {
+                ScsiPortWriteRegisterBufferUchar(e->PioBounce, srbPtr, SDHCI_SECTOR_SIZE);
+            }
+            rc = sdhci_rw_pio(&e->Host,
+                              e->ActiveIsWrite ? 1 : 0,
+                              e->ActiveLba + (ULONG)e->PioDoneBlocks + (ULONG)s,
+                              1u,
+                              e->PioBounce);
+            if (rc != SDHCI_OK) {
+                break;
+            }
+            if (!e->ActiveIsWrite) {
+                ScsiPortReadRegisterBufferUchar(e->PioBounce, srbPtr, SDHCI_SECTOR_SIZE);
+            }
+        }
+    }
+#else
     rc = sdhci_rw_pio(&e->Host,
                       e->ActiveIsWrite ? 1 : 0,
                       e->ActiveLba + (ULONG)e->PioDoneBlocks,
                       chunk,
                       buf);
+#endif
     if (rc != SDHCI_OK) {
         e->ErrPending = FALSE;
         e->PioMode = FALSE;

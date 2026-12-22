@@ -1,6 +1,6 @@
 /*
- * rp2040cdc98.c - Windows 98 / 98SE WDM USB CDC-ACM Virtual COM Driver
- * Hardware: USB\VID_2E8A&PID_0005 (LattePanda Iota Onboard RP2040 / MicroPython)
+ * rp2040cdc98.c - Windows 98 / 98SE / Win2k / XP / XP x64 WDM USB CDC-ACM Virtual COM Driver
+ * Hardware: USB\VID_2E8A&PID_0005 (Radxa X2L Onboard RP2040 / MicroPython)
  * Reference: Linux drivers/usb/class/cdc-acm.c & include/uapi/linux/usb/cdc.h
  */
 
@@ -604,7 +604,7 @@ static NTSTATUS NTAPI CdcReadWrite(PDEVICE_OBJECT DevObj, PIRP Irp) {
                                                        to.ReadTotalTimeoutConstant, len)
                                  : 0;
         ULONG startSeq = 0;
-        LARGE_INTEGER deadline, now, waitDue;
+        LARGE_INTEGER deadline = {{ 0, 0 }}, now = {{ 0, 0 }}, waitDue = {{ 0, 0 }};
         BOOLEAN useDeadline = FALSE;
 
         transferred = CdcDrainRxRing(ext, buf, len, &startSeq);

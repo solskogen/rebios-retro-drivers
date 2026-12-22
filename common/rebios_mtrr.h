@@ -14,6 +14,14 @@
 #ifndef _REBIOS_MTRR_H_
 #define _REBIOS_MTRR_H_
 
+#if defined(__WATCOMC__)
+#define REBIOS_MTRR_INLINE static __inline
+#elif defined(__GNUC__) || defined(__clang__)
+#define REBIOS_MTRR_INLINE static __inline__
+#else
+#define REBIOS_MTRR_INLINE static
+#endif
+
 #define REBIOS_MSR_MTRRCAP     0x000000FEUL
 #define REBIOS_MSR_MTRR_DEF    0x000002FFUL
 #define REBIOS_MSR_MTRR_BASE0  0x00000200UL
@@ -237,7 +245,7 @@ static int rebios_mtrr_solve_ex(
 	return have_best;
 }
 
-static int rebios_mtrr_solve(
+REBIOS_MTRR_INLINE int rebios_mtrr_solve(
 	unsigned long tolud,
 	unsigned long fb_base,
 	unsigned long cov,
@@ -288,7 +296,7 @@ static int rebios_mtrr_solve_with_fallback_ex(
 	return 0;
 }
 
-static int rebios_mtrr_solve_with_fallback(
+REBIOS_MTRR_INLINE int rebios_mtrr_solve_with_fallback(
 	unsigned long tolud,
 	unsigned long fb_base,
 	unsigned long fb_size,

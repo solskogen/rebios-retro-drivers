@@ -1,7 +1,7 @@
 /*
- * xhci98.c - Windows 98 / 98SE Monolithic WDM xHCI 1.2 USB Host Stack
+ * xhci98.c - Windows 98 / 98SE / Win2k / XP / XP x64 Monolithic WDM xHCI USB Host Stack
  *
- * Hardware: PCI\VEN_8086&DEV_54ED (Intel Alder Lake-N PCH USB 3.2 xHCI)
+ * Hardware: PCI\VEN_8086&DEV_31A8 (Intel Gemini Lake PCH USB 3.0 xHCI)
  * Core:     common/hwcore/xhci_core.c + common/hwcore/osal_win98.c
  *
  * Architecture:
@@ -2461,10 +2461,6 @@ static NTSTATUS NTAPI XhciPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
         return W98PassDownIrp(ext->LowerDevice, Irp);
 
     case IRP_MN_STOP_DEVICE:
-        XhciCleanup(ext, FALSE);
-        Irp->IoStatus.Status = STATUS_SUCCESS;
-        return W98PassDownIrp(ext->LowerDevice, Irp);
-
     case IRP_MN_SURPRISE_REMOVAL:
         XhciCleanup(ext, FALSE);
         Irp->IoStatus.Status = STATUS_SUCCESS;

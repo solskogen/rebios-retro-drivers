@@ -1757,7 +1757,7 @@ static BOOL RunInstall(UINT groupMask) {
     EnsureDirTree(g_SysDriversDir);
     EnsureDirTree(g_IoSubsysDir);
 
-    /* Open INSTALL.LOG in %WINDIR%\LPIOTA98\INSTALL.LOG */
+    /* Open INSTALL.LOG in %WINDIR%\X2L98\INSTALL.LOG */
     s_join_path(g_TmpPath, sizeof(g_TmpPath), g_StageDir, "INSTALL.LOG");
     g_hLogFile = CreateFileA(g_TmpPath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
@@ -1795,7 +1795,7 @@ static BOOL RunInstall(UINT groupMask) {
         }
     }
 
-    /* Stage 2: Extract selected files to %WINDIR%\LPIOTA98\ (stripping
+    /* Stage 2: Extract selected files to %WINDIR%\X2L98\ (stripping
      * CopyFiles= from staged default INFs once binaries are pre-deployed so
      * Win98 SETUPX does not prompt Insert Disk looking in SourcePath). */
     SetStatusText("Stage 2/5: Staging INF and driver pack...");
@@ -1846,7 +1846,7 @@ static BOOL RunInstall(UINT groupMask) {
     u32_to_dec(stagedCount, num, sizeof(num));
     LogKV("  [OK]   Staged files: ", num);
 
-    /* Stage 3: Register %WINDIR%\LPIOTA98 with Win98 PnP and flush INF cache */
+    /* Stage 3: Register %WINDIR%\X2L98 with Win98 PnP and flush INF cache */
     SetStatusText("Stage 3/5: Registering INF paths with Win98 PnP...");
     LogLine("");
     LogLine("[Stage 3/5] Registering DevicePath and clearing PnP INF cache...");
@@ -2236,7 +2236,7 @@ void __stdcall WinMainCRTStartup(void) {
     wc.hIcon         = LoadIconA(NULL, IDI_APPLICATION);
     wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = "LpIotaWin98Setup";
+    wc.lpszClassName = "RadxaX2LWin98Setup";
 
     if (!RegisterClassA(&wc)) {
         ExitProcess(1);

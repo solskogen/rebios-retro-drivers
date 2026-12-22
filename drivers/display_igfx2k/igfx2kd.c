@@ -1,6 +1,6 @@
 /*
- * igfx2kd.c - Windows 2000 SP4 Shadow-Buffered GDI Display Driver
- *             for LattePanda Iota (paired with igfx2k.sys video miniport)
+ * igfx2kd.c - Windows 2000 SP4 / XP / XP x64 Shadow-Buffered GDI Display Driver
+ *             for Radxa X2L (paired with igfx2k.sys video miniport)
  *
  * Key design:
  *   - Exposes a GDI-managed primary surface (STYPE_BITMAP) allocated by
@@ -1292,7 +1292,7 @@ static ULONG igfx_bpp_to_htfmt(ULONG bpp) {
     case 8u:  return HT_FORMAT_8BPP;
     case 16u: return HT_FORMAT_16BPP;
     case 24u: return HT_FORMAT_24BPP;
-    case 32u: return HT_FORMAT_32BPP;
+    case 32u:
     default:  return HT_FORMAT_32BPP;
     }
 }

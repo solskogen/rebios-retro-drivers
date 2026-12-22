@@ -20,8 +20,8 @@ GRP_NET      = 1 << 5
 GRP_PLATFORM = 1 << 6
 
 # Destination kinds (must match installer/lpiota98.c)
-DEST_INF         = 0  # Stage in %WINDIR%\LPIOTA98\ only
-DEST_EXP_INF     = 1  # Stage in %WINDIR%\LPIOTA98\EXP\ only
+DEST_INF         = 0  # Stage in %WINDIR%\X2L98\ only
+DEST_EXP_INF     = 1  # Stage in %WINDIR%\X2L98\EXP\ only
 DEST_SYS_DRIVERS = 2  # Stage + pre-deploy to %WINDIR%\SYSTEM32\DRIVERS\
 DEST_IOSUBSYS    = 3  # Stage + pre-deploy to %WINDIR%\SYSTEM\IOSUBSYS\
 DEST_SYSTEM      = 4  # Stage + pre-deploy to %WINDIR%\SYSTEM\

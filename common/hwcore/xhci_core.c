@@ -1522,14 +1522,11 @@ int xhci_reset_endpoint(xhci_ctrl_t *hc, uint8_t slot_id, uint8_t dci) {
         if (rc != XHCI_OK) {
             osal_mb();
             state = out_ep_ctx(hc, dev, dci)->ep_info & EP_STATE_MASK;
-            if (comp == XHCI_COMP_CTX_STATE_ERR && state == EP_STATE_RUNNING) {
-                /* Fall through into EP_STATE_RUNNING stop below */
-            } else if (comp == XHCI_COMP_CTX_STATE_ERR &&
-                       (state == EP_STATE_STOPPED || state == EP_STATE_ERROR)) {
-                /* Already stopped */
-            } else {
+            if (!(comp == XHCI_COMP_CTX_STATE_ERR &&
+                  (state == EP_STATE_RUNNING || state == EP_STATE_STOPPED || state == EP_STATE_ERROR))) {
                 return rc;
             }
+            /* Running falls through to Stop Endpoint below; Stopped/Error is already stopped */
         }
     }
 
@@ -2320,11 +2317,11 @@ static int xhci_enumerate_device(xhci_ctrl_t *hc, uint8_t root_port,
     dev->eps[0].xfer_type  = USB_EP_XFER_CONTROL;
 
     switch (speed) {
-    case XHCI_SPEED_LOW:        init_mps = 8;   break;
-    case XHCI_SPEED_FULL:       init_mps = 64;  break;
+    case XHCI_SPEED_FULL:
     case XHCI_SPEED_HIGH:       init_mps = 64;  break;
     case XHCI_SPEED_SUPER:
     case XHCI_SPEED_SUPER_PLUS: init_mps = 512; break;
+    case XHCI_SPEED_LOW:
     default:                    init_mps = 8;   break;
     }
     dev->eps[0].max_packet = init_mps;

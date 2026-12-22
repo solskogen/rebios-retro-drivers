@@ -1,6 +1,6 @@
 /*
- * i801smb98.c - Windows 98 / 98SE WDM Driver for Intel Alder Lake-N i801 SMBus
- * Hardware: PCI\VEN_8086&DEV_54A3 (I/O BAR4 @ 0xEFA0, MMIO BAR0 @ 0x72220000)
+ * i801smb98.c - Windows 98 / 98SE / Win2k / XP / XP x64 WDM Driver for Intel Gemini Lake i801 SMBus
+ * Hardware: PCI\VEN_8086&DEV_31D4 (Intel Gemini Lake SMBus Controller)
  * Reference: Linux drivers/i2c/busses/i2c-i801.c
  */
 

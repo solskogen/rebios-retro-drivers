@@ -108,7 +108,7 @@ static NTSTATUS NTAPI GpioDeviceControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
                            req->PadIndex > (c->MmioLength - 8u - c->PadBarOffset) / 16u) {
                     status = STATUS_INVALID_PARAMETER;
                 } else {
-                    off = c->PadBarOffset + req->PadIndex * 16u; /* ADL-N uses 16-byte pad cfg stride */
+                    off = c->PadBarOffset + req->PadIndex * 16u; /* GLK uses 16-byte pad cfg stride */
                     if (code == IOCTL_GPIO_READ_PAD) {
                         req->PadCfg0 = w98_read32(c->MmioBase, off);
                         req->PadCfg1 = w98_read32(c->MmioBase, off + 4u);

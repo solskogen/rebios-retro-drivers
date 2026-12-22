@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * hda98.c - Windows 98 / 98SE WDM PortCls Audio Driver for Intel Alder Lake-N HDA
+ * hda98.c - Windows 98 / 98SE / Win2k / XP / XP x64 WDM PortCls Audio Driver
+ *           for Intel Gemini Lake HDA (Radxa X2L)
  *
  * Hardware:
  *   - PCI\VEN_8086&DEV_3198 (SUBSYS_115A10EC) Intel Gemini Lake HDA Controller

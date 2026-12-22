@@ -1,6 +1,6 @@
 /*
- * mei98.c - Windows 98 / 98SE WDM Driver for Intel Alder Lake-N HECI / MEI
- * Hardware: PCI\VEN_8086&DEV_54E0 (MMIO BAR0 @ 0x72222000)
+ * mei98.c - Windows 98 / 98SE / Win2k / XP / XP x64 WDM Driver for Intel Gemini Lake HECI / MEI
+ * Hardware: PCI\VEN_8086&DEV_319A (Intel Gemini Lake Trusted Execution Engine Interface)
  * Reference: Linux drivers/misc/mei/hw-me.c & hw-me-regs.h
  */
 

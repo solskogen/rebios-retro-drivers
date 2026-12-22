@@ -940,6 +940,7 @@ int sdhci_init(sdhci_host_t *h) {
 
     /* 4. Select supported bus voltage from CAPABILITIES
      *    SD cards require 3.3V initial VDD; eMMC prefers 1.8V when available. */
+    pwr = SDHCI_POWER_180;
     if (h->quirks & SDHCI_QUIRK_SD_CARD) {
         if ((r32(h, SDHCI_PRESENT_STATE) & SDHCI_CARD_PRESENT) == 0u) {
             return SDHCI_ERR_CARD;
@@ -948,17 +949,13 @@ int sdhci_init(sdhci_host_t *h) {
             pwr = SDHCI_POWER_330;
         } else if (h->caps & SDHCI_CAN_VDD_300) {
             pwr = SDHCI_POWER_300;
-        } else {
-            pwr = SDHCI_POWER_180;
         }
-    } else if (h->caps & SDHCI_CAN_VDD_180) {
-        pwr = SDHCI_POWER_180;
-    } else if (h->caps & SDHCI_CAN_VDD_330) {
-        pwr = SDHCI_POWER_330;
-    } else if (h->caps & SDHCI_CAN_VDD_300) {
-        pwr = SDHCI_POWER_300;
-    } else {
-        pwr = SDHCI_POWER_180;
+    } else if (!(h->caps & SDHCI_CAN_VDD_180)) {
+        if (h->caps & SDHCI_CAN_VDD_330) {
+            pwr = SDHCI_POWER_330;
+        } else if (h->caps & SDHCI_CAN_VDD_300) {
+            pwr = SDHCI_POWER_300;
+        }
     }
     sdhci_set_power(h, pwr);
 

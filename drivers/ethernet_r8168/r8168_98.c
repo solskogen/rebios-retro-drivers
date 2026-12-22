@@ -1412,10 +1412,8 @@ static VOID NTAPI R8168HandleInterrupt(NDIS_HANDLE MiniportAdapterContext) {
             }
             __asm__ __volatile__("" : : : "memory");
 
-            if (opts1 & RX_RES) {
-                a->RxErr++;
-            } else if ((opts1 & (DESC_FS | DESC_LS)) != (DESC_FS | DESC_LS)) {
-                /* Drop fragmented / over-MTU frames (Linux rtl8169_fragmented_frame) */
+            if ((opts1 & RX_RES) || (opts1 & (DESC_FS | DESC_LS)) != (DESC_FS | DESC_LS)) {
+                /* Drop errored, fragmented, or over-MTU frames */
                 a->RxErr++;
             } else {
                 ULONG frameLen = (opts1 & 0x3FFFu);

@@ -1,6 +1,6 @@
 /*
- * igfx2k.c - Windows 2000 SP4 Video Miniport Driver for LattePanda Iota
- *            (Intel Alder Lake-N, PCI\VEN_8086&DEV_46D4) under Stock ReBIOS
+ * igfx2k.c - Windows 2000 SP4 / XP / XP x64 Video Miniport Driver for Radxa X2L
+ *            (Intel UHD Graphics 600 / Gemini Lake, PCI\VEN_8086&DEV_3185) under Stock ReBIOS
  *
  * Paired with Windows 2000's in-box framebuf.dll display driver.
  *
@@ -1913,9 +1913,6 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
     }
 
     case IOCTL_VIDEO_QUERY_PUBLIC_ACCESS_RANGES:
-        sb->Status = ERROR_INVALID_FUNCTION;
-        return TRUE;
-
     default:
         sb->Status = ERROR_INVALID_FUNCTION;
         return TRUE;
