@@ -342,6 +342,7 @@ typedef struct _R8168_ADAPTER {
     volatile BOOLEAN        InitComplete;
     volatile BOOLEAN        IntrEnabled;
     volatile LONG           PollTimerActive;
+    volatile ULONG          IsrCount;
     NDIS_MINIPORT_TIMER     PollTimer;
     volatile USHORT         PendingIntr;
     ULONG                   LastTxTail;
@@ -1170,7 +1171,11 @@ static VOID rtl_init_rings(PR8168_ADAPTER a) {
     for (i = 0; i < NUM_TX_DESC; i++) {
         ULONG c = i / TX_CHUNK_DESCS;
         ULONG s = i % TX_CHUNK_DESCS;
+#ifndef WIN2K
+        ULONGLONG phys = (ULONGLONG)NdisGetPhysicalAddressLow(a->TxBufsPhys[c]) + (ULONGLONG)s * PKT_BUF_SIZE;
+#else
         ULONGLONG phys = (ULONGLONG)a->TxBufsPhys[c].QuadPart + (ULONGLONG)s * PKT_BUF_SIZE;
+#endif
         a->TxRing[i].Opts1 = (i == NUM_TX_DESC - 1) ? DESC_EOR : 0;
         a->TxRing[i].Opts2 = 0;
         a->TxRing[i].AddrLow = (ULONG)(phys & 0xFFFFFFFFULL);
@@ -1180,7 +1185,11 @@ static VOID rtl_init_rings(PR8168_ADAPTER a) {
     for (i = 0; i < NUM_RX_DESC; i++) {
         ULONG c = i / RX_CHUNK_DESCS;
         ULONG s = i % RX_CHUNK_DESCS;
+#ifndef WIN2K
+        ULONGLONG phys = (ULONGLONG)NdisGetPhysicalAddressLow(a->RxBufsPhys[c]) + (ULONGLONG)s * PKT_BUF_SIZE;
+#else
         ULONGLONG phys = (ULONGLONG)a->RxBufsPhys[c].QuadPart + (ULONGLONG)s * PKT_BUF_SIZE;
+#endif
         a->RxRing[i].Opts1 = DESC_OWN | PKT_BUF_SIZE | ((i == NUM_RX_DESC - 1) ? DESC_EOR : 0);
         a->RxRing[i].Opts2 = 0;
         a->RxRing[i].AddrLow = (ULONG)(phys & 0xFFFFFFFFULL);
@@ -1335,6 +1344,7 @@ static VOID NTAPI R8168Isr(
     rtl_pci_commit(a);
     __atomic_store_n(&a->IntrEnabled, FALSE, __ATOMIC_SEQ_CST);
     __atomic_fetch_or(&a->PendingIntr, status, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&a->IsrCount, 1u, __ATOMIC_RELAXED);
 
     *InterruptRecognized = TRUE;
     *QueueMiniportHandleInterrupt = TRUE;
@@ -1469,12 +1479,59 @@ static VOID NTAPI R8168PollTimer(
     __atomic_fetch_sub(&a->PollTimerActive, 1, __ATOMIC_SEQ_CST);
 }
 
+#ifdef WIN2K
+static BOOLEAN NTAPI R8168SyncDisableIntr(PVOID Ctx) {
+    PR8168_ADAPTER a = (PR8168_ADAPTER)Ctx;
+    rtl8169_irq_mask_and_ack(a);
+    __atomic_store_n(&a->PendingIntr, (USHORT)0, __ATOMIC_SEQ_CST);
+    return TRUE;
+}
+#endif
+
 static BOOLEAN NTAPI R8168CheckForHang(NDIS_HANDLE MiniportAdapterContext) {
     PR8168_ADAPTER a = (PR8168_ADAPTER)MiniportAdapterContext;
     BOOLEAN stalled = FALSE;
 
     if (!__atomic_load_n(&a->InitComplete, __ATOMIC_SEQ_CST)) {
         return FALSE;
+    }
+
+    /*
+     * Post-boot unrouted-IRQ fallback: if no hardware ISR has ever arrived
+     * while the NIC has pending status or completed TX/RX descriptors, switch
+     * cleanly to 25 ms PollMode (never runs during DEVICEINIT / INITCOMPLETE).
+     */
+    if (!a->PollMode && __atomic_load_n(&a->IsrCount, __ATOMIC_RELAXED) == 0u) {
+        USHORT st = rtl_r16(a, RTL_INTRSTATUS);
+        BOOLEAN hasWork = ((st != 0xFFFFu && (st & RTL_INTR_EVENTS)) ||
+                           !(((volatile RTL_DESC *)&a->RxRing[a->RxIdx])->Opts1 & DESC_OWN) ||
+                           (a->TxTail != a->TxHead &&
+                            !(((volatile RTL_DESC *)&a->TxRing[a->TxTail])->Opts1 & DESC_OWN)))
+                          ? TRUE : FALSE;
+        if (hasWork) {
+            USHORT savedSt = (st != 0xFFFFu) ? (USHORT)(st & RTL_INTR_EVENTS) : 0u;
+#ifdef WIN2K
+            if (a->InterruptRegistered) {
+                NdisMSynchronizeWithInterrupt(&a->Interrupt, R8168SyncDisableIntr, a);
+            } else {
+                rtl8169_irq_mask_and_ack(a);
+            }
+#else
+            ULONG flags;
+            __asm__ __volatile__("pushfl\n\tpopl %0\n\tcli" : "=r"(flags) : : "memory");
+            rtl8169_irq_mask_and_ack(a);
+            if (flags & 0x0200u) {
+                __asm__ __volatile__("sti" ::: "memory");
+            }
+#endif
+            a->PollMode = TRUE;
+            if (savedSt) {
+                __atomic_fetch_or(&a->PendingIntr, savedSt, __ATOMIC_SEQ_CST);
+            }
+            NdisMInitializeTimer(&a->PollTimer, a->AdapterHandle, R8168PollTimer, a);
+            NdisMSetPeriodicTimer(&a->PollTimer, 25);
+            R8168HandleInterrupt(a);
+        }
     }
 
     if (RtlUpdateLinkState(a)) {
@@ -1734,15 +1791,6 @@ static NDIS_STATUS NTAPI R8168SetInformation(
     return NDIS_STATUS_NOT_SUPPORTED;
 }
 
-#ifdef WIN2K
-static BOOLEAN NTAPI R8168SyncDisableIntr(PVOID Ctx) {
-    PR8168_ADAPTER a = (PR8168_ADAPTER)Ctx;
-    rtl8169_irq_mask_and_ack(a);
-    __atomic_store_n(&a->PendingIntr, (USHORT)0, __ATOMIC_SEQ_CST);
-    return TRUE;
-}
-#endif
-
 static NDIS_STATUS NTAPI R8168Reset(PBOOLEAN AddressingReset, NDIS_HANDLE Ctx) {
     PR8168_ADAPTER a = (PR8168_ADAPTER)Ctx;
 #ifdef WIN2K
@@ -1998,9 +2046,14 @@ static NDIS_STATUS NTAPI R8168Initialize(
     }
 
     {
+#ifndef WIN2K
+        ULONGLONG txRawPa = (ULONGLONG)NdisGetPhysicalAddressLow(a->TxRingRawPhys);
+        ULONGLONG rxRawPa = (ULONGLONG)NdisGetPhysicalAddressLow(a->RxRingRawPhys);
+#else
         ULONGLONG txRawPa = (ULONGLONG)a->TxRingRawPhys.QuadPart;
-        ULONG txOff = (RING_ALIGN - ((ULONG)txRawPa & (RING_ALIGN - 1u))) & (RING_ALIGN - 1u);
         ULONGLONG rxRawPa = (ULONGLONG)a->RxRingRawPhys.QuadPart;
+#endif
+        ULONG txOff = (RING_ALIGN - ((ULONG)txRawPa & (RING_ALIGN - 1u))) & (RING_ALIGN - 1u);
         ULONG rxOff = (RING_ALIGN - ((ULONG)rxRawPa & (RING_ALIGN - 1u))) & (RING_ALIGN - 1u);
         a->TxRing = (PRTL_DESC)((PUCHAR)a->TxRingRaw + txOff);
         a->TxRingPhys = txRawPa + (ULONGLONG)txOff;

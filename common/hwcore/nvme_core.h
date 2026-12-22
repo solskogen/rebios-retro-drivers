@@ -118,10 +118,12 @@ typedef struct nvme_dev {
     uint16_t       admin_depth;
     uint16_t       io_depth;
 
-    /* 6 contiguous 4 KiB DMA pages */
+    /* DMA pages: contiguous (dma_va != NULL) or per-page (dma_per_page == 1) */
     uint8_t       *dma_va;
     uint64_t       dma_phys;
     uint8_t        dma_owned;
+    uint8_t        dma_per_page;
+    uint32_t       prp_list_max;
 
     nvme_sqe_t    *asq;
     nvme_cqe_t    *acq;
@@ -165,6 +167,14 @@ typedef struct nvme_dev {
 
 void nvme_setup(nvme_dev_t *dev, volatile void *mmio);
 void nvme_attach_dma(nvme_dev_t *dev, void *va_4k_aligned, uint64_t phys_4k_aligned);
+void nvme_attach_dma_pages(nvme_dev_t *dev,
+                           void *asq_va, uint64_t asq_pa,
+                           void *acq_va, uint64_t acq_pa,
+                           void *iosq_va, uint64_t iosq_pa,
+                           void *iocq_va, uint64_t iocq_pa,
+                           void *scratch_va, uint64_t scratch_pa,
+                           void *prp_va, uint64_t prp_pa,
+                           uint32_t prp_entries);
 int  nvme_init(nvme_dev_t *dev, int enable_irq);
 void nvme_shutdown(nvme_dev_t *dev);
 

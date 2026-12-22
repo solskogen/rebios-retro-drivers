@@ -149,6 +149,22 @@ void ahci_attach_dma(ahci_hba_t *hba, void *va_4k_aligned, uint64_t phys_4k_alig
     hba->dma_va = (uint8_t *)va_4k_aligned;
     hba->dma_phys = phys_4k_aligned;
     hba->dma_owned = 0u;
+    hba->dma_per_page = 0u;
+}
+
+void ahci_attach_dma_pages(ahci_hba_t *hba,
+                           void *const port_va[AHCI_MAX_PORTS],
+                           const uint64_t port_pa[AHCI_MAX_PORTS])
+{
+    uint8_t p;
+    hba->dma_va = NULL;
+    hba->dma_phys = 0u;
+    hba->dma_owned = 0u;
+    hba->dma_per_page = 1u;
+    for (p = 0u; p < AHCI_MAX_PORTS; p++) {
+        hba->port_dma_va[p] = (uint8_t *)port_va[p];
+        hba->port_dma_phys[p] = port_pa[p];
+    }
 }
 
 int ahci_init(ahci_hba_t *h, int enable_irq) {
@@ -165,16 +181,24 @@ int ahci_init(ahci_hba_t *h, int enable_irq) {
     h->version = ah_r32(h, AHCI_REG_VS);
     h->can_64bit = (h->cap & AHCI_CAP_S64A) ? 1u : 0u;
 
-    /* Allocate 6x4KiB DMA memory if caller didn't supply one */
-    if (!h->dma_va) {
-        uint64_t phys = 0u;
-        void *va = osal_dma_alloc(AHCI_DMA_BYTES, 4096u, &phys);
-        if (!va || phys == 0u) return AHCI_ERR_NOMEM;
-        h->dma_va = (uint8_t *)va;
-        h->dma_phys = phys;
-        h->dma_owned = 1u;
+    /* Allocate 6x4KiB DMA memory if caller didn't supply contiguous or per-port pages */
+    if (!h->dma_per_page) {
+        if (!h->dma_va) {
+            uint64_t phys = 0u;
+            void *va = osal_dma_alloc(AHCI_DMA_BYTES, 4096u, &phys);
+            if (!va || phys == 0u) return AHCI_ERR_NOMEM;
+            h->dma_va = (uint8_t *)va;
+            h->dma_phys = phys;
+            h->dma_owned = 1u;
+        }
+        memset(h->dma_va, 0, AHCI_DMA_BYTES);
+    } else {
+        for (p = 0u; p < AHCI_MAX_PORTS; p++) {
+            if (h->port_dma_va[p] != NULL) {
+                memset(h->port_dma_va[p], 0, AHCI_PORT_DMA_BYTES);
+            }
+        }
     }
-    memset(h->dma_va, 0, AHCI_DMA_BYTES);
 
     /* Enable AHCI mode */
     ghc = ah_r32(h, AHCI_REG_GHC);
@@ -212,8 +236,16 @@ int ahci_init(ahci_hba_t *h, int enable_irq) {
         if ((h->pi & (1u << p)) == 0u) continue;
         pt->implemented = 1u;
 
-        pt->dma_va       = h->dma_va + (uint32_t)p * AHCI_PORT_DMA_BYTES;
-        pt->dma_phys     = h->dma_phys + (uint64_t)p * AHCI_PORT_DMA_BYTES;
+        if (!h->dma_per_page) {
+            pt->dma_va   = h->dma_va + (uint32_t)p * AHCI_PORT_DMA_BYTES;
+            pt->dma_phys = h->dma_phys + (uint64_t)p * AHCI_PORT_DMA_BYTES;
+        } else {
+            if (!h->port_dma_va[p] || h->port_dma_phys[p] == 0u) {
+                continue;
+            }
+            pt->dma_va   = h->port_dma_va[p];
+            pt->dma_phys = h->port_dma_phys[p];
+        }
         pt->clb          = (ahci_cmd_hdr_t *)(pt->dma_va + 0x000u);
         pt->fb           = (uint8_t *)       (pt->dma_va + 0x400u);
         pt->ctbl         = (ahci_cmd_tbl_t *)(pt->dma_va + 0x500u);

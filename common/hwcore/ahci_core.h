@@ -163,6 +163,9 @@ typedef struct ahci_hba {
     uint8_t        *dma_va;
     uint64_t        dma_phys;
     uint8_t         dma_owned;
+    uint8_t         dma_per_page;
+    uint8_t        *port_dma_va[AHCI_MAX_PORTS];
+    uint64_t        port_dma_phys[AHCI_MAX_PORTS];
 
     ahci_port_t     ports[AHCI_MAX_PORTS];
 
@@ -173,6 +176,9 @@ typedef struct ahci_hba {
 
 void ahci_setup(ahci_hba_t *hba, volatile void *mmio);
 void ahci_attach_dma(ahci_hba_t *hba, void *va_4k_aligned, uint64_t phys_4k_aligned);
+void ahci_attach_dma_pages(ahci_hba_t *hba,
+                           void *const port_va[AHCI_MAX_PORTS],
+                           const uint64_t port_pa[AHCI_MAX_PORTS]);
 int  ahci_init(ahci_hba_t *hba, int enable_irq);
 void ahci_shutdown(ahci_hba_t *hba);
 

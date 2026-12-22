@@ -148,6 +148,8 @@ WIN98_WHITELIST = {
         "ScsiPortStallExecution",
         "ScsiPortMoveMemory",
         "ScsiPortCompleteRequest",
+        "ScsiPortReadRegisterBufferUchar",
+        "ScsiPortWriteRegisterBufferUchar",
     },
 }
 

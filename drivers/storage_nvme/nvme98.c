@@ -26,12 +26,19 @@
 #include "nvme_core.h"
 
 #define NVME_MAX_TRANSFER_LEN       65536u  /* 64 KiB per SRB (fits MDTS>=4, <= 17 pages) */
-#define NVME_MAX_PHYS_BREAKS        16u     /* <= 17 SG segments -> tiny fraction of 512-entry PRP page */
-#define NVME_DMA_UNCACHED_BYTES     (NVME_DMA_BYTES + NVME_PAGE_SIZE)
+#define NVME_MAX_PHYS_BREAKS        16u     /* <= 17 SG segments -> fits easily in 512-entry PRP page */
+#ifdef WIN2K
+#define NVME_MINIPORT_DMA_PAGES     6u      /* ASQ, ACQ, IOSQ, IOCQ, Scratch, PRP List (24 KiB) */
+#else
+#define NVME_MINIPORT_DMA_PAGES     5u      /* ASQ, ACQ, IOSQ, IOCQ, Scratch (20 KiB; Win98 bounces via 4 KiB Scratch) */
+#endif
+#define NVME_DMA_UNCACHED_BYTES     ((NVME_MINIPORT_DMA_PAGES + 1u) * NVME_PAGE_SIZE)
+#define NVME_DMA_UNCACHED_EXACT     (NVME_MINIPORT_DMA_PAGES * NVME_PAGE_SIZE)
 
+#ifdef WIN2K
 #define NVME_WD_PERIOD_US           20000u  /* 20 ms watchdog poll */
 #define NVME_WD_MAX_TICKS           250u    /* 5 s timeout */
-#define NVME_BOUNCE_TICK_US         100u
+#endif
 
 #ifndef SCSIOP_READ16
 #define SCSIOP_READ16               0x88u
@@ -72,12 +79,15 @@ typedef struct _NVME_DEV_EXT {
     ULONGLONG           BounceLba;
     ULONG               BounceTotalBlocks;
     ULONG               BounceDoneBlocks;
+    ULONG               BounceChunkBlocks;
 
     UCHAR               LastSenseKey;
     UCHAR               LastAsc;
     UCHAR               LastAscq;
 
+#ifdef WIN2K
     nvme_sg_entry_t     SgBuf[NVME_MAX_PHYS_BREAKS + 4u];
+#endif
     ULONG               BusNumber;
     ULONG               SlotNumber;
 #ifndef WIN2K
@@ -131,12 +141,30 @@ static VOID NvmeDisableMsiAndEnableIntx(PVOID HwDeviceExtension, ULONG bus, ULON
 
     len = ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration, bus, slot, cfg, sizeof(cfg));
     if (len < 0x38u) {
+        /* Fallback for ports that clamp PCI config reads to header bytes */
+        USHORT pciHdr[4] = { 0, 0, 0, 0 };
+        if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration, bus, slot,
+                               pciHdr, sizeof(pciHdr)) == sizeof(pciHdr)) {
+#ifdef WIN2K
+            wantCmd = (USHORT)((pciHdr[2] | 0x0006u) & (USHORT)~0x0400u);
+#else
+            wantCmd = (USHORT)(pciHdr[2] | 0x0406u); /* Bus Master + Memory + INTx Disable */
+#endif
+            if (wantCmd != pciHdr[2]) {
+                ScsiPortSetBusDataByOffset(HwDeviceExtension, PCIConfiguration,
+                                           bus, slot, &wantCmd, 4u, sizeof(wantCmd));
+            }
+        }
         return;
     }
 
     pciCmd = (USHORT)cfg[4] | ((USHORT)cfg[5] << 8);
     pciSts = (USHORT)cfg[6] | ((USHORT)cfg[7] << 8);
+#ifdef WIN2K
     wantCmd = (USHORT)((pciCmd | 0x0006u) & (USHORT)~0x0400u);
+#else
+    wantCmd = (USHORT)(pciCmd | 0x0406u); /* Bus Master + Memory + INTx Disable */
+#endif
     if (wantCmd != pciCmd) {
         ScsiPortSetBusDataByOffset(HwDeviceExtension, PCIConfiguration,
                                    bus, slot, &wantCmd, 4u, sizeof(wantCmd));
@@ -195,6 +223,7 @@ static PVOID NvmeMapPhysLinear(PNVME_DEV_EXT e, ULONG physAddr, ULONG byteLen) {
 }
 #endif
 
+#ifdef WIN2K
 static BOOLEAN NvmeBuildSgList(
     PVOID HwDeviceExtension,
     PSCSI_REQUEST_BLOCK Srb,
@@ -231,13 +260,14 @@ static BOOLEAN NvmeBuildSgList(
     *countOut = count;
     return (count > 0u) ? TRUE : FALSE;
 }
+#endif
 
+#ifdef WIN2K
 static VOID NvmeFinishActive(PVOID HwDeviceExtension, PNVME_DEV_EXT e, int nvmeStatus) {
     PSCSI_REQUEST_BLOCK srb = e->ActiveSrb;
     e->ActiveSrb = NULL;
     e->BounceMode = FALSE;
     e->WdTicks = 0u;
-    ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
     if (!srb) return;
 
     if (nvmeStatus == NVME_OK) {
@@ -251,8 +281,9 @@ static VOID NvmeFinishActive(PVOID HwDeviceExtension, PNVME_DEV_EXT e, int nvmeS
     }
 }
 
-static VOID NTAPI NvmeBounceTimer(PVOID HwDeviceExtension) {
-    PNVME_DEV_EXT e = (PNVME_DEV_EXT)HwDeviceExtension;
+static VOID NTAPI NvmeWatchdog(PVOID HwDeviceExtension);
+
+static VOID NvmeStartBounceChunk(PVOID HwDeviceExtension, PNVME_DEV_EXT e) {
     PSCSI_REQUEST_BLOCK srb = e->ActiveSrb;
     ULONG blkPerPage, rem, chunk;
     ULONG byteOff, byteLen;
@@ -275,56 +306,74 @@ static VOID NTAPI NvmeBounceTimer(PVOID HwDeviceExtension) {
         ScsiPortMoveMemory(e->Dev.scratch_va, (PUCHAR)srb->DataBuffer + byteOff, byteLen);
     }
 
+    e->BounceChunkBlocks = chunk;
+    e->WdTicks = 0u;
     sg.phys_addr = e->Dev.scratch_phys;
     sg.len = byteLen;
-    rc = nvme_rw_sg_sync(&e->Dev, e->BounceIsWrite ? 1 : 0,
-                         e->BounceLba + (ULONGLONG)e->BounceDoneBlocks,
-                         chunk, &sg, 1u);
+    rc = nvme_start_io_sg(&e->Dev, e->BounceIsWrite ? 1 : 0,
+                          e->BounceLba + (ULONGLONG)e->BounceDoneBlocks,
+                          chunk, &sg, 1u);
     if (rc != NVME_OK) {
         NvmeFinishActive(HwDeviceExtension, e, rc);
         return;
     }
-
-    if (!e->BounceIsWrite) {
-        ScsiPortMoveMemory((PUCHAR)srb->DataBuffer + byteOff, e->Dev.scratch_va, byteLen);
+    if (e->ActiveSrb == srb) {
+        ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeWatchdog, NVME_WD_PERIOD_US);
     }
+}
 
-    e->BounceDoneBlocks += chunk;
+static VOID NvmeOnIoComplete(PVOID HwDeviceExtension, PNVME_DEV_EXT e, int nvmeStatus) {
+    if (!e->BounceMode) {
+        NvmeFinishActive(HwDeviceExtension, e, nvmeStatus);
+        return;
+    }
+    if (nvmeStatus != NVME_OK || !e->ActiveSrb || !e->ActiveSrb->DataBuffer) {
+        NvmeFinishActive(HwDeviceExtension, e, (nvmeStatus != NVME_OK) ? nvmeStatus : NVME_ERR_IO);
+        return;
+    }
+    if (!e->BounceIsWrite) {
+        ULONG byteOff = e->BounceDoneBlocks << e->Dev.lba_shift;
+        ULONG byteLen = e->BounceChunkBlocks << e->Dev.lba_shift;
+        ScsiPortMoveMemory((PUCHAR)e->ActiveSrb->DataBuffer + byteOff, e->Dev.scratch_va, byteLen);
+    }
+    e->BounceDoneBlocks += e->BounceChunkBlocks;
     if (e->BounceDoneBlocks < e->BounceTotalBlocks) {
-        ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeBounceTimer, NVME_BOUNCE_TICK_US);
+        NvmeStartBounceChunk(HwDeviceExtension, e);
     } else {
         NvmeFinishActive(HwDeviceExtension, e, NVME_OK);
     }
 }
+#endif
 
 static BOOLEAN NTAPI HwInterrupt(PVOID HwDeviceExtension) {
+#ifndef WIN2K
+    /* Win98 runs pure synchronous polled NVMe with INTx masked (avoids shared IRQ 4 hangs) */
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    return FALSE;
+#else
     PNVME_DEV_EXT e = (PNVME_DEV_EXT)HwDeviceExtension;
     int done = 0, st = NVME_OK;
-    int serviced;
-
-    if (e->BounceMode) {
-        return FALSE;
-    }
-
-    serviced = nvme_handle_irq(&e->Dev, &done, &st);
+    int serviced = nvme_handle_irq(&e->Dev, &done, &st);
     if (done && e->ActiveSrb != NULL) {
-        NvmeFinishActive(HwDeviceExtension, e, st);
+        NvmeOnIoComplete(HwDeviceExtension, e, st);
     }
     return serviced ? TRUE : FALSE;
+#endif
 }
 
+#ifdef WIN2K
 static VOID NTAPI NvmeWatchdog(PVOID HwDeviceExtension) {
     PNVME_DEV_EXT e = (PNVME_DEV_EXT)HwDeviceExtension;
     int done = 0, st = NVME_OK;
 
-    if (e->BounceMode || e->ActiveSrb == NULL) {
+    if (e->ActiveSrb == NULL) {
         return;
     }
 
     /* Check if completion arrived without firing an IRQ */
     (void)nvme_handle_irq(&e->Dev, &done, &st);
     if (done) {
-        NvmeFinishActive(HwDeviceExtension, e, st);
+        NvmeOnIoComplete(HwDeviceExtension, e, st);
         return;
     }
 
@@ -342,6 +391,7 @@ static VOID NTAPI NvmeWatchdog(PVOID HwDeviceExtension) {
 
     ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeWatchdog, NVME_WD_PERIOD_US);
 }
+#endif
 
 static ULONG NTAPI HwFindAdapter(
     PVOID HwDeviceExtension,
@@ -442,8 +492,13 @@ static ULONG NTAPI HwFindAdapter(
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->NeedPhysicalAddresses = TRUE;
     ConfigInfo->MapBuffers = TRUE;
+#ifdef WIN2K
     ConfigInfo->CachesData = TRUE;
     ConfigInfo->AlignmentMask = 0x3u; /* NVMe PRP1 requires DWORD alignment */
+#else
+    ConfigInfo->CachesData = FALSE;
+    ConfigInfo->AlignmentMask = 0x0u; /* Win98 bounces via 4 KiB-aligned scratch_va */
+#endif
 
     nvme_setup(&e->Dev, e->MmioBase);
     e->ActiveSrb = NULL;
@@ -453,19 +508,62 @@ static ULONG NTAPI HwFindAdapter(
 
     uncached = ScsiPortGetUncachedExtension(HwDeviceExtension, ConfigInfo, NVME_DMA_UNCACHED_BYTES);
     if (!uncached) {
-        return SP_RETURN_ERROR;
-    }
-    {
-        ULONG_PTR rawAddr = (ULONG_PTR)uncached;
-        ULONG_PTR alignedAddr = (rawAddr + (NVME_PAGE_SIZE - 1u)) & ~(ULONG_PTR)(NVME_PAGE_SIZE - 1u);
-        ULONG physLen = 0u;
-        SCSI_PHYSICAL_ADDRESS pa = ScsiPortGetPhysicalAddress(
-            HwDeviceExtension, NULL, (PVOID)alignedAddr, &physLen);
-        uint64_t phys64 = ((uint64_t)(ULONG)pa.HighPart << 32) | (uint64_t)(ULONG)pa.LowPart;
-        if (phys64 == 0u || physLen < NVME_DMA_BYTES) {
+        uncached = ScsiPortGetUncachedExtension(HwDeviceExtension, ConfigInfo, NVME_DMA_UNCACHED_EXACT);
+        if (!uncached || (((ULONG_PTR)uncached) & NVME_PAGE_MASK) != 0u) {
             return SP_RETURN_ERROR;
         }
-        nvme_attach_dma(&e->Dev, (PVOID)alignedAddr, phys64);
+    }
+    {
+        /*
+         * Resolve each 4 KiB DMA page independently via ScsiPortGetPhysicalAddress.
+         * Win98 SE SCSIPORT.PDR clamps *Length to the current 4 KiB page boundary
+         * (<= 4096 B), and NVMe queues/scratch/PRP pages do not need to be
+         * physically contiguous with one another. Giving the PRP list its own
+         * 4 KiB-aligned page avoids non-4K PRP2 / shared-IOCQ-page firmware quirks.
+         */
+        ULONG_PTR rawAddr = (ULONG_PTR)uncached;
+        ULONG_PTR alignedAddr = (rawAddr + (NVME_PAGE_SIZE - 1u)) & ~(ULONG_PTR)(NVME_PAGE_SIZE - 1u);
+        PUCHAR    pageVa[NVME_MINIPORT_DMA_PAGES];
+        uint64_t  pagePa[NVME_MINIPORT_DMA_PAGES];
+        ULONG     p;
+
+        for (p = 0u; p < NVME_MINIPORT_DMA_PAGES; p++) {
+            ULONG physLen = 0u;
+            SCSI_PHYSICAL_ADDRESS pa;
+            uint64_t phys64;
+
+            pageVa[p] = (PUCHAR)(alignedAddr + (ULONG_PTR)p * NVME_PAGE_SIZE);
+            pa = ScsiPortGetPhysicalAddress(HwDeviceExtension, NULL, pageVa[p], &physLen);
+#ifdef WIN2K
+            phys64 = ((uint64_t)(ULONG)pa.HighPart << 32) | (uint64_t)(ULONG)pa.LowPart;
+#else
+            phys64 = (uint64_t)ScsiPortConvertPhysicalAddressToUlong(pa);
+#endif
+            if (phys64 == 0u || physLen < NVME_PAGE_SIZE) {
+                return SP_RETURN_ERROR;
+            }
+            pagePa[p] = phys64;
+        }
+
+#ifdef WIN2K
+        nvme_attach_dma_pages(&e->Dev,
+                              pageVa[0], pagePa[0],
+                              pageVa[1], pagePa[1],
+                              pageVa[2], pagePa[2],
+                              pageVa[3], pagePa[3],
+                              pageVa[4], pagePa[4],
+                              pageVa[5], pagePa[5],
+                              NVME_PRP_LIST_MAX);
+#else
+        nvme_attach_dma_pages(&e->Dev,
+                              pageVa[0], pagePa[0],
+                              pageVa[1], pagePa[1],
+                              pageVa[2], pagePa[2],
+                              pageVa[3], pagePa[3],
+                              pageVa[4], pagePa[4],
+                              pageVa[3] + 2048u, pagePa[3] + 2048u,
+                              256u);
+#endif
     }
 
     return SP_RETURN_FOUND;
@@ -476,7 +574,12 @@ static BOOLEAN NTAPI HwInitialize(PVOID HwDeviceExtension) {
     e->ActiveSrb = NULL;
     e->BounceMode = FALSE;
     e->WdTicks = 0u;
+#ifndef WIN2K
+    /* Win98: mask NVMe INTx (IEN=0, INTMS=~0) and run pure synchronous polled I/O */
+    return (nvme_init(&e->Dev, 0) == NVME_OK) ? TRUE : FALSE;
+#else
     return (nvme_init(&e->Dev, 1) == NVME_OK) ? TRUE : FALSE;
+#endif
 }
 
 static BOOLEAN NTAPI HwResetBus(PVOID HwDeviceExtension, ULONG PathId) {
@@ -484,8 +587,11 @@ static BOOLEAN NTAPI HwResetBus(PVOID HwDeviceExtension, ULONG PathId) {
     e->ActiveSrb = NULL;
     e->BounceMode = FALSE;
     e->WdTicks = 0u;
-    ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
+#ifndef WIN2K
+    (void)nvme_init(&e->Dev, 0);
+#else
     (void)nvme_init(&e->Dev, 1);
+#endif
     ScsiPortCompleteRequest(HwDeviceExtension, (UCHAR)PathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
     ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
     return TRUE;
@@ -524,16 +630,81 @@ static BOOLEAN NvmeHandleReadWrite(
     }
     totalBytes = blocks << e->Dev.lba_shift;
 
+#ifndef WIN2K
+    /*
+     * Windows 98 SE: run pure synchronous polled 4 KiB bounce I/O via the
+     * verified uncached scratch page (PRP1 = scratch_phys, PRP2 = 0).
+     *
+     * CRITICAL Win98 SCSIPORT.PDR quirk (verified by disassembling SCSIPORT.PDR):
+     * When IOS sends a scatter-gather IOP (IORF_SCATTER_GATHER = 0x02),
+     * Srb->DataBuffer is NOT a contiguous linear buffer — ScsiPortMoveMemory()
+     * does a raw memcpy and corrupts the SGD list / kernel heap!
+     * ScsiPortReadRegisterBufferUchar() and ScsiPortWriteRegisterBufferUchar()
+     * walk IOP->IOR_buffer_ptr (the virtual SGD array) automatically for both
+     * scatter-gather and contiguous IOPs, advancing the Register pointer
+     * (scratch_va) across each SGD chunk.
+     */
+    (void)totalBytes;
+    (void)sgCount;
+    if (!Srb->DataBuffer) {
+        NvmeSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0u);
+        NvmeCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_ERROR);
+        return TRUE;
+    }
+    {
+        ULONG blkPerPage = NVME_PAGE_SIZE >> e->Dev.lba_shift;
+        ULONG doneBlks = 0u;
+        if (blkPerPage == 0u) blkPerPage = 1u;
+        while (doneBlks < blocks) {
+            ULONG rem = blocks - doneBlks;
+            ULONG chunk = (rem > blkPerPage) ? blkPerPage : rem;
+            ULONG byteOff = doneBlks << e->Dev.lba_shift;
+            ULONG byteLen = chunk << e->Dev.lba_shift;
+            nvme_sg_entry_t sg;
+            int rc;
+
+            if (isWrite) {
+                ScsiPortWriteRegisterBufferUchar((PUCHAR)e->Dev.scratch_va,
+                                                 (PUCHAR)Srb->DataBuffer + byteOff,
+                                                 byteLen);
+            }
+            sg.phys_addr = e->Dev.scratch_phys;
+            sg.len = byteLen;
+            rc = nvme_rw_sg_sync(&e->Dev, isWrite ? 1 : 0, lba + (ULONGLONG)doneBlks,
+                                 chunk, &sg, 1u);
+            if (rc != NVME_OK) {
+                NvmeSetSense(e, (rc == NVME_ERR_TIMEOUT) ? SENSE_HARDWARE_ERROR : SENSE_MEDIUM_ERROR,
+                             ASC_NO_ASC, 0u);
+                NvmeCompleteSrb(HwDeviceExtension, Srb,
+                                (rc == NVME_ERR_TIMEOUT) ? SRB_STATUS_TIMEOUT : SRB_STATUS_ERROR);
+                return TRUE;
+            }
+            if (!isWrite) {
+                ScsiPortReadRegisterBufferUchar((PUCHAR)e->Dev.scratch_va,
+                                                (PUCHAR)Srb->DataBuffer + byteOff,
+                                                byteLen);
+            }
+            doneBlks += chunk;
+        }
+        NvmeCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_SUCCESS);
+        return TRUE;
+    }
+#else
     if (NvmeBuildSgList(HwDeviceExtension, Srb, totalBytes, e->SgBuf,
                         NVME_MAX_PHYS_BREAKS + 4u, &sgCount)) {
-        int rc = nvme_start_io_sg(&e->Dev, isWrite ? 1 : 0, lba, blocks, e->SgBuf, sgCount);
+        int rc;
+        /* Arm ActiveSrb BEFORE ringing the SQ doorbell so an immediate ISR never misses it */
+        e->ActiveSrb = Srb;
+        e->BounceMode = FALSE;
+        e->WdTicks = 0u;
+        rc = nvme_start_io_sg(&e->Dev, isWrite ? 1 : 0, lba, blocks, e->SgBuf, sgCount);
         if (rc == NVME_OK) {
-            e->ActiveSrb = Srb;
-            e->BounceMode = FALSE;
-            e->WdTicks = 0u;
-            ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeWatchdog, NVME_WD_PERIOD_US);
+            if (e->ActiveSrb == Srb) {
+                ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeWatchdog, NVME_WD_PERIOD_US);
+            }
             return TRUE;
         }
+        e->ActiveSrb = NULL;
         if (rc != NVME_ERR_UNALIGNED) {
             NvmeSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
             NvmeCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_ERROR);
@@ -541,15 +712,17 @@ static BOOLEAN NvmeHandleReadWrite(
         }
     }
 
-    /* Rare fallback: 4 KiB bounce-buffer transfer via scratch page */
+    /* Rare fallback: interrupt-driven 4 KiB bounce-buffer transfer via scratch page */
     e->ActiveSrb = Srb;
     e->BounceMode = TRUE;
     e->BounceIsWrite = isWrite;
     e->BounceLba = lba;
     e->BounceTotalBlocks = blocks;
     e->BounceDoneBlocks = 0u;
-    ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeBounceTimer, NVME_BOUNCE_TICK_US);
+    e->BounceChunkBlocks = 0u;
+    NvmeStartBounceChunk(HwDeviceExtension, e);
     return TRUE;
+#endif
 }
 
 static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
@@ -561,8 +734,11 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         e->ActiveSrb = NULL;
         e->BounceMode = FALSE;
         e->WdTicks = 0u;
-        ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
+#ifndef WIN2K
+        (void)nvme_init(&e->Dev, 0);
+#else
         (void)nvme_init(&e->Dev, 1);
+#endif
         if (aborted && aborted != Srb) {
             aborted->SrbStatus = SRB_STATUS_BUS_RESET;
             ScsiPortNotification(RequestComplete, HwDeviceExtension, aborted);
@@ -589,7 +765,15 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI) {
         if (Srb->Function == SRB_FUNCTION_FLUSH || Srb->Function == SRB_FUNCTION_SHUTDOWN) {
             if (e->Dev.ready) {
+#ifdef WIN2K
+                /* Mask INTx during synchronous flush so HwInterrupt cannot steal the CQE */
+                osal_w32(e->Dev.mmio, NVME_REG_INTMS, 1u);
+                (void)osal_r32(e->Dev.mmio, NVME_REG_INTMS);
                 (void)nvme_flush_sync(&e->Dev);
+                osal_w32(e->Dev.mmio, NVME_REG_INTMC, 1u);
+#else
+                (void)nvme_flush_sync(&e->Dev);
+#endif
             }
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else if (Srb->Function == SRB_FUNCTION_RESET_DEVICE ||
@@ -626,7 +810,11 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             return TRUE;
         }
         for (i = 0u; i < 36u; i++) inq[i] = ' ';
+#ifdef WIN2K
         inq[0] = 0x00u; inq[1] = 0x00u; inq[2] = 0x04u; inq[3] = 0x02u;
+#else
+        inq[0] = 0x00u; inq[1] = 0x00u; inq[2] = 0x02u; inq[3] = 0x02u;
+#endif
         inq[4] = 31u;   inq[5] = 0x00u; inq[6] = 0x00u; inq[7] = 0x00u;
         inq[8] = 'N'; inq[9] = 'V'; inq[10] = 'M'; inq[11] = 'e';
         for (i = 0u; i < 16u && e->Dev.model[i] != '\0'; i++) {
@@ -642,6 +830,13 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         Srb->DataTransferLength = n;
         break;
     }
+
+    case SCSIOP_REQUEST_SENSE:
+        if (Srb->DataBuffer && Srb->DataTransferLength > 0u) {
+            Srb->DataTransferLength = NvmeFillSense(e, Srb->DataBuffer, Srb->DataTransferLength);
+        }
+        NvmeSetSense(e, SENSE_NO_SENSE, ASC_NO_ASC, 0u);
+        break;
 
     case SCSIOP_TEST_UNIT_READY:
         if (!e->Dev.ready) {
@@ -729,22 +924,42 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 
     case SCSIOP_SYNCHRONIZE_CACHE: {
         if (!e->Dev.ready) break;
+#ifndef WIN2K
+        if (nvme_flush_sync(&e->Dev) != NVME_OK) {
+            NvmeSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
+            status = SRB_STATUS_ERROR;
+        }
+        break;
+#else
+        e->ActiveSrb = Srb;
+        e->BounceMode = FALSE;
+        e->WdTicks = 0u;
         if (nvme_start_flush(&e->Dev) == NVME_OK) {
-            e->ActiveSrb = Srb;
-            e->BounceMode = FALSE;
-            e->WdTicks = 0u;
-            ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeWatchdog, NVME_WD_PERIOD_US);
+            if (e->ActiveSrb == Srb) {
+                ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NvmeWatchdog, NVME_WD_PERIOD_US);
+            }
             return TRUE;
         }
+        e->ActiveSrb = NULL;
         NvmeSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
         status = SRB_STATUS_ERROR;
         break;
+#endif
     }
 
     case SCSIOP_VERIFY:
     case SCSIOP_START_STOP_UNIT:
     case SCSIOP_MEDIUM_REMOVAL:
         break;
+
+    case SCSIOP_READ6:
+    case SCSIOP_WRITE6: {
+        ULONGLONG lba = (((ULONG)Srb->Cdb[1] & 0x1Fu) << 16) |
+                        ((ULONG)Srb->Cdb[2] << 8) | ((ULONG)Srb->Cdb[3]);
+        ULONG blocks = Srb->Cdb[4] ? (ULONG)Srb->Cdb[4] : 256u;
+        return NvmeHandleReadWrite(HwDeviceExtension, e, Srb,
+                                   (Srb->Cdb[0] == SCSIOP_WRITE6) ? TRUE : FALSE, lba, blocks);
+    }
 
     case SCSIOP_READ:
     case SCSIOP_WRITE: {

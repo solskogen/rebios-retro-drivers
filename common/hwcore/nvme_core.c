@@ -193,6 +193,38 @@ void nvme_attach_dma(nvme_dev_t *dev, void *va_4k_aligned, uint64_t phys_4k_alig
     dev->dma_va = (uint8_t *)va_4k_aligned;
     dev->dma_phys = phys_4k_aligned;
     dev->dma_owned = 0u;
+    dev->dma_per_page = 0u;
+    dev->prp_list_max = NVME_PRP_LIST_MAX;
+}
+
+void nvme_attach_dma_pages(nvme_dev_t *dev,
+                           void *asq_va, uint64_t asq_pa,
+                           void *acq_va, uint64_t acq_pa,
+                           void *iosq_va, uint64_t iosq_pa,
+                           void *iocq_va, uint64_t iocq_pa,
+                           void *scratch_va, uint64_t scratch_pa,
+                           void *prp_va, uint64_t prp_pa,
+                           uint32_t prp_entries)
+{
+    dev->dma_va = NULL;
+    dev->dma_phys = 0u;
+    dev->dma_owned = 0u;
+    dev->dma_per_page = 1u;
+
+    dev->asq          = (nvme_sqe_t *)asq_va;
+    dev->acq          = (nvme_cqe_t *)acq_va;
+    dev->iosq         = (nvme_sqe_t *)iosq_va;
+    dev->iocq         = (nvme_cqe_t *)iocq_va;
+    dev->scratch_va   = (uint8_t *)scratch_va;
+    dev->prp_list_va  = (uint64_t *)prp_va;
+
+    dev->asq_phys      = asq_pa;
+    dev->acq_phys      = acq_pa;
+    dev->iosq_phys     = iosq_pa;
+    dev->iocq_phys     = iocq_pa;
+    dev->scratch_phys  = scratch_pa;
+    dev->prp_list_phys = prp_pa;
+    dev->prp_list_max  = prp_entries;
 }
 
 static void nv_bind_dma_pages(nvme_dev_t *d) {
@@ -209,6 +241,7 @@ static void nv_bind_dma_pages(nvme_dev_t *d) {
     d->iocq_phys     = d->dma_phys + 3u * NVME_PAGE_SIZE;
     d->scratch_phys  = d->dma_phys + 4u * NVME_PAGE_SIZE;
     d->prp_list_phys = d->dma_phys + 5u * NVME_PAGE_SIZE;
+    d->prp_list_max  = NVME_PRP_LIST_MAX;
 }
 
 int nvme_init(nvme_dev_t *d, int enable_irq) {
@@ -243,18 +276,23 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
     d->io_depth = (d->max_q_entries < NVME_IO_Q_DEPTH) ? d->max_q_entries : NVME_IO_Q_DEPTH;
     if (d->io_depth < 2u) d->io_depth = 2u;
 
-    /* Allocate 6x4KiB DMA region if caller didn't supply one */
-    if (!d->dma_va) {
-        uint64_t phys = 0u;
-        void *va = osal_dma_alloc(NVME_DMA_BYTES, NVME_PAGE_SIZE, &phys);
-        if (!va || phys == 0u) {
-            return NVME_ERR_NOMEM;
+    /* Allocate contiguous DMA region if caller didn't supply contiguous or per-page DMA */
+    if (!d->dma_per_page) {
+        if (!d->dma_va) {
+            uint64_t phys = 0u;
+            void *va = osal_dma_alloc(NVME_DMA_BYTES, NVME_PAGE_SIZE, &phys);
+            if (!va || phys == 0u) {
+                return NVME_ERR_NOMEM;
+            }
+            d->dma_va = (uint8_t *)va;
+            d->dma_phys = phys;
+            d->dma_owned = 1u;
         }
-        d->dma_va = (uint8_t *)va;
-        d->dma_phys = phys;
-        d->dma_owned = 1u;
+        nv_bind_dma_pages(d);
+    } else if (!d->asq || !d->acq || !d->iosq || !d->iocq || !d->scratch_va ||
+               !d->prp_list_va || d->prp_list_max == 0u) {
+        return NVME_ERR_NOMEM;
     }
-    nv_bind_dma_pages(d);
 
     /* Mask all legacy interrupts during setup */
     nv_w32(d, NVME_REG_INTMS, 0xFFFFFFFFu);
@@ -268,7 +306,16 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
     if (rc != NVME_OK) return rc;
 
     /* 2. Zero queue rings and program AQA/ASQ/ACQ */
-    memset(d->dma_va, 0, NVME_DMA_BYTES);
+    if (!d->dma_per_page) {
+        memset(d->dma_va, 0, NVME_DMA_BYTES);
+    } else {
+        memset(d->asq, 0, NVME_PAGE_SIZE);
+        memset(d->acq, 0, NVME_PAGE_SIZE);
+        memset(d->iosq, 0, NVME_PAGE_SIZE);
+        memset(d->iocq, 0, NVME_PAGE_SIZE);
+        memset(d->scratch_va, 0, NVME_PAGE_SIZE);
+        memset(d->prp_list_va, 0, (size_t)d->prp_list_max * sizeof(uint64_t));
+    }
     d->asq_tail = 0u;
     d->acq_head = 0u;
     d->acq_phase = 1u;
@@ -546,7 +593,8 @@ int nvme_start_io_sg(nvme_dev_t *d, int is_write, uint64_t lba, uint32_t blocks,
     if (d->max_xfer_bytes > 0u && total_bytes > d->max_xfer_bytes) {
         return NVME_ERR_UNALIGNED;
     }
-    rc = nv_build_prps_slice(d->prp_list_va, d->prp_list_phys, NVME_PRP_LIST_MAX,
+    rc = nv_build_prps_slice(d->prp_list_va, d->prp_list_phys,
+                             d->prp_list_max ? d->prp_list_max : NVME_PRP_LIST_MAX,
                              sg, sg_count, total_bytes, &prp1, &prp2);
     if (rc != NVME_OK) return rc;
 

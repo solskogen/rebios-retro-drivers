@@ -19,7 +19,6 @@
 
 #define AHCI_MAX_TRANSFER_LEN       65536u
 #define AHCI_MAX_PHYS_BREAKS        32u
-#define AHCI_DMA_UNCACHED_BYTES     (AHCI_DMA_BYTES + 4096u)
 #define AHCI_WD_PERIOD_US           20000u
 #define AHCI_WD_MAX_TICKS           250u
 
@@ -137,7 +136,11 @@ static BOOLEAN AhciBuildSgList(
 
         if (count >= maxEntries) return FALSE;
         pa = ScsiPortGetPhysicalAddress(HwDeviceExtension, Srb, va, &segLen);
+#ifdef WIN2K
         phys64 = ((uint64_t)(ULONG)pa.HighPart << 32) | (uint64_t)(ULONG)pa.LowPart;
+#else
+        phys64 = (uint64_t)ScsiPortConvertPhysicalAddressToUlong(pa);
+#endif
         if (phys64 == 0u || segLen == 0u) return FALSE;
         if (segLen > remaining) segLen = remaining;
 
@@ -252,6 +255,7 @@ static ULONG NTAPI HwFindAdapter(
             break;
         }
     }
+#ifdef WIN2K
     if (!abarRange) {
         for (i = ConfigInfo->NumberOfAccessRanges; i > 0u; i--) {
             PACCESS_RANGE r = &((*ConfigInfo->AccessRanges)[i - 1u]);
@@ -281,18 +285,34 @@ static ULONG NTAPI HwFindAdapter(
     if (!e->MmioBase) {
         return SP_RETURN_ERROR;
     }
-
-#ifdef WIN2K
     e->BusNumber = ConfigInfo->SystemIoBusNumber;
     e->SlotNumber = ConfigInfo->SlotNumber;
 #else
-    if (abarRange->RangeStart.HighPart == 0 &&
-        (ULONG_PTR)e->MmioBase == (ULONG_PTR)abarRange->RangeStart.LowPart &&
-        abarRange->RangeStart.LowPart >= 0x00100000u) {
-        ULONG mapLen = (abarRange->RangeLength < 0x1000u) ? 0x1000u : abarRange->RangeLength;
-        PUCHAR mapped = (PUCHAR)AhciMapPhysLinear(e, abarRange->RangeStart.LowPart, mapLen);
+    if (abarRange && abarRange->RangeInMemory && abarRange->RangeStart.HighPart == 0) {
+        e->MmioBase = (PUCHAR)ScsiPortGetDeviceBase(
+            HwDeviceExtension,
+            ConfigInfo->AdapterInterfaceType,
+            ConfigInfo->SystemIoBusNumber,
+            abarRange->RangeStart,
+            abarRange->RangeLength,
+            FALSE);
+        if (!e->MmioBase) {
+            return SP_RETURN_ERROR;
+        }
+        if ((ULONG_PTR)e->MmioBase == (ULONG_PTR)abarRange->RangeStart.LowPart &&
+            abarRange->RangeStart.LowPart >= 0x00100000u) {
+            ULONG mapLen = (abarRange->RangeLength < 0x1000u) ? 0x1000u : abarRange->RangeLength;
+            PUCHAR mapped = (PUCHAR)AhciMapPhysLinear(e, abarRange->RangeStart.LowPart, mapLen);
+            if (!mapped) return SP_RETURN_ERROR;
+            e->MmioBase = mapped;
+        }
+    } else if (bar5Phys >= 0x00100000u) {
+        /* Win98 SCSIPORT.PDR may truncate AccessRanges before BAR5; map ABAR directly */
+        PUCHAR mapped = (PUCHAR)AhciMapPhysLinear(e, bar5Phys, 0x1000u);
         if (!mapped) return SP_RETURN_ERROR;
         e->MmioBase = mapped;
+    } else {
+        return SP_RETURN_NOT_FOUND;
     }
 #endif
 
@@ -309,28 +329,82 @@ static ULONG NTAPI HwFindAdapter(
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->NeedPhysicalAddresses = TRUE;
     ConfigInfo->MapBuffers = TRUE;
+#ifdef WIN2K
     ConfigInfo->CachesData = TRUE;
+#else
+    ConfigInfo->CachesData = FALSE;
+#endif
     ConfigInfo->AlignmentMask = 0x1u;
 
     ahci_setup(&e->Hba, e->MmioBase);
     e->ActiveSrb = NULL;
     AhciSetSense(e, SENSE_NO_SENSE, ASC_NO_ASC, 0u);
 
-    uncached = ScsiPortGetUncachedExtension(HwDeviceExtension, ConfigInfo, AHCI_DMA_UNCACHED_BYTES);
-    if (!uncached) {
-        return SP_RETURN_ERROR;
-    }
     {
-        ULONG_PTR rawAddr = (ULONG_PTR)uncached;
-        ULONG_PTR alignedAddr = (rawAddr + 4095u) & ~(ULONG_PTR)4095u;
-        ULONG physLen = 0u;
-        SCSI_PHYSICAL_ADDRESS pa = ScsiPortGetPhysicalAddress(
-            HwDeviceExtension, NULL, (PVOID)alignedAddr, &physLen);
-        uint64_t phys64 = ((uint64_t)(ULONG)pa.HighPart << 32) | (uint64_t)(ULONG)pa.LowPart;
-        if (phys64 == 0u || physLen < AHCI_DMA_BYTES) {
+        /*
+         * Allocate one 4 KiB DMA page per actually-implemented SATA port (reading
+         * AHCI_REG_PI from ABAR) rather than all 6 max ports. On Intel Gemini Lake
+         * (2 ports implemented), this cuts Win98 uncached DMA from 28 KiB to 12 KiB
+         * and resolves each page's physical address independently (<= 4096 B/page).
+         */
+        ULONG     piMask = osal_r32(e->MmioBase, AHCI_REG_PI);
+        ULONG     numImpl = 0u, allocBytes, exactBytes;
+        ULONG     p, slotIdx = 0u;
+        PVOID     portVa[AHCI_MAX_PORTS];
+        uint64_t  portPa[AHCI_MAX_PORTS];
+
+        if (piMask == 0xFFFFFFFFu) {
             return SP_RETURN_ERROR;
         }
-        ahci_attach_dma(&e->Hba, (PVOID)alignedAddr, phys64);
+        for (p = 0u; p < AHCI_MAX_PORTS; p++) {
+            portVa[p] = NULL;
+            portPa[p] = 0u;
+            if (piMask & (1u << p)) {
+                numImpl++;
+            }
+        }
+        if (numImpl == 0u) {
+            numImpl = 1u;
+        }
+
+        exactBytes = numImpl * AHCI_PORT_DMA_BYTES;
+        allocBytes = exactBytes + AHCI_PORT_DMA_BYTES;
+        uncached = ScsiPortGetUncachedExtension(HwDeviceExtension, ConfigInfo, allocBytes);
+        if (!uncached) {
+            uncached = ScsiPortGetUncachedExtension(HwDeviceExtension, ConfigInfo, exactBytes);
+            if (!uncached || (((ULONG_PTR)uncached) & 4095u) != 0u) {
+                return SP_RETURN_ERROR;
+            }
+        }
+
+        {
+            ULONG_PTR rawAddr = (ULONG_PTR)uncached;
+            ULONG_PTR alignedAddr = (rawAddr + 4095u) & ~(ULONG_PTR)4095u;
+            for (p = 0u; p < AHCI_MAX_PORTS; p++) {
+                ULONG physLen = 0u;
+                SCSI_PHYSICAL_ADDRESS pa;
+                uint64_t phys64;
+                PVOID va;
+
+                if ((piMask & (1u << p)) == 0u) {
+                    continue;
+                }
+                va = (PVOID)(alignedAddr + (ULONG_PTR)slotIdx * AHCI_PORT_DMA_BYTES);
+                slotIdx++;
+                pa = ScsiPortGetPhysicalAddress(HwDeviceExtension, NULL, va, &physLen);
+#ifdef WIN2K
+                phys64 = ((uint64_t)(ULONG)pa.HighPart << 32) | (uint64_t)(ULONG)pa.LowPart;
+#else
+                phys64 = (uint64_t)ScsiPortConvertPhysicalAddressToUlong(pa);
+#endif
+                if (phys64 == 0u || physLen < AHCI_PORT_DMA_BYTES) {
+                    return SP_RETURN_ERROR;
+                }
+                portVa[p] = va;
+                portPa[p] = phys64;
+            }
+            ahci_attach_dma_pages(&e->Hba, portVa, portPa);
+        }
     }
 
     return SP_RETURN_FOUND;
@@ -348,6 +422,50 @@ static BOOLEAN NTAPI HwResetBus(PVOID HwDeviceExtension, ULONG PathId) {
     (void)ahci_init(&e->Hba, 1);
     ScsiPortCompleteRequest(HwDeviceExtension, (UCHAR)PathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
     ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
+    return TRUE;
+}
+
+static BOOLEAN AhciHandleReadWrite(
+    PVOID HwDeviceExtension,
+    PAHCI_DEV_EXT e,
+    ahci_port_t *pt,
+    PSCSI_REQUEST_BLOCK Srb,
+    BOOLEAN isWrite,
+    ULONGLONG lba,
+    USHORT blocks)
+{
+    ULONG totalBytes = (ULONG)blocks * AHCI_SECTOR_SIZE;
+    ULONG sgCount = 0u;
+
+    if (blocks == 0u) {
+        AhciCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_SUCCESS);
+        return TRUE;
+    }
+    if (lba >= pt->sector_count || (ULONGLONG)blocks > pt->sector_count - lba) {
+        AhciSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0u);
+        AhciCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_ERROR);
+        return TRUE;
+    }
+    if (Srb->DataTransferLength < totalBytes) {
+        AhciSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0u);
+        AhciCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_DATA_OVERRUN);
+        return TRUE;
+    }
+    if (AhciBuildSgList(HwDeviceExtension, Srb, totalBytes, e->SgBuf,
+                        AHCI_MAX_PHYS_BREAKS + 4u, &sgCount)) {
+        e->ActiveSrb = Srb;
+        e->WdTicks = 0u;
+        if (ahci_start_io_sg(&e->Hba, pt->port_num, isWrite ? 1 : 0, lba,
+                             blocks, e->SgBuf, sgCount) == AHCI_OK) {
+            if (e->ActiveSrb == Srb) {
+                ScsiPortNotification(RequestTimerCall, HwDeviceExtension, AhciWatchdog, AHCI_WD_PERIOD_US);
+            }
+            return TRUE;
+        }
+        e->ActiveSrb = NULL;
+    }
+    AhciSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
+    AhciCompleteSrb(HwDeviceExtension, Srb, SRB_STATUS_ERROR);
     return TRUE;
 }
 
@@ -435,6 +553,13 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         break;
     }
 
+    case SCSIOP_REQUEST_SENSE:
+        if (Srb->DataBuffer && Srb->DataTransferLength > 0u) {
+            Srb->DataTransferLength = AhciFillSense(e, Srb->DataBuffer, Srb->DataTransferLength);
+        }
+        AhciSetSense(e, SENSE_NO_SENSE, ASC_NO_ASC, 0u);
+        break;
+
     case SCSIOP_TEST_UNIT_READY:
     case SCSIOP_VERIFY:
     case SCSIOP_START_STOP_UNIT:
@@ -469,48 +594,35 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     }
 
     case SCSIOP_SYNCHRONIZE_CACHE:
+        e->ActiveSrb = Srb;
+        e->WdTicks = 0u;
         if (ahci_start_flush(&e->Hba, pt->port_num) == AHCI_OK) {
-            e->ActiveSrb = Srb;
-            e->WdTicks = 0u;
-            ScsiPortNotification(RequestTimerCall, HwDeviceExtension, AhciWatchdog, AHCI_WD_PERIOD_US);
+            if (e->ActiveSrb == Srb) {
+                ScsiPortNotification(RequestTimerCall, HwDeviceExtension, AhciWatchdog, AHCI_WD_PERIOD_US);
+            }
             return TRUE;
         }
+        e->ActiveSrb = NULL;
         AhciSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
         status = SRB_STATUS_ERROR;
         break;
+
+    case SCSIOP_READ6:
+    case SCSIOP_WRITE6: {
+        ULONGLONG lba = (((ULONG)Srb->Cdb[1] & 0x1Fu) << 16) |
+                        ((ULONG)Srb->Cdb[2] << 8) | ((ULONG)Srb->Cdb[3]);
+        USHORT blocks = Srb->Cdb[4] ? (USHORT)Srb->Cdb[4] : 256u;
+        return AhciHandleReadWrite(HwDeviceExtension, e, pt, Srb,
+                                   (Srb->Cdb[0] == SCSIOP_WRITE6) ? TRUE : FALSE, lba, blocks);
+    }
 
     case SCSIOP_READ:
     case SCSIOP_WRITE: {
         ULONGLONG lba = ((ULONGLONG)Srb->Cdb[2] << 24) | ((ULONGLONG)Srb->Cdb[3] << 16) |
                         ((ULONGLONG)Srb->Cdb[4] << 8)  | ((ULONGLONG)Srb->Cdb[5]);
         USHORT blocks = (USHORT)(((USHORT)Srb->Cdb[7] << 8) | Srb->Cdb[8]);
-        ULONG totalBytes = (ULONG)blocks * AHCI_SECTOR_SIZE;
-        ULONG sgCount = 0u;
-        BOOLEAN isWrite = (Srb->Cdb[0] == SCSIOP_WRITE) ? TRUE : FALSE;
-
-        if (blocks == 0u) break;
-        if (lba >= pt->sector_count || (ULONGLONG)blocks > pt->sector_count - lba) {
-            AhciSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0u);
-            status = SRB_STATUS_ERROR;
-            break;
-        }
-        if (Srb->DataTransferLength < totalBytes) {
-            AhciSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0u);
-            status = SRB_STATUS_DATA_OVERRUN;
-            break;
-        }
-        if (AhciBuildSgList(HwDeviceExtension, Srb, totalBytes, e->SgBuf,
-                            AHCI_MAX_PHYS_BREAKS + 4u, &sgCount) &&
-            ahci_start_io_sg(&e->Hba, pt->port_num, isWrite ? 1 : 0, lba,
-                             blocks, e->SgBuf, sgCount) == AHCI_OK) {
-            e->ActiveSrb = Srb;
-            e->WdTicks = 0u;
-            ScsiPortNotification(RequestTimerCall, HwDeviceExtension, AhciWatchdog, AHCI_WD_PERIOD_US);
-            return TRUE;
-        }
-        AhciSetSense(e, SENSE_MEDIUM_ERROR, ASC_NO_ASC, 0u);
-        status = SRB_STATUS_ERROR;
-        break;
+        return AhciHandleReadWrite(HwDeviceExtension, e, pt, Srb,
+                                   (Srb->Cdb[0] == SCSIOP_WRITE) ? TRUE : FALSE, lba, blocks);
     }
 
     default:
@@ -596,7 +708,11 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     hwInit.HwFindAdapter = HwFindAdapter;
     hwInit.HwResetBus = HwResetBus;
     hwInit.DeviceExtensionSize = sizeof(AHCI_DEV_EXT);
+#ifdef WIN2K
     hwInit.NumberOfAccessRanges = 6;
+#else
+    hwInit.NumberOfAccessRanges = 1;
+#endif
     hwInit.MapBuffers = TRUE;
     hwInit.NeedPhysicalAddresses = TRUE;
     hwInit.AutoRequestSense = TRUE;
