@@ -198,6 +198,7 @@ typedef struct _IGFX2K_EXT {
     ULONG          VramBase;
     ULONG          VramSize;
     ULONG          MapVramSize;
+    ULONG          MtrrCov;
     ULONG          ModeCount;
     ULONG          CurrentMode;
     IGFX2K_MODE    NativeMode;
@@ -274,6 +275,92 @@ static __inline VOID igfx_mb(VOID) {
 static __inline VOID igfx_atomic_inc(volatile LONG *p) {
     __asm__ __volatile__("lock; incl (%0)" : : "r"(p) : "memory", "cc");
 }
+
+#ifdef WINNT4
+static __inline ULONG igfx_read_cr4(VOID) {
+    ULONG v;
+    __asm__ __volatile__("movl %%cr4, %0" : "=r"(v));
+    return v;
+}
+
+static __inline VOID igfx_invlpg(PVOID va) {
+    __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
+}
+
+/* Windows NT 4.0 (x86 non-PAE) VideoPortMapMemory sets PCD=1/PWT=1 (PAT3=UC)
+ * even when VIDEO_MEMORY_SPACE_P6CACHE is passed, overriding our WC MTRRs.
+ * Clear PCD|PWT (0x18 -> PAT0=WB, so WB+MTRR_WC = hardware WC) directly in
+ * NT 4.0's recursive PTE table (0xC0000000 / PDE 0xC0300000), strictly
+ * verifying every page's physical frame matches [physBase, physBase+len). */
+static ULONG igfx_nt4_enable_pte_wc(
+    PVOID vaBase,
+    ULONG physBase,
+    ULONG len,
+    ULONG *pteBeforeOut,
+    ULONG *pteAfterOut)
+{
+    ULONG va = (ULONG)(ULONG_PTR)vaBase;
+    ULONG off;
+    ULONG fixed = 0UL;
+    BOOLEAN recordedBefore = FALSE;
+
+    if (pteBeforeOut) *pteBeforeOut = 0UL;
+    if (pteAfterOut) *pteAfterOut = 0UL;
+
+    if (!vaBase || (va & 0xFFFUL) != 0UL || (physBase & 0xFFFUL) != 0UL || len < 0x1000UL) {
+        return 0UL;
+    }
+    /* Refuse if CR4.PAE (bit 5) is ever set */
+    if ((igfx_read_cr4() & 0x20UL) != 0UL) {
+        return 0UL;
+    }
+
+    for (off = 0UL; off + 0x1000UL <= len; off += 0x1000UL) {
+        ULONG curVa = va + off;
+        ULONG curPhys = physBase + off;
+        volatile ULONG *pdePtr = (volatile ULONG *)(ULONG_PTR)(0xC0300000UL + ((curVa >> 22) << 2));
+        ULONG pde = *pdePtr;
+        if ((pde & 1UL) == 0UL) {
+            continue;
+        }
+        if ((pde & 0x80UL) != 0UL) {
+            /* 4 MiB PSE large page */
+            if ((pde & 0xFFC00000UL) != (curPhys & 0xFFC00000UL)) {
+                continue;
+            }
+            if (!recordedBefore) {
+                if (pteBeforeOut) *pteBeforeOut = pde;
+                recordedBefore = TRUE;
+            }
+            if ((pde & 0x18UL) != 0UL) {
+                ULONG newPde = pde & ~0x18UL;
+                *pdePtr = newPde;
+                igfx_invlpg((PVOID)(ULONG_PTR)curVa);
+                if (pteAfterOut && *pteAfterOut == 0UL) *pteAfterOut = newPde;
+                fixed++;
+            }
+        } else {
+            volatile ULONG *ptePtr = (volatile ULONG *)(ULONG_PTR)(0xC0000000UL + ((curVa >> 12) << 2));
+            ULONG pte = *ptePtr;
+            if ((pte & 1UL) == 0UL || (pte & 0xFFFFF000UL) != curPhys) {
+                continue;
+            }
+            if (!recordedBefore) {
+                if (pteBeforeOut) *pteBeforeOut = pte;
+                recordedBefore = TRUE;
+            }
+            if ((pte & 0x18UL) != 0UL) {
+                ULONG newPte = pte & ~0x18UL;
+                *ptePtr = newPte;
+                igfx_invlpg((PVOID)(ULONG_PTR)curVa);
+                if (pteAfterOut && *pteAfterOut == 0UL) *pteAfterOut = newPte;
+                fixed++;
+            }
+        }
+    }
+    return fixed;
+}
+#endif
 
 static __inline ULONGLONG igfx_rdtsc(VOID) {
     ULONG lo, hi;
@@ -831,42 +918,51 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
             igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
                               best.def_type | (best.count << 8) | (var_cnt << 16));
             igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
+            ext->MtrrCov = chosen_cov;
             return TRUE;
         }
 
-        /* NT 4.0 MPS HAL: queue one targeted DPC per CPU (0..numCpus-1) while
-         * caller waits at PASSIVE_LEVEL — avoids Win2k-only affinity APIs. */
-        VideoPortZeroMemory(sync, sizeof(*sync));
-        VideoPortZeroMemory(queued, sizeof(queued));
-        sync->Plan = best;
-        sync->MaskHi = mask_hi;
-        sync->DefLo = def_lo;
-        igfx_mb();
+        /* NT 4.0 MPS HAL: raise to DISPATCH_LEVEL while queueing one targeted DPC
+         * per CPU (0..numCpus-1) so the local CPU's DPC cannot preempt the loop
+         * before remote CPUs are queued; avoids Win2k-only affinity APIs. */
+        {
+            KIRQL oldIrql;
 
-        for (cpu = 0; cpu < numCpus; cpu++) {
-            KeInitializeDpc(&ext->MtrrDpcs[cpu], igfx_mtrr_nt4_dpc, sync);
-            KeSetTargetProcessorDpc(&ext->MtrrDpcs[cpu], (CCHAR)cpu);
-            if (KeInsertQueueDpc(&ext->MtrrDpcs[cpu],
-                                 (PVOID)(ULONG_PTR)cpu,
-                                 (PVOID)(ULONG_PTR)numCpus)) {
-                queued[cpu] = 1u;
-                queued_count++;
-            }
-        }
-        if (queued_count != (LONG)numCpus) {
-            LONG expected_done = queued_count;
-            sync->Abort = 1;
+            VideoPortZeroMemory(sync, sizeof(*sync));
+            VideoPortZeroMemory(queued, sizeof(queued));
+            sync->Plan = best;
+            sync->MaskHi = mask_hi;
+            sync->DefLo = def_lo;
             igfx_mb();
+
+            oldIrql = KfRaiseIrql(DISPATCH_LEVEL);
             for (cpu = 0; cpu < numCpus; cpu++) {
-                if (queued[cpu] && KeRemoveQueueDpc(&ext->MtrrDpcs[cpu])) {
-                    expected_done--;
+                KeInitializeDpc(&ext->MtrrDpcs[cpu], igfx_mtrr_nt4_dpc, sync);
+                KeSetTargetProcessorDpc(&ext->MtrrDpcs[cpu], (CCHAR)cpu);
+                if (KeInsertQueueDpc(&ext->MtrrDpcs[cpu],
+                                     (PVOID)(ULONG_PTR)cpu,
+                                     (PVOID)(ULONG_PTR)numCpus)) {
+                    queued[cpu] = 1u;
+                    queued_count++;
                 }
             }
-            while (sync->Done < expected_done) {
-                VideoPortStallExecution(10u);
+            if (queued_count != (LONG)numCpus) {
+                LONG expected_done = queued_count;
+                sync->Abort = 1;
+                igfx_mb();
+                for (cpu = 0; cpu < numCpus; cpu++) {
+                    if (queued[cpu] && KeRemoveQueueDpc(&ext->MtrrDpcs[cpu])) {
+                        expected_done--;
+                    }
+                }
+                KfLowerIrql(oldIrql);
+                while (sync->Done < expected_done) {
+                    VideoPortStallExecution(10u);
+                }
+                igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000098UL);
+                return FALSE;
             }
-            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000098UL);
-            return FALSE;
+            KfLowerIrql(oldIrql);
         }
         while (sync->Done < (LONG)numCpus) {
             VideoPortStallExecution(10u);
@@ -878,6 +974,7 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
         igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
                           best.def_type | (best.count << 8) | (var_cnt << 16));
         igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
+        ext->MtrrCov = chosen_cov;
         return TRUE;
     }
 #else
@@ -895,6 +992,7 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
         igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
                           best.def_type | (best.count << 8) | (var_cnt << 16));
         igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
+        ext->MtrrCov = chosen_cov;
         KeRevertToUserAffinityThread();
         return TRUE;
     }
@@ -1000,6 +1098,7 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
                       best.def_type | (best.count << 8) | (var_cnt << 16));
     igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
+    ext->MtrrCov = chosen_cov;
     KeRevertToUserAffinityThread();
     return TRUE;
 #endif
@@ -1049,10 +1148,24 @@ static BOOLEAN igfx_ptr_contains_rebios(IGFX2K_EXT *ext, ULONG far_ptr) {
 static BOOLEAN igfx_detect_rebios(IGFX2K_EXT *ext, const VBE_INFO_BLOCK *info) {
     UCHAR buf[512];
     ULONG addr;
+    PHYSICAL_ADDRESS pa;
+    const UCHAR *physRom;
 
     if (igfx_ptr_contains_rebios(ext, info->OemStringPtr) ||
         igfx_ptr_contains_rebios(ext, info->OemVendorNamePtr)) {
         return TRUE;
+    }
+
+    /* Scan physical 0xC0000..0xEFFFF: when a card VBIOS sits at 0xC0000, ReBIOS
+     * places its own emulated VGA BIOS ("ReBIOS VBE") in the 0xE0000 region. */
+    pa.QuadPart = 0xC0000LL;
+    physRom = (const UCHAR *)MmMapIoSpace(pa, 0x30000u, MmCached);
+    if (physRom != NULL) {
+        BOOLEAN found = igfx_mem_contains_rebios(physRom, 0x30000UL);
+        MmUnmapIoSpace((PVOID)physRom, 0x30000u);
+        if (found) {
+            return TRUE;
+        }
     }
 
     for (addr = 0xC0000UL; addr < 0xC8000UL; addr += sizeof(buf)) {
@@ -1352,6 +1465,17 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     if (need > 0x4000000UL) {
         need = 0x4000000UL;
     }
+#elif defined(WINNT4)
+    /* NT 4.0 has a smaller System PTE pool and no D3D offscreen surfaces; map
+     * just the primary framebuffer window so MmMapIoSpace stays inside the WC
+     * MTRR region. */
+    need = (max_mem + 0xFFFFFUL) & ~0xFFFFFUL;
+    if (need < 0x800000UL) {
+        need = 0x800000UL;
+    }
+    if (need > 0x1000000UL) {
+        need = 0x1000000UL;
+    }
 #else
     need = ((max_mem * 2UL + 0x800000UL) + 0xFFFFFUL) & ~0xFFFFFUL;
     if (need < 0x1000000UL) {
@@ -1433,6 +1557,8 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
         }
     }
     ext->Probed = TRUE;
+    igfx_record_dword(HwDeviceExtension, L"DiagRebios", ext->RebiosDetected ? 1UL : 0UL);
+    igfx_record_dword(HwDeviceExtension, L"DiagModes", ext->ModeCount);
     igfx_record_diag(HwDeviceExtension, 100UL, ext->ModeCount);
 #ifdef _WIN64
     ok = TRUE;
@@ -1746,7 +1872,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
             }
         }
 
-        if (ext->EnableMtrrWc && ext->RebiosDetected && !ext->MtrrApplied) {
+        if (ext->EnableMtrrWc && !ext->MtrrApplied) {
             ULONG fbMin = (ext->NativeMode.FrameBytes > 0UL) ? ext->NativeMode.FrameBytes : m->FrameBytes;
             if (igfx_rebios_mtrr_set_wc(HwDeviceExtension, ext,
                                         ext->VramBase, ext->VramSize, fbMin)) {
@@ -1841,14 +1967,42 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
             igfx_record_dword(HwDeviceExtension, L"DiagVramUs", vramUs);
         }
 
-        if (ext->RebiosDetected && ext->MtrrApplied &&
+#ifdef WINNT4
+        if (ext->MtrrApplied && ext->MtrrCov >= 0x100000UL &&
+            vramUs > 10000UL && vramUs != 0xFFFFFFFFUL) {
+            ULONG wcLen = (len < ext->MtrrCov) ? len : ext->MtrrCov;
+            ULONG pteBefore = 0UL, pteAfter = 0UL;
+            ULONG pteFixed = igfx_nt4_enable_pte_wc(vmi->VideoRamBase, ext->VramBase,
+                                                    wcLen, &pteBefore, &pteAfter);
+            igfx_record_dword(HwDeviceExtension, L"DiagPteBefore", pteBefore);
+            igfx_record_dword(HwDeviceExtension, L"DiagPteAfter", pteAfter);
+            igfx_record_dword(HwDeviceExtension, L"DiagPteFixed", pteFixed);
+            if (pteFixed > 0UL && vmi->FrameBufferLength >= 0x100000UL) {
+                ULONG vramUs2 = igfx_measure_vram_us(vmi->FrameBufferBase, 0x100000UL);
+                igfx_record_dword(HwDeviceExtension, L"DiagVramUs2", vramUs2);
+                if (vramUs2 != 0xFFFFFFFFUL && vramUs2 < 0x80000000UL &&
+                    (vramUs2 * 2UL) < vramUs) {
+                    mapMode = 5UL;
+                }
+            }
+        }
+#endif
+
+        if (mapMode != 5UL && ext->MtrrApplied &&
             vm->RequestedVirtualAddress == NULL && ext->MmMappedBase == NULL &&
             vramUs > 10000UL && vramUs != 0xFFFFFFFFUL) {
             PVOID mmBase;
             BOOLEAN rescued = FALSE;
 
             VideoPortUnmapMemory(HwDeviceExtension, vmi->VideoRamBase, NULL);
+#ifdef WINNT4
+            /* NT 4.0 MmMapIoSpace rejects MmWriteCombined (2) and returns NULL;
+             * MmCached (1) sets PTE PCD=0/PWT=0 (WB), which combines with our
+             * programmed WC MTRR to yield hardware Write-Combining (WB+WC=WC). */
+            mmBase = MmMapIoSpace(pa, len, MmCached);
+#else
             mmBase = MmMapIoSpace(pa, len, MmWriteCombined);
+#endif
             if (mmBase != NULL) {
                 PVOID mmFb = (PUCHAR)mmBase + off;
                 ULONG vramUs2 = igfx_measure_vram_us(mmFb, 0x100000UL);
