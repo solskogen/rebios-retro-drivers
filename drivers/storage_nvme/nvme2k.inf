@@ -6,7 +6,7 @@ Signature="$WINDOWS NT$"
 Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -46,7 +46,7 @@ AddReg=Nvme.PnP
 HKR,"Parameters\PnpInterface","5",0x00010001,1
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (NVMe)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
+Mfg="ReBIOS Retro Drivers (NVMe)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
 PCI\VEN_8086&DEV_F1A5.DeviceDesc="Intel SSD 600p NVMe Controller (Win2k)"
 PCI\CC_010802.DeviceDesc="Standard NVM Express Controller (Win2k)"

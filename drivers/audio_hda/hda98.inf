@@ -1,5 +1,5 @@
-; hda98.inf - Windows 98 / 98SE WDM PortCls HD Audio Driver for Radxa X2L
-; Hardware: Intel Gemini Lake HD Audio (8086:3198) + Realtek ALC269VC (SUBSYS_115A10EC) + GLK HDMI (8086:280D)
+; hda98.inf - Windows 98 / 98SE WDM PortCls HD Audio Driver for Intel HDA (GLK / ADL-N)
+; Hardware: Intel GLK HDA (8086:3198) & Intel ADL-N HDA (8086:54C8) + Realtek ALC269VC + HDMI
 
 [Version]
 Signature="$CHICAGO$"
@@ -7,7 +7,7 @@ Class=MEDIA
 ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
 LayoutFile=layout.inf, layout1.inf, layout2.inf
 Provider=%Mfg%
-DriverVer=12/14/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [DestinationDirs]
 Hda.CopyFiles=10,system32\drivers
@@ -22,8 +22,10 @@ hda98.sys=222
 %Mfg%=IntelHda
 
 [IntelHda]
-%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198&SUBSYS_115A10EC
-%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198
+%HDA.GLK.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198&SUBSYS_115A10EC
+%HDA.GLK.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198
+%HDA.ADLN.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8&SUBSYS_1C6C1249
+%HDA.ADLN.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8
 
 [Hda.Install]
 Include=ks.inf,wdmaudio.inf
@@ -67,8 +69,10 @@ HKR,,FriendlyName,,%HDA.TopoName%
 HKR,,CLSID,,{17CCA71B-ECD7-11D0-B908-00A0C9223196}
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Intel HDA + Realtek ALC269VC)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
-HDA.DeviceDesc="Intel Gemini Lake High Definition Audio (Realtek ALC269VC + HDMI)"
-HDA.WaveName="Radxa X2L HD Audio Wave"
-HDA.TopoName="Radxa X2L HD Audio Mixer"
+Mfg="ReBIOS Retro Drivers (Intel HDA + Realtek ALC269VC)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
+HDA.DeviceDesc="Intel High Definition Audio (Realtek ALC269VC + HDMI)"
+HDA.GLK.DeviceDesc="Intel Gemini Lake High Definition Audio (Realtek ALC269VC + HDMI)"
+HDA.ADLN.DeviceDesc="Intel Alder Lake-N High Definition Audio (Realtek ALC269VC + HDMI)"
+HDA.WaveName="Intel HD Audio Wave"
+HDA.TopoName="Intel HD Audio Mixer"

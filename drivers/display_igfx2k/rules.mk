@@ -7,6 +7,9 @@ INF_SRCS2K += drivers/display_igfx2k/igfx2k.inf
 TARGETSXP64  += $(DISTXP64)/igfx2k.sys $(DISTXP64)/igfx2kd.dll
 INF_SRCSXP64 += drivers/display_igfx2k/igfx2k.inf
 
+TARGETSNT4  += $(DISTNT4)/igfxnt4.sys
+INF_SRCSNT4 += drivers/display_igfx2k/igfxnt4.inf
+
 CFLAGS_DDK2K_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                     -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
                     -fno-asynchronous-unwind-tables \
@@ -60,3 +63,8 @@ $(DISTXP64)/igfx2kd.dll: drivers/display_igfx2k/igfx2kd.c \
 	$(CC64) $(CFLAGS_DDKXP64_DLL) -c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILDXP64)/igfx_d3d_rast.o
 	$(CC64) $(LDFLAGS_GDIXP64) $(BUILDXP64)/igfx2kd.o $(BUILDXP64)/igfx_d3d_rast.o $(CRT_OBJ_XP64) -lwin32k -o $@
 	$(PYTHON) tools/pe_fixup.py --winxp64 --native-dll $@
+
+$(DISTNT4)/igfxnt4.sys: drivers/display_igfx2k/igfx2k.c common/rebios_mtrr.h $(CRT_OBJ) tools/pe_fixup.py | dirsnt4
+	$(CC) $(CFLAGS_DRVNT4) -c $< -o $(BUILDNT4)/igfxnt4.o
+	$(CC) $(LDFLAGS_SYSNT4) $(BUILDNT4)/igfxnt4.o $(CRT_OBJ) -lvideoprt -lntoskrnl -lhal -o $@
+	$(PYTHON) tools/pe_fixup.py $@

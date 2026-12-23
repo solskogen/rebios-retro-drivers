@@ -397,6 +397,13 @@ static VOID NTAPI NvmeWatchdog(PVOID HwDeviceExtension) {
 }
 #endif
 
+#ifdef WINNT4
+typedef struct _NVME_NT4_SCAN {
+    ULONG LastBus;
+    ULONG NextDevFn;
+} NVME_NT4_SCAN;
+#endif
+
 static ULONG NTAPI HwFindAdapter(
     PVOID HwDeviceExtension,
     PVOID Context,
@@ -411,7 +418,6 @@ static ULONG NTAPI HwFindAdapter(
     UCHAR pciCfg[16];
     ULONG i;
 
-    UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(BusInformation);
     UNREFERENCED_PARAMETER(ArgumentString);
 
@@ -419,6 +425,78 @@ static ULONG NTAPI HwFindAdapter(
     if (ConfigInfo->NumberOfAccessRanges == 0) {
         return SP_RETURN_NOT_FOUND;
     }
+
+#ifdef WINNT4
+    {
+        NVME_NT4_SCAN *scan = (NVME_NT4_SCAN *)Context;
+        ULONG bus = ConfigInfo->SystemIoBusNumber;
+        UCHAR fullCfg[64];
+        BOOLEAN found = FALSE;
+        ULONG devFn;
+
+        if (!scan) {
+            return SP_RETURN_NOT_FOUND;
+        }
+        if (scan->LastBus != bus) {
+            scan->LastBus = bus;
+            scan->NextDevFn = 0u;
+        }
+        for (devFn = scan->NextDevFn; devFn < 256u; devFn++) {
+            ULONG dev = devFn >> 3;
+            ULONG fn  = devFn & 7u;
+            ULONG slot = (fn << 5) | dev;
+            USHORT vid;
+
+            for (i = 0u; i < sizeof(fullCfg); i++) fullCfg[i] = 0u;
+            if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
+                                   bus, slot, fullCfg, sizeof(fullCfg)) != sizeof(fullCfg)) {
+                if (fn == 0u) devFn |= 7u;
+                continue;
+            }
+            vid = (USHORT)fullCfg[0] | ((USHORT)fullCfg[1] << 8);
+            if (vid == 0xFFFFu || vid == 0x0000u) {
+                if (fn == 0u) devFn |= 7u;
+                continue;
+            }
+            if (fullCfg[11] == 0x01u && fullCfg[10] == 0x08u && fullCfg[9] == 0x02u) {
+                ULONG rawBar0 = (ULONG)fullCfg[0x10] | ((ULONG)fullCfg[0x11] << 8) |
+                                ((ULONG)fullCfg[0x12] << 16) | ((ULONG)fullCfg[0x13] << 24);
+                ULONG bar0Hi = 0u;
+                ULONG phys0 = rawBar0 & ~0x0Fu;
+                if ((rawBar0 & 0x06u) == 0x04u) {
+                    bar0Hi = (ULONG)fullCfg[0x14] | ((ULONG)fullCfg[0x15] << 8) |
+                             ((ULONG)fullCfg[0x16] << 16) | ((ULONG)fullCfg[0x17] << 24);
+                }
+                if ((rawBar0 & 0x01u) == 0u && phys0 != 0u && bar0Hi == 0u) {
+                    UCHAR irqLine = fullCfg[0x3C];
+                    PACCESS_RANGE r0 = &((*ConfigInfo->AccessRanges)[0]);
+                    ConfigInfo->SlotNumber = slot;
+                    r0->RangeStart.LowPart = phys0;
+                    r0->RangeStart.HighPart = 0;
+                    r0->RangeLength = 0x4000u;
+                    r0->RangeInMemory = TRUE;
+                    if (irqLine > 0u && irqLine < 0xFFu) {
+                        ConfigInfo->BusInterruptLevel = irqLine;
+                        ConfigInfo->InterruptMode = LevelSensitive;
+                    }
+                    scan->NextDevFn = devFn + 1u;
+                    *Again = TRUE;
+                    found = TRUE;
+                    break;
+                }
+            }
+            if (fn == 0u && (fullCfg[0x0E] & 0x80u) == 0u) {
+                devFn |= 7u;
+            }
+        }
+        if (!found) {
+            scan->NextDevFn = 256u;
+            return SP_RETURN_NOT_FOUND;
+        }
+    }
+#else
+    UNREFERENCED_PARAMETER(Context);
+#endif
 
     /* Validate PCI Class 0x01 / SubClass 0x08 / ProgIf 0x02 (NVMe) */
     for (i = 0u; i < sizeof(pciCfg); i++) pciCfg[i] = 0u;
@@ -994,7 +1072,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     return TRUE;
 }
 
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
 static SCSI_ADAPTER_CONTROL_STATUS NTAPI NvmeAdapterControl(
     PVOID HwDeviceExtension,
     SCSI_ADAPTER_CONTROL_TYPE ControlType,
@@ -1059,9 +1137,13 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     ULONG i;
     PUCHAR p = (PUCHAR)&hwInit;
 
+#ifdef WINNT4
+    static NVME_NT4_SCAN s_nt4Scan;
+#endif
+
     for (i = 0u; i < sizeof(hwInit); i++) p[i] = 0;
 
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
     hwInit.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
     hwInit.HwAdapterControl = NvmeAdapterControl;
 #else
@@ -1081,5 +1163,11 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     hwInit.VendorIdLength = 0;
     hwInit.DeviceIdLength = 0;
 
+#ifdef WINNT4
+    s_nt4Scan.LastBus = 0xFFFFFFFFu;
+    s_nt4Scan.NextDevFn = 0u;
+    return ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, &s_nt4Scan);
+#else
     return ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, NULL);
+#endif
 }

@@ -400,12 +400,24 @@ static __inline VOID rtl_io_delay_us(ULONG us) {
 #endif
 }
 
+#ifdef WINNT4
+NDIS_STATUS NTAPI NdisMPciAssignResources(
+    NDIS_HANDLE MiniportHandle,
+    ULONG SlotNumber,
+    PNDIS_RESOURCE_LIST *AssignedResources);
+#endif
+
 static VOID rtl_delay_us(ULONG us, BOOLEAN canSleep) {
+#ifdef WINNT4
+    UNREFERENCED_PARAMETER(canSleep);
+    rtl_io_delay_us(us);
+#else
     if (canSleep && us >= 1000) {
         NdisMSleep(us);
     } else {
         rtl_io_delay_us(us);
     }
+#endif
 }
 
 /* Linux rtl_unlock_config_regs() / rtl_lock_config_regs() */
@@ -1648,7 +1660,7 @@ static NDIS_STATUS NTAPI R8168TransferData(
     return NDIS_STATUS_SUCCESS;
 }
 
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
 #ifndef OID_GEN_VENDOR_DRIVER_VERSION
 #define OID_GEN_VENDOR_DRIVER_VERSION 0x00010116UL
 #endif
@@ -1666,7 +1678,7 @@ static const NDIS_OID g_SupportedOids[] = {
     OID_GEN_DRIVER_VERSION, OID_GEN_MAXIMUM_TOTAL_SIZE, OID_GEN_MAC_OPTIONS,
     OID_GEN_MEDIA_CONNECT_STATUS, OID_GEN_XMIT_OK, OID_GEN_RCV_OK,
     OID_GEN_XMIT_ERROR, OID_GEN_RCV_ERROR, OID_GEN_RCV_NO_BUFFER,
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
     OID_GEN_VENDOR_DRIVER_VERSION, OID_GEN_PHYSICAL_MEDIUM,
 #endif
     OID_802_3_PERMANENT_ADDRESS, OID_802_3_CURRENT_ADDRESS,
@@ -1682,7 +1694,9 @@ static NDIS_STATUS NTAPI R8168QueryInformation(
     ULONG v = 0;
     const VOID *src = &v;
     ULONG len = sizeof(ULONG);
-#ifdef WIN2K
+#ifdef WINNT4
+    static const CHAR vendorDesc[] = "Realtek RTL8111/8168h PCIe Gigabit Ethernet (NT4)";
+#elif defined(WIN2K)
     static const CHAR vendorDesc[] = "Realtek RTL8111/8168h PCIe Gigabit Ethernet (Win2k/XP)";
 #else
     static const CHAR vendorDesc[] = "Realtek RTL8111/8168h PCIe Gigabit Ethernet (Win98)";
@@ -1706,7 +1720,7 @@ static NDIS_STATUS NTAPI R8168QueryInformation(
     case OID_GEN_VENDOR_ID: src = vendorId; len = sizeof(vendorId); break;
     case OID_GEN_VENDOR_DESCRIPTION: src = vendorDesc; len = sizeof(vendorDesc); break;
     case OID_GEN_CURRENT_PACKET_FILTER: v = a->PacketFilter; break;
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
     case OID_GEN_DRIVER_VERSION: v = 0x0500; len = sizeof(USHORT); break;
     case OID_GEN_VENDOR_DRIVER_VERSION: v = 0x00050001UL; break;
     case OID_GEN_PHYSICAL_MEDIUM: v = 0UL; break; /* NdisPhysicalMediumUnspecified */
@@ -1834,7 +1848,7 @@ static VOID NTAPI R8168Halt(NDIS_HANDLE Ctx) {
         NdisMCancelTimer(&a->PollTimer, &cancelled);
         a->PollMode = FALSE;
         while (__atomic_load_n(&a->PollTimerActive, __ATOMIC_SEQ_CST) != 0) {
-            NdisMSleep(1000u);
+            rtl_delay_us(1000u, TRUE);
         }
     }
     if (a->MmioBase) {
@@ -1870,46 +1884,46 @@ static VOID NTAPI R8168Halt(NDIS_HANDLE Ctx) {
     NdisFreeMemory(a, sizeof(R8168_ADAPTER), 0);
 }
 
-static VOID rtl_pci_enable_device(NDIS_HANDLE MiniportAdapterHandle) {
+static VOID rtl_pci_enable_device(NDIS_HANDLE MiniportAdapterHandle, ULONG slotNumber) {
     USHORT cmd = 0, pciStatus = 0;
 
-    if (NdisReadPciSlotInformation(MiniportAdapterHandle, 0, 0x04, &cmd, sizeof(cmd)) != sizeof(cmd)) {
+    if (NdisReadPciSlotInformation(MiniportAdapterHandle, slotNumber, 0x04, &cmd, sizeof(cmd)) != sizeof(cmd)) {
         return;
     }
-    if (NdisReadPciSlotInformation(MiniportAdapterHandle, 0, 0x06, &pciStatus, sizeof(pciStatus)) == sizeof(pciStatus) &&
+    if (NdisReadPciSlotInformation(MiniportAdapterHandle, slotNumber, 0x06, &pciStatus, sizeof(pciStatus)) == sizeof(pciStatus) &&
         (pciStatus & 0x0010u)) {
         UCHAR capPtr = 0;
-        if (NdisReadPciSlotInformation(MiniportAdapterHandle, 0, 0x34, &capPtr, 1) == 1) {
+        if (NdisReadPciSlotInformation(MiniportAdapterHandle, slotNumber, 0x34, &capPtr, 1) == 1) {
             UINT steps;
             capPtr &= 0xFCu;
             for (steps = 0; steps < 48 && capPtr >= 0x40u; steps++) {
                 UCHAR hdr[2] = { 0, 0 };
-                if (NdisReadPciSlotInformation(MiniportAdapterHandle, 0, capPtr, hdr, 2) != 2) break;
+                if (NdisReadPciSlotInformation(MiniportAdapterHandle, slotNumber, capPtr, hdr, 2) != 2) break;
                 if (hdr[0] == 0xFFu || hdr[0] == 0x00u) break;
                 if (hdr[0] == 0x01u) {
                     /* Force PM D0 */
                     USHORT pmcsr = 0;
-                    if (NdisReadPciSlotInformation(MiniportAdapterHandle, 0, capPtr + 4u, &pmcsr, 2) == 2 &&
+                    if (NdisReadPciSlotInformation(MiniportAdapterHandle, slotNumber, capPtr + 4u, &pmcsr, 2) == 2 &&
                         (pmcsr & 0x0003u) != 0) {
                         pmcsr &= (USHORT)~0x0003u;
-                        NdisWritePciSlotInformation(MiniportAdapterHandle, 0, capPtr + 4u, &pmcsr, 2);
-                        NdisMSleep(10000);
+                        NdisWritePciSlotInformation(MiniportAdapterHandle, slotNumber, capPtr + 4u, &pmcsr, 2);
+                        rtl_delay_us(10000u, TRUE);
                     }
                 } else if (hdr[0] == 0x05u) {
-                    /* Disable MSI so legacy INTx routes to Win98 IRQ handler */
+                    /* Disable MSI so legacy INTx routes to OS IRQ handler */
                     USHORT msiCtl = 0;
-                    if (NdisReadPciSlotInformation(MiniportAdapterHandle, 0, capPtr + 2u, &msiCtl, 2) == 2 &&
+                    if (NdisReadPciSlotInformation(MiniportAdapterHandle, slotNumber, capPtr + 2u, &msiCtl, 2) == 2 &&
                         (msiCtl & 0x0001u)) {
                         msiCtl &= (USHORT)~0x0001u;
-                        NdisWritePciSlotInformation(MiniportAdapterHandle, 0, capPtr + 2u, &msiCtl, 2);
+                        NdisWritePciSlotInformation(MiniportAdapterHandle, slotNumber, capPtr + 2u, &msiCtl, 2);
                     }
                 } else if (hdr[0] == 0x11u) {
-                    /* Disable MSI-X so legacy INTx routes to Win98 IRQ handler */
+                    /* Disable MSI-X so legacy INTx routes to OS IRQ handler */
                     USHORT msixCtl = 0;
-                    if (NdisReadPciSlotInformation(MiniportAdapterHandle, 0, capPtr + 2u, &msixCtl, 2) == 2 &&
+                    if (NdisReadPciSlotInformation(MiniportAdapterHandle, slotNumber, capPtr + 2u, &msixCtl, 2) == 2 &&
                         (msixCtl & 0x8000u)) {
                         msixCtl &= (USHORT)~0x8000u;
-                        NdisWritePciSlotInformation(MiniportAdapterHandle, 0, capPtr + 2u, &msixCtl, 2);
+                        NdisWritePciSlotInformation(MiniportAdapterHandle, slotNumber, capPtr + 2u, &msixCtl, 2);
                     }
                 }
                 capPtr = (UCHAR)(hdr[1] & 0xFCu);
@@ -1921,7 +1935,7 @@ static VOID rtl_pci_enable_device(NDIS_HANDLE MiniportAdapterHandle) {
     {
         USHORT newCmd = (USHORT)((cmd | 0x0007u) & ~0x0400u);
         if (newCmd != cmd) {
-            NdisWritePciSlotInformation(MiniportAdapterHandle, 0, 0x04, &newCmd, sizeof(newCmd));
+            NdisWritePciSlotInformation(MiniportAdapterHandle, slotNumber, 0x04, &newCmd, sizeof(newCmd));
         }
     }
 }
@@ -1933,9 +1947,15 @@ static NDIS_STATUS NTAPI R8168Initialize(
     PR8168_ADAPTER a = NULL;
     NDIS_STATUS status;
     UINT i;
+#ifdef WINNT4
+    PNDIS_RESOURCE_LIST resList = NULL;
+    ULONG slotNumber = 0;
+    BOOLEAN foundSlot = FALSE;
+#else
     UCHAR resBuf[512];
     PNDIS_RESOURCE_LIST resList = (PNDIS_RESOURCE_LIST)resBuf;
     UINT resBufSize = sizeof(resBuf);
+#endif
     NDIS_PHYSICAL_ADDRESS mmioPhys = { 0 };
     ULONG mmioLen = 0, irqLevel = 0, irqVector = 0;
     BOOLEAN hasMmio = FALSE, hasExactMacBar = FALSE, hasIrq = FALSE;
@@ -1957,12 +1977,68 @@ static NDIS_STATUS NTAPI R8168Initialize(
     a->CurrentLookahead = 1500;
     NdisAllocateSpinLock(&a->Lock);
 
-    /* Serialized NDIS 4.0 PCI Bus Master (Win98 Gold & Win98SE native) */
+    /* Serialized NDIS 4.0 PCI Bus Master */
     NdisMSetAttributesEx(MiniportAdapterHandle, a, 0, NDIS_ATTRIBUTE_BUS_MASTER, NdisInterfacePci);
-    rtl_pci_enable_device(MiniportAdapterHandle);
 
+#ifdef WINNT4
+    {
+        NDIS_HANDLE cfgHandle = NULL;
+        PNDIS_CONFIGURATION_PARAMETER param = NULL;
+        static WCHAR wSlot[] = L"SlotNumber";
+        NDIS_STRING kwSlot;
+        ULONG candSlot = 0;
+        BOOLEAN haveCfgSlot = FALSE;
+
+        kwSlot.Length = (USHORT)(sizeof(wSlot) - sizeof(WCHAR));
+        kwSlot.MaximumLength = (USHORT)sizeof(wSlot);
+        kwSlot.Buffer = wSlot;
+
+        NdisOpenConfiguration(&status, &cfgHandle, WrapperConfigurationContext);
+        if (status == NDIS_STATUS_SUCCESS && cfgHandle) {
+            NdisReadConfiguration(&status, &param, cfgHandle, &kwSlot, NdisParameterInteger);
+            if (status == NDIS_STATUS_SUCCESS && param) {
+                candSlot = param->ParameterData.IntegerData;
+                haveCfgSlot = TRUE;
+            }
+            NdisCloseConfiguration(cfgHandle);
+        }
+
+        if (haveCfgSlot) {
+            USHORT ids[2] = { 0, 0 };
+            if (NdisReadPciSlotInformation(MiniportAdapterHandle, candSlot, 0, ids, sizeof(ids)) == sizeof(ids) &&
+                ids[0] == 0x10ECu &&
+                (ids[1] == 0x8168u || ids[1] == 0x8169u || ids[1] == 0x8136u ||
+                 ids[1] == 0x8167u || ids[1] == 0x8161u)) {
+                slotNumber = candSlot;
+                foundSlot = TRUE;
+            }
+        }
+        if (!foundSlot) {
+            ULONG s;
+            for (s = 0; s < 32u; s++) {
+                USHORT ids[2] = { 0, 0 };
+                if (NdisReadPciSlotInformation(MiniportAdapterHandle, s, 0, ids, sizeof(ids)) == sizeof(ids) &&
+                    ids[0] == 0x10ECu &&
+                    (ids[1] == 0x8168u || ids[1] == 0x8169u || ids[1] == 0x8136u ||
+                     ids[1] == 0x8167u || ids[1] == 0x8161u)) {
+                    slotNumber = s;
+                    foundSlot = TRUE;
+                    break;
+                }
+            }
+        }
+        if (!foundSlot) {
+            R8168Halt(a);
+            return NDIS_STATUS_ADAPTER_NOT_FOUND;
+        }
+        rtl_pci_enable_device(MiniportAdapterHandle, slotNumber);
+        status = NdisMPciAssignResources(MiniportAdapterHandle, slotNumber, &resList);
+    }
+#else
+    rtl_pci_enable_device(MiniportAdapterHandle, 0);
     NdisMQueryAdapterResources(&status, WrapperConfigurationContext, resList, &resBufSize);
-    if (status == NDIS_STATUS_SUCCESS) {
+#endif
+    if (status == NDIS_STATUS_SUCCESS && resList) {
         for (i = 0; i < resList->Count; i++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &resList->PartialDescriptors[i];
             if (d->Type == CmResourceTypeMemory) {

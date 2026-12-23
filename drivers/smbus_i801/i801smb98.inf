@@ -1,11 +1,11 @@
-; i801smb98.inf - Windows 98 / 98SE WDM Driver for Intel Gemini Lake SMBus (i801)
+; i801smb98.inf - Windows 98 / 98SE WDM Driver for Intel PCH SMBus (i801, GLK / ADL-N)
 
 [Version]
 Signature="$CHICAGO$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/14/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [DestinationDirs]
 Smb.CopyFiles=10,system32\drivers
@@ -21,6 +21,7 @@ i801sm98.sys=1
 
 [IntelSmb]
 %PCI\VEN_8086&DEV_31D4.DeviceDesc%=Smb.Install,PCI\VEN_8086&DEV_31D4
+%PCI\VEN_8086&DEV_54A3.DeviceDesc%=Smb.Install,PCI\VEN_8086&DEV_54A3
 
 [Smb.Install]
 CopyFiles=Smb.CopyFiles
@@ -34,6 +35,7 @@ HKR,,DevLoader,,*NTKERN
 HKR,,NTMPDriver,,i801sm98.sys
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Intel i801 SMBus)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Intel i801 SMBus)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 PCI\VEN_8086&DEV_31D4.DeviceDesc="Intel Gemini Lake SMBus Controller (i801)"
+PCI\VEN_8086&DEV_54A3.DeviceDesc="Intel Alder Lake-N PCH SMBus Controller (i801)"

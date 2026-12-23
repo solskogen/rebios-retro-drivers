@@ -21,6 +21,7 @@ Verifies:
 """
 
 import glob
+import json
 import os
 import re
 import struct
@@ -377,7 +378,9 @@ def verify_pe_win2k(path: str, is_exe: bool = False) -> list[str]:
     return errs
 
 
-def verify_infs_win2k(dist_dir: str) -> list[str]:
+def verify_infs_win2k(dist_dir: str, required_hwids=None) -> list[str]:
+    if required_hwids is None:
+        required_hwids = REQUIRED_HWIDS_2K
     errs = []
     inf_files = sorted(glob.glob(os.path.join(dist_dir, "*.inf")))
     covered_hwids = set()
@@ -435,18 +438,35 @@ def verify_infs_win2k(dist_dir: str) -> list[str]:
                 for tok in hwid_re.findall(rhs):
                     covered_hwids.add(tok.upper())
 
-    for req in sorted(REQUIRED_HWIDS_2K):
+    for req in sorted(required_hwids):
         if not any(h == req or h.startswith(req + "&") for h in covered_hwids):
             errs.append(f"Missing required Win2k HWID coverage: {req}")
 
     if not errs:
-        print(f"  [PASS INFs ] {len(inf_files)} Win2k INF files validated; all {len(REQUIRED_HWIDS_2K)} required HWIDs covered")
+        print(f"  [PASS INFs ] {len(inf_files)} Win2k INF files validated; all {len(required_hwids)} required HWIDs covered")
     return errs
 
 
 def main() -> int:
-    dist_dir = sys.argv[1] if len(sys.argv) > 1 else "dist/win2k"
-    print("=== Verifying Windows 2000 SP4 Driver Pack ===")
+    args = sys.argv[1:]
+    board_path = None
+    if len(args) >= 2 and args[0] == "--board":
+        board_path = args[1]
+        args = args[2:]
+    dist_dir = args[0] if args else "dist/x2l/win2k"
+
+    required_hwids = REQUIRED_HWIDS_2K
+    exe_name = "x2l2k.exe"
+    board_label = ""
+    if board_path:
+        with open(board_path, "r", encoding="utf-8") as bf:
+            board = json.load(bf)
+        os_cfg = board["os"]["win2k"]
+        required_hwids = set(os_cfg["required_hwids"])
+        exe_name = os_cfg["exe_name"]
+        board_label = f" [{board['name']}]"
+
+    print(f"=== Verifying Windows 2000 SP4 Driver Pack{board_label} ===")
     all_errs = []
 
     for sys_path in sorted(glob.glob(os.path.join(dist_dir, "*.sys"))):
@@ -455,13 +475,13 @@ def main() -> int:
     for dll_path in sorted(glob.glob(os.path.join(dist_dir, "*.dll"))):
         all_errs.extend(verify_pe_win2k(dll_path, is_exe=False))
 
-    exe_path = os.path.join(dist_dir, "x2l2k.exe")
+    exe_path = os.path.join(dist_dir, exe_name)
     if os.path.isfile(exe_path):
         all_errs.extend(verify_pe_win2k(exe_path, is_exe=True))
     else:
         all_errs.append(f"Missing installer: {exe_path}")
 
-    all_errs.extend(verify_infs_win2k(dist_dir))
+    all_errs.extend(verify_infs_win2k(dist_dir, required_hwids))
 
     if all_errs:
         print("\nVERIFICATION FAILED:")

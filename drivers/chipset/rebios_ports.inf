@@ -1,11 +1,11 @@
-; x2l_ports.inf - Windows 98 / 98SE COM port INF for legacy 16550A UART (if enabled in BIOS)
+; rebios_ports.inf - Windows 98 / 98SE COM port INF for legacy 16550A UART
 
 [Version]
 Signature="$CHICAGO$"
 Class=Ports
 ClassGUID={4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [Manufacturer]
 %Mfg%=AcpiPorts
@@ -27,5 +27,5 @@ HKR,,PortSubClass,1,01
 HKR,,EnumPropPages,,"serialui.dll,EnumPropPages"
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Serial Ports)"
-ACPI\PNP0501.DeviceDesc="Radxa X2L 16550A Communications Port"
+Mfg="ReBIOS Retro Drivers (Serial Ports)"
+ACPI\PNP0501.DeviceDesc="16550A Communications Port"

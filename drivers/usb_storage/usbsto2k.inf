@@ -7,7 +7,7 @@ Signature="$WINDOWS NT$"
 Class=USB
 ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.1.0.1
+DriverVer=12/22/2026,5.1.0.2
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -46,6 +46,6 @@ AddReg=UsbSto2k.SvcAddReg
 HKR,"Parameters","BootFixedDisk",0x00010001,1
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (USB Mass Storage)"
-DiskName="Radxa X2L Windows 2000 Boot Storage Disk"
+Mfg="ReBIOS Retro Drivers (USB Mass Storage)"
+DiskName="ReBIOS Retro Windows 2000/XP Boot Storage Disk"
 LPUSBSTOR\BOT.DeviceDesc="USB Mass Storage Device (Win2k Boot BOT)"

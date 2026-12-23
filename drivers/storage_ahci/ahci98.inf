@@ -6,7 +6,7 @@ Signature="$CHICAGO$"
 Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [DestinationDirs]
 Ahci.CopyFiles=12
@@ -38,7 +38,7 @@ HKR,,PortDriver,,ahci98.mpd
 HKR,,SCSIPORT,,SCSIPORT.PDR
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (SATA AHCI)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (SATA AHCI)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 PCI\VEN_8086&DEV_31E3.DeviceDesc="Intel Gemini Lake SATA AHCI Controller (Win98 IOS MPD)"
 PCI\CC_010601.DeviceDesc="Standard SATA AHCI 1.0 Controller (Win98 IOS MPD)"

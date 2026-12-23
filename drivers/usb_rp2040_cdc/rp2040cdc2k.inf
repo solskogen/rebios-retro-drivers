@@ -1,11 +1,11 @@
-; rp2040cdc2k.inf - Windows 2000 SP4 USB CDC-ACM Virtual COM Driver for Radxa X2L RP2040
+; rp2040cdc2k.inf - Windows 2000 SP4 / XP / XP x64 USB CDC-ACM Virtual COM Driver for Onboard RP2040
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=Ports
 ClassGUID={4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -46,7 +46,7 @@ ErrorControl=1
 ServiceBinary=%12%\rpcdc2k.sys
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (RP2040)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
-USB\VID_2E8A&PID_0005.DeviceDesc="Radxa X2L Onboard RP2040 MicroPython CDC-ACM Serial (COM5)"
-USB\VID_2E8A&PID_000A.DeviceDesc="Radxa X2L Onboard RP2040 Pico SDK CDC-ACM Serial (COM5)"
+Mfg="ReBIOS Retro Drivers (RP2040)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
+USB\VID_2E8A&PID_0005.DeviceDesc="Onboard RP2040 MicroPython CDC-ACM Serial (COM5)"
+USB\VID_2E8A&PID_000A.DeviceDesc="Onboard RP2040 Pico SDK CDC-ACM Serial (COM5)"

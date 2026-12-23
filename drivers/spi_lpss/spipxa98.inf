@@ -5,7 +5,7 @@ Signature="$CHICAGO$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [DestinationDirs]
 SpiPxa.CopyFiles=10,system32\drivers
@@ -36,8 +36,8 @@ HKR,,DevLoader,,*NTKERN
 HKR,,NTMPDriver,,spipxa98.sys
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Intel LPSS SPI)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Intel LPSS SPI)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 PCI\VEN_8086&DEV_31C2.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 0"
 PCI\VEN_8086&DEV_31C4.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 1"
 PCI\VEN_8086&DEV_31C6.DeviceDesc="Intel Gemini Lake LPSS Serial IO SPI Controller 2"

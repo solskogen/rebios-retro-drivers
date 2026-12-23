@@ -363,7 +363,7 @@ static NTSTATUS NTAPI UartAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT 
     NTSTATUS status;
     ULONG idx = (ULONG)(InterlockedIncrement((PLONG)&g_UartInstance) - 1);
 
-    UartFormatIndexedName(devBuf, L"\\Device\\X2LUART", idx);
+    UartFormatIndexedName(devBuf, L"\\Device\\LPSSUART", idx);
     RtlInitUnicodeString(&devName, devBuf);
     status = IoCreateDevice(DriverObject, sizeof(UARTDW_DEV_EXT), &devName,
                             FILE_DEVICE_SERIAL_PORT, 0, FALSE, &fdo);
@@ -374,7 +374,7 @@ static NTSTATUS NTAPI UartAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT 
     ext->Self = fdo;
     ext->Pdo = Pdo;
     ext->Instance = idx;
-    UartFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\X2LUART", idx);
+    UartFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\LPSSUART", idx);
     RtlInitUnicodeString(&ext->SymLink, ext->SymLinkBuf);
     ext->IoCount = 1;
     KeInitializeEvent(&ext->RemoveEvent, NotificationEvent, FALSE);

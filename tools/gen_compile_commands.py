@@ -110,20 +110,27 @@ def build_entries() -> list[dict]:
         else:
             add(rel, XP64_COMMON)
 
-    # Installers
-    add("installer/x2l98.c", [
+    # Installers (analyzed against generated x2l board headers)
+    add("installer/inst98.c", [
         "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
         "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
         "-D_X86_=1",
         "-isystem", "/usr/i686-w64-mingw32/include",
-        f"-I{ROOT}/build/installer",
+        f"-I{ROOT}/build/boards/x2l/win98",
     ])
-    add("installer/x2l2k.c", [
+    add("installer/inst2k.c", [
         "clang", "--target=x86_64-w64-mingw32", "-O2", "-Wall", "-Wextra",
         "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding",
         "-D_AMD64_=1", "-D_WIN64", "-DWINXP64",
         "-isystem", "/usr/x86_64-w64-mingw32/include",
-        f"-I{ROOT}/buildxp64/installer",
+        f"-I{ROOT}/build/boards/x2l/winxp64",
+    ])
+    add("installer/instnt4.c", [
+        "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
+        "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
+        "-D_X86_=1",
+        "-isystem", "/usr/i686-w64-mingw32/include",
+        f"-I{ROOT}/build/boards/x2l/nt4",
     ])
 
     # Host tests
@@ -132,6 +139,13 @@ def build_entries() -> list[dict]:
     ])
     add("tests/host/test_rebios_mtrr.c", [
         "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/common",
+    ])
+    add("tests/host/test_vmhal9x.c", [
+        "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
+        "-Wno-unused-parameter", "-march=i586", "-D_X86_=1",
+        "-isystem", "/usr/i686-w64-mingw32/include",
+        f"-I{ROOT}/drivers/display_igfx",
+        f"-I{ROOT}/drivers/display_igfx2k",
     ])
 
     return entries

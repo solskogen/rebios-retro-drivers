@@ -1,14 +1,13 @@
-; lpiota_usb_periph2k.inf - Windows 2000 SP4 USB Billboard Stub INF
-; USB mass storage (e.g. 090C:1000, 05E3:0761) is intentionally NOT claimed here
-; so Windows 2000's in-box usbstor.sys binds via USB\Class_08&SubClass_06&Prot_50.
-; External hubs are handled internally by xhci2k.sys (hub PDOs suppressed on Win2k).
+; rebios_usb_periph2k.inf - Windows 2000 SP4 / XP / XP x64 USB Billboard Stub INF
+; USB mass storage is intentionally NOT claimed here so inbox usbstor.sys binds via
+; USB\Class_08&SubClass_06&Prot_50 (or usbsto2k.sys via LPUSBSTOR\BOT for boot).
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=USB
 ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [Manufacturer]
 %Mfg%=UsbPeripherals
@@ -22,5 +21,5 @@ DriverVer=12/19/2026,5.1.0.0
 AddService=,2
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (USB)"
+Mfg="ReBIOS Retro Drivers (USB)"
 USB\VID_0BDA&PID_5418.DeviceDesc="Realtek USB Type-C Billboard Device"

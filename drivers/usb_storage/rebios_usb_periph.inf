@@ -1,23 +1,16 @@
-; lpiota_usb_periph.inf - Windows 98 / 98SE USB Storage, Hubs & Billboard INF
-; Covers the remaining VID/PID-specific USB peripherals on this Radxa X2L:
+; rebios_usb_periph.inf - Windows 98 / 98SE USB Storage, Hubs & Billboard INF
+; Covers common VID/PID-specific USB peripherals under monolithic xhci98.sys:
 ;   090C:1000 Samsung Flash Drive FIT (BOT Mass Storage -> usbsto98.sys + usbmsc98.pdr)
 ;   05E3:0761 Genesys Logic USB Storage (BOT Mass Storage -> usbsto98.sys + usbmsc98.pdr)
 ;   05E3:0608, 0BDA:5412, 0BDA:5411 External USB Hubs -> NO_DRV (*CONFIGMG)
-;       External hubs are managed internally by the monolithic xhci98.sys bus stack;
-;       binding NO_DRV prevents Windows 98 usbhub.sys from attaching on top of them.
 ;   0BDA:5418 Realtek USB Type-C Billboard Device -> NO_DRV (*CONFIGMG)
-;
-; Note on USB HID Mouse (1C4F:0034) & Keychron K7 Keyboard (05AC:024F):
-;   Intentionally NOT claimed here. Windows 98 inbox INPUT.INF binds them via the
-;   USB\Class_03&SubClass_01&Prot_01 and USB\Class_03&SubClass_01&Prot_02 compatible IDs
-;   emitted by xhci98.sys.
 
 [Version]
 Signature="$CHICAGO$"
 Class=USB
 ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
 Provider=%Mfg%
-DriverVer=12/15/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [DestinationDirs]
 UsbStor.CopyFiles=10,system32\drivers
@@ -69,8 +62,8 @@ AddReg=BillboardStub.AddReg
 HKR,,DevLoader,,*CONFIGMG
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (USB)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (USB)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 USB\VID_090C&PID_1000.DeviceDesc="Samsung Flash Drive FIT (Win98 USB BOT + IOS PDR)"
 USB\VID_05E3&PID_0761.DeviceDesc="Genesys Logic USB Mass Storage (Win98 USB BOT + IOS PDR)"
 USB\VID_05E3&PID_0608.DeviceDesc="Genesys Logic USB 2.0 Hub (Managed by xhci98.sys)"

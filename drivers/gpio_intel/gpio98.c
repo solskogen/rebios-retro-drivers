@@ -1,7 +1,7 @@
 /*
- * gpioglk98.c - Windows 98 / 98SE / Win2k / XP WDM Driver for Intel Gemini Lake GPIO
- * Hardware: ACPI\INT3453 (Intel Gemini Lake GPIO Communities: NW, N, Audio, SCC)
- * Reference: Linux drivers/pinctrl/intel/pinctrl-geminilake.c & pinctrl-intel.c
+ * gpio98.c - Windows 98 / 98SE / Win2k / XP / XP x64 WDM Driver for Intel PCH GPIO
+ * Hardware: ACPI\INT3453 (Gemini Lake) & ACPI\INTC1057 (Alder Lake-N)
+ * Reference: Linux drivers/pinctrl/intel/pinctrl-intel.c
  */
 
 #include "../../common/win98_wdm.h"
@@ -108,7 +108,7 @@ static NTSTATUS NTAPI GpioDeviceControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
                            req->PadIndex > (c->MmioLength - 8u - c->PadBarOffset) / 16u) {
                     status = STATUS_INVALID_PARAMETER;
                 } else {
-                    off = c->PadBarOffset + req->PadIndex * 16u; /* GLK uses 16-byte pad cfg stride */
+                    off = c->PadBarOffset + req->PadIndex * 16u; /* Intel PCH 16-byte pad cfg stride */
                     if (code == IOCTL_GPIO_READ_PAD) {
                         req->PadCfg0 = w98_read32(c->MmioBase, off);
                         req->PadCfg1 = w98_read32(c->MmioBase, off + 4u);
@@ -274,7 +274,7 @@ static NTSTATUS NTAPI GpioAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT 
     NTSTATUS status;
     ULONG idx = (ULONG)(InterlockedIncrement((PLONG)&g_GpioInstance) - 1);
 
-    GpioFormatIndexedName(devBuf, L"\\Device\\X2LGPIO", idx);
+    GpioFormatIndexedName(devBuf, L"\\Device\\INTGPIO", idx);
     RtlInitUnicodeString(&devName, devBuf);
     status = IoCreateDevice(DriverObject, sizeof(GPIO_DEV_EXT), &devName,
                             FILE_DEVICE_UNKNOWN, 0, FALSE, &fdo);
@@ -285,7 +285,7 @@ static NTSTATUS NTAPI GpioAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT 
     ext->Self = fdo;
     ext->Pdo = Pdo;
     ext->Instance = idx;
-    GpioFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\X2LGPIO", idx);
+    GpioFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\INTGPIO", idx);
     RtlInitUnicodeString(&ext->SymLink, ext->SymLinkBuf);
     ext->IoCount = 1;
     KeInitializeEvent(&ext->RemoveEvent, NotificationEvent, FALSE);

@@ -1,0 +1,67 @@
+; igfxnt4.inf - Windows NT 4.0 Display Driver for ReBIOS Intel Integrated Graphics (VBE/GOP + WC MTRR)
+; Pairs igfxnt4.sys (VideoPort miniport) with Windows NT 4.0 in-box framebuf.dll
+
+[Version]
+Signature="$Windows NT$"
+Provider=%Mfg%
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Class=Display
+DriverVer=12/23/2026,1.0.0.1
+
+[DestinationDirs]
+DefaultDestDir=11
+igfxnt4.Miniport=12
+
+[Manufacturer]
+%Mfg%=ReBIOS
+
+[ReBIOS]
+%Igfx.DeviceDesc% = igfxnt4, PCI\VEN_8086&DEV_3185
+%Igfx.DeviceDesc% = igfxnt4, PCI\VEN_8086&DEV_3184
+%Igfx.DeviceDesc% = igfxnt4, PCI\VEN_8086&DEV_46D4
+%Igfx.DeviceDesc% = igfxnt4, PCI\VEN_8086&DEV_46D0
+%Igfx.DeviceDesc% = igfxnt4, PCI\VEN_8086&DEV_46D1
+%Igfx.DeviceDesc% = igfxnt4, PCI\VEN_8086&DEV_46D2
+%Igfx.DeviceDesc% = igfxnt4, *PNP0900
+
+[igfxnt4]
+CopyFiles=igfxnt4.Miniport
+
+[igfxnt4.Miniport]
+igfxnt4.sys
+
+[igfxnt4.Services]
+AddService = igfxnt4, 0x00000002, igfxnt4_Service_Inst, igfxnt4_EventLog_Inst
+
+[igfxnt4_Service_Inst]
+ServiceType    = 1
+StartType      = 1
+ErrorControl   = 0
+LoadOrderGroup = Video
+ServiceBinary  = %12%\igfxnt4.sys
+
+[igfxnt4_EventLog_Inst]
+AddReg = igfxnt4_EventLog_AddReg
+
+[igfxnt4_EventLog_AddReg]
+HKR,,EventMessageFile,0x00020000,"%SystemRoot%\System32\IoLogMsg.dll;%SystemRoot%\System32\drivers\igfxnt4.sys"
+HKR,,TypesSupported,0x00010001,7
+
+[igfxnt4.SoftwareSettings]
+AddReg = igfxnt4_SoftwareDeviceSettings
+
+[igfxnt4_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, 0x00010000, framebuf
+HKR,, VgaCompatible,           0x00010001, 0
+HKR,, EnableMtrrWc,            0x00010001, 1
+
+[SourceDisksNames]
+1 = %DiskName%,,
+
+[SourceDisksFiles]
+igfxnt4.sys = 1
+
+[Strings]
+Mfg             = "ReBIOS Retro Drivers"
+DiskName        = "ReBIOS Windows NT 4.0 Display Driver Disk"
+Igfx.DeviceDesc = "ReBIOS Intel Integrated Graphics (VBE/GOP + WC MTRR)"

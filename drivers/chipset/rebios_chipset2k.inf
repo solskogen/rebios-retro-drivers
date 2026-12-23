@@ -1,19 +1,19 @@
-; x2l_chipset2k.inf - Windows 2000 SP4 / XP Chipset INF for Radxa X2L (Intel Gemini Lake)
-; Delegates PCIe Root Ports (8086:31D8/31D6/31D7) to machine.inf PCI_DRV so pci.sys
-; enumerates secondary buses (NVMe on bus 01, RTL8168h on bus 02, M.2 E-Key on bus 03).
-; Note: Host Bridge (8086:31F0) is bound by hwp2k.inf for Intel HWP/EIST turbo.
+; rebios_chipset2k.inf - Windows 2000 SP4 / XP / XP x64 Chipset INF (GLK / ADL-N)
+; Delegates PCIe Root Ports to machine.inf PCI_DRV so pci.sys enumerates secondary buses.
+; Note: GLK Host Bridge (8086:31F0) is bound by hwp2k.inf for Intel HWP/EIST turbo.
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [Manufacturer]
-%Mfg%=IntelGlk
+%Mfg%=IntelChipset
 
-[IntelGlk]
+[IntelChipset]
+; Intel Gemini Lake (Radxa X2L)
 %PCI\VEN_8086&DEV_31D8.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_31D8
 %PCI\VEN_8086&DEV_31D6.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_31D6
 %PCI\VEN_8086&DEV_31D7.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_31D7
@@ -21,6 +21,11 @@ DriverVer=12/20/2026,5.1.0.0
 %PCI\VEN_8086&DEV_31D0.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_31D0
 %PCI\VEN_8086&DEV_3192.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_3192
 %PCI\VEN_8086&DEV_3196.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_3196
+; Intel Alder Lake-N (LattePanda Iota)
+%PCI\VEN_8086&DEV_461C.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_461C
+%PCI\VEN_8086&DEV_54BE.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_54BE
+%PCI\VEN_8086&DEV_5481.DeviceDesc%=ISAPNP_BRIDGE_DRV,PCI\VEN_8086&DEV_5481
+%PCI\VEN_8086&DEV_54EF.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_54EF
 
 [NO_DRV]
 
@@ -47,7 +52,7 @@ Needs=ISAPNP_DRV.Services
 ExcludeFromSelect=*
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Intel Gemini Lake)"
+Mfg="ReBIOS Retro Drivers (Intel Chipset)"
 PCI\VEN_8086&DEV_31D8.DeviceDesc="Intel Gemini Lake PCI Express Root Port (Bus 01 / NVMe)"
 PCI\VEN_8086&DEV_31D6.DeviceDesc="Intel Gemini Lake PCI Express Root Port (Bus 02 / GbE)"
 PCI\VEN_8086&DEV_31D7.DeviceDesc="Intel Gemini Lake PCI Express Root Port (Bus 03 / M.2)"
@@ -55,3 +60,7 @@ PCI\VEN_8086&DEV_31E8.DeviceDesc="Intel Gemini Lake LPC / ISA Bridge"
 PCI\VEN_8086&DEV_31D0.DeviceDesc="Intel Gemini Lake SDIO Host Controller"
 PCI\VEN_8086&DEV_3192.DeviceDesc="Intel Gemini Lake PMC Shared SRAM"
 PCI\VEN_8086&DEV_3196.DeviceDesc="Intel Gemini Lake PCH SPI Controller"
+PCI\VEN_8086&DEV_461C.DeviceDesc="Intel Alder Lake-N Host Bridge / DRAM Registers"
+PCI\VEN_8086&DEV_54BE.DeviceDesc="Intel Alder Lake-N PCI Express Root Port #7"
+PCI\VEN_8086&DEV_5481.DeviceDesc="Intel Alder Lake-N PCH eSPI / LPC Bridge"
+PCI\VEN_8086&DEV_54EF.DeviceDesc="Intel Alder Lake-N PCH Shared SRAM"

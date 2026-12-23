@@ -1,12 +1,12 @@
-; emmc2k.inf - Windows 2000 SP4 / XP SCSI Miniport Driver for Intel Gemini Lake eMMC & SD
-; Hardware: PCI\VEN_8086&DEV_31CC (GLK eMMC), PCI\VEN_8086&DEV_31CA (GLK SD Card)
+; emmc2k.inf - Windows 2000 SP4 / XP / XP x64 SCSI Miniport Driver for Intel SDHCI eMMC & SD
+; Hardware: PCI\VEN_8086&DEV_31CC (GLK eMMC), DEV_31CA (GLK SD), DEV_54C4 (ADL-N eMMC)
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -24,6 +24,7 @@ emmc2k.sys=1
 [IntelEmmc]
 %PCI\VEN_8086&DEV_31CC.DeviceDesc%=Emmc.Install,PCI\VEN_8086&DEV_31CC
 %PCI\VEN_8086&DEV_31CA.DeviceDesc%=Emmc.Install,PCI\VEN_8086&DEV_31CA
+%PCI\VEN_8086&DEV_54C4.DeviceDesc%=Emmc.Install,PCI\VEN_8086&DEV_54C4
 
 [Emmc.Install]
 CopyFiles=Emmc.CopyFiles
@@ -46,7 +47,8 @@ AddReg=Emmc.PnP
 HKR,"Parameters\PnpInterface","5",0x00010001,1
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Intel eMMC/SD)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
-PCI\VEN_8086&DEV_31CC.DeviceDesc="Intel Gemini Lake eMMC SDHCI Controller (Win2k)"
-PCI\VEN_8086&DEV_31CA.DeviceDesc="Intel Gemini Lake SD Card SDHCI Controller (Win2k)"
+Mfg="ReBIOS Retro Drivers (Intel eMMC/SD)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
+PCI\VEN_8086&DEV_31CC.DeviceDesc="Intel Gemini Lake eMMC SDHCI Controller (Win2k/XP)"
+PCI\VEN_8086&DEV_31CA.DeviceDesc="Intel Gemini Lake SD Card SDHCI Controller (Win2k/XP)"
+PCI\VEN_8086&DEV_54C4.DeviceDesc="Intel Alder Lake-N eMMC SDHCI Controller (Win2k/XP)"

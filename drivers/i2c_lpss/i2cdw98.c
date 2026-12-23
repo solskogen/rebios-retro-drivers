@@ -473,7 +473,7 @@ static NTSTATUS NTAPI I2cAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     NTSTATUS status;
     ULONG idx = (ULONG)(InterlockedIncrement((PLONG)&g_I2cInstance) - 1);
 
-    I2cFormatIndexedName(devBuf, L"\\Device\\X2LI2C", idx);
+    I2cFormatIndexedName(devBuf, L"\\Device\\I2CDW", idx);
     RtlInitUnicodeString(&devName, devBuf);
 
     status = IoCreateDevice(DriverObject, sizeof(I2CDW_DEV_EXT), &devName,
@@ -487,7 +487,7 @@ static NTSTATUS NTAPI I2cAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     ext->Self = fdo;
     ext->Pdo = Pdo;
     ext->Instance = idx;
-    I2cFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\X2LI2C", idx);
+    I2cFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\I2CDW", idx);
     RtlInitUnicodeString(&ext->SymLink, ext->SymLinkBuf);
     ext->IoCount = 1;
     KeInitializeEvent(&ext->RemoveEvent, NotificationEvent, FALSE);

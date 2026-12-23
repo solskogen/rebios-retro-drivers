@@ -52,7 +52,7 @@ typedef PVOID PBANKED_SECTION_ROUTINE;
 typedef ULONG_PTR KAFFINITY;
 #endif
 
-#ifndef _WIN64
+#if !defined(_WIN64) && !defined(WINNT4)
 /* Exported by Windows 2000 ntoskrnl.exe (NT 5.0+) */
 __declspec(dllimport) KAFFINITY NTAPI KeQueryActiveProcessors(VOID);
 __declspec(dllimport) VOID NTAPI KeSetSystemAffinityThread(KAFFINITY Affinity);
@@ -508,6 +508,10 @@ static VOID igfx_record_mtrr_diag(PVOID HwDeviceExtension, ULONG val) {
  * gpt_flush() wakes APs via host IPI even with guest IF=0, so no CR0.CD or
  * WBINVD is needed. */
 static ULONG igfx_query_high_ram_end_4g(VOID) {
+#ifdef WINNT4
+    /* Windows NT 4.0 is 32-bit non-PAE (<=4 GiB) and lacks MmGetPhysicalMemoryRanges. */
+    return 1UL;
+#else
     PPHYSICAL_MEMORY_RANGE ranges;
     ULONGLONG max_phys = 0ULL;
     ULONG i;
@@ -548,6 +552,7 @@ static ULONG igfx_query_high_ram_end_4g(VOID) {
         hi++;
     }
     return hi;
+#endif
 }
 
 static VOID igfx_apply_mtrr_plan_raw(const rebios_mtrr_plan_t *plan, ULONG mask_hi, ULONG def_lo) {
@@ -576,6 +581,68 @@ static VOID igfx_apply_mtrr_plan_raw(const rebios_mtrr_plan_t *plan, ULONG mask_
                0UL);
 }
 
+#ifdef WINNT4
+static VOID NTAPI igfx_mtrr_nt4_dpc(
+    PKDPC Dpc,
+    PVOID DeferredContext,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2)
+{
+    IGFX_MTRR_SYNC *sync = (IGFX_MTRR_SYNC *)DeferredContext;
+    ULONG cpuIdx = (ULONG)(ULONG_PTR)SystemArgument1;
+    LONG totalCpus = (LONG)(ULONG_PTR)SystemArgument2;
+    ULONG_PTR flags;
+
+    UNREFERENCED_PARAMETER(Dpc);
+
+    flags = igfx_irq_save();
+    igfx_atomic_inc(&sync->Arrived);
+
+    if (cpuIdx == 0UL) {
+        ULONG spins;
+        for (spins = 0; spins < 200000000UL && sync->Arrived < totalCpus; spins++) {
+            igfx_cpu_pause();
+        }
+        if (sync->Arrived < totalCpus) {
+            sync->Abort = 1;
+            igfx_mb();
+            igfx_irq_restore(flags);
+            igfx_atomic_inc(&sync->Done);
+            return;
+        }
+        sync->Phase = 1;
+        igfx_mb();
+        while (sync->ApsProgrammed < (totalCpus - 1)) {
+            igfx_cpu_pause();
+        }
+        /* CPU 0 (BSP) writes LAST so ReBIOS updates EPT while all APs wait. */
+        igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+        sync->Phase = 2;
+        igfx_mb();
+        igfx_irq_restore(flags);
+        igfx_atomic_inc(&sync->Done);
+        return;
+    }
+
+    while (sync->Phase == 0 && sync->Abort == 0) {
+        igfx_cpu_pause();
+    }
+    if (sync->Abort != 0) {
+        igfx_irq_restore(flags);
+        igfx_atomic_inc(&sync->Done);
+        return;
+    }
+
+    igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+    igfx_atomic_inc(&sync->ApsProgrammed);
+
+    while (sync->Phase < 2) {
+        igfx_cpu_pause();
+    }
+    igfx_irq_restore(flags);
+    igfx_atomic_inc(&sync->Done);
+}
+#else
 static VOID NTAPI igfx_mtrr_ap_dpc(
     PKDPC Dpc,
     PVOID DeferredContext,
@@ -610,6 +677,7 @@ static VOID NTAPI igfx_mtrr_ap_dpc(
     igfx_irq_restore(flags);
     igfx_atomic_inc(&sync->Done);
 }
+#endif
 
 static BOOLEAN igfx_rebios_mtrr_set_wc(
     PVOID HwDeviceExtension,
@@ -632,8 +700,10 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     ULONG chosen_cov = 0UL;
     rebios_mtrr_plan_t best;
     IGFX_MTRR_SYNC *sync = &ext->MtrrSync;
+#ifndef WINNT4
     KAFFINITY active;
     LONG ap_count = 0;
+#endif
     LONG queued_count = 0;
     UCHAR queued[IGFX_MAX_CPUS];
     ULONG cpu;
@@ -653,8 +723,10 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     /* Query physical RAM ranges at PASSIVE_LEVEL before affinity pinning/DPC */
     high_end_4g = igfx_query_high_ram_end_4g();
 
+#ifndef WINNT4
     /* Inspect MTRRs on CPU 0 (BSP) */
     KeSetSystemAffinityThread((KAFFINITY)1u);
+#endif
 
     igfx_cpuid(0x80000000UL, &eax, &ebx, &ecx, &edx);
     if (eax >= 0x80000008UL) {
@@ -669,14 +741,18 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     var_cnt = cap_lo & 0xFFUL;
     if (var_cnt < 2UL || var_cnt > 16UL || (cap_lo & (1UL << 10)) == 0UL) {
         igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000003UL);
+#ifndef WINNT4
         KeRevertToUserAffinityThread();
+#endif
         return FALSE;
     }
 
     igfx_rdmsr(REBIOS_MSR_MTRR_DEF, &def_lo, &def_hi);
     if ((def_lo & REBIOS_MTRR_DEF_E) == 0UL || (def_lo & 0xFFUL) != REBIOS_MTRR_TYPE_WB) {
         igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000004UL);
+#ifndef WINNT4
         KeRevertToUserAffinityThread();
+#endif
         return FALSE;
     }
 
@@ -695,14 +771,18 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
         }
         if (b_hi != 0UL || (b_lo & 0xFFUL) != REBIOS_MTRR_TYPE_UC) {
             igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000005UL);
+#ifndef WINNT4
             KeRevertToUserAffinityThread();
+#endif
             return FALSE;
         }
         r_base = b_lo & 0xFFFFF000UL;
         r_size = rebios_mtrr_mask_to_size(m_lo);
         if (r_size == 0UL || (r_size & (r_size - 1UL)) != 0UL) {
             igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000006UL);
+#ifndef WINNT4
             KeRevertToUserAffinityThread();
+#endif
             return FALSE;
         }
         if (r_base >= 0x10000000UL && r_base < tolud) {
@@ -722,7 +802,9 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
 
     if (!fb_in_uc || tolud == 0UL || tolud == 0xFFFFFFFFUL || fb_base < tolud) {
         igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000007UL);
+#ifndef WINNT4
         KeRevertToUserAffinityThread();
+#endif
         return FALSE;
     }
 
@@ -730,10 +812,75 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
                                             var_cnt, high_end_4g, mask_hi,
                                             &best, &chosen_cov)) {
         igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000008UL);
+#ifndef WINNT4
         KeRevertToUserAffinityThread();
+#endif
         return FALSE;
     }
 
+#ifdef WINNT4
+    {
+        ULONG numCpus = (ULONG)(UCHAR)KeNumberProcessors;
+        if (numCpus == 0UL) numCpus = 1UL;
+        if (numCpus > IGFX_MAX_CPUS) numCpus = IGFX_MAX_CPUS;
+
+        if (numCpus <= 1UL) {
+            ULONG_PTR flags = igfx_irq_save();
+            igfx_apply_mtrr_plan_raw(&best, mask_hi, def_lo);
+            igfx_irq_restore(flags);
+            igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
+                              best.def_type | (best.count << 8) | (var_cnt << 16));
+            igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
+            return TRUE;
+        }
+
+        /* NT 4.0 MPS HAL: queue one targeted DPC per CPU (0..numCpus-1) while
+         * caller waits at PASSIVE_LEVEL — avoids Win2k-only affinity APIs. */
+        VideoPortZeroMemory(sync, sizeof(*sync));
+        VideoPortZeroMemory(queued, sizeof(queued));
+        sync->Plan = best;
+        sync->MaskHi = mask_hi;
+        sync->DefLo = def_lo;
+        igfx_mb();
+
+        for (cpu = 0; cpu < numCpus; cpu++) {
+            KeInitializeDpc(&ext->MtrrDpcs[cpu], igfx_mtrr_nt4_dpc, sync);
+            KeSetTargetProcessorDpc(&ext->MtrrDpcs[cpu], (CCHAR)cpu);
+            if (KeInsertQueueDpc(&ext->MtrrDpcs[cpu],
+                                 (PVOID)(ULONG_PTR)cpu,
+                                 (PVOID)(ULONG_PTR)numCpus)) {
+                queued[cpu] = 1u;
+                queued_count++;
+            }
+        }
+        if (queued_count != (LONG)numCpus) {
+            LONG expected_done = queued_count;
+            sync->Abort = 1;
+            igfx_mb();
+            for (cpu = 0; cpu < numCpus; cpu++) {
+                if (queued[cpu] && KeRemoveQueueDpc(&ext->MtrrDpcs[cpu])) {
+                    expected_done--;
+                }
+            }
+            while (sync->Done < expected_done) {
+                VideoPortStallExecution(10u);
+            }
+            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000098UL);
+            return FALSE;
+        }
+        while (sync->Done < (LONG)numCpus) {
+            VideoPortStallExecution(10u);
+        }
+        if (sync->Abort != 0) {
+            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000099UL);
+            return FALSE;
+        }
+        igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
+                          best.def_type | (best.count << 8) | (var_cnt << 16));
+        igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
+        return TRUE;
+    }
+#else
     active = KeQueryActiveProcessors();
     for (cpu = 1; cpu < IGFX_MAX_CPUS; cpu++) {
         if (active & ((KAFFINITY)1ULL << cpu)) {
@@ -855,6 +1002,7 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
     KeRevertToUserAffinityThread();
     return TRUE;
+#endif
 }
 
 /* ---- VBE helpers -------------------------------------------------------- */
@@ -1232,52 +1380,56 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
             }
         }
         if (best_idx >= 0) {
-            static const struct { USHORT w, h, bpp; } kVirtModes[] = {
-                {  640u, 480u, 16u },
-                {  800u, 600u, 16u },
-                { 1024u, 768u, 16u },
-                {  640u, 480u, 32u },
-                {  800u, 600u, 32u },
-                { 1024u, 768u, 32u },
-            };
-            ULONG v;
             ext->Modes[0] = ext->Modes[best_idx];
             ext->ModeCount = 1u;
             ext->NativeMode = ext->Modes[0];
             ext->HasVirtual16 = FALSE;
 
-            for (v = 0; v < (ULONG)(sizeof(kVirtModes) / sizeof(kVirtModes[0])) &&
-                        ext->ModeCount < IGFX2K_MAX_MODES; v++) {
-                USHORT vw = kVirtModes[v].w;
-                USHORT vh = kVirtModes[v].h;
-                USHORT vbpp = kVirtModes[v].bpp;
-                IGFX2K_MODE *dst;
-                if (vw > ext->NativeMode.Width || vh > ext->NativeMode.Height) {
-                    continue;
-                }
-                if (vw == ext->NativeMode.Width && vh == ext->NativeMode.Height &&
-                    vbpp == ext->NativeMode.Bpp) {
-                    continue;
-                }
-                dst = &ext->Modes[ext->ModeCount++];
-                dst->ModeId = ext->NativeMode.ModeId;
-                dst->Width = vw;
-                dst->Height = vh;
-                dst->Bpp = vbpp;
-                dst->Pitch = (USHORT)(vw * (vbpp / 8u));
-                dst->PhysBase = ext->NativeMode.PhysBase;
-                dst->FrameBytes = (ULONG)dst->Pitch * (ULONG)vh;
-                if (vbpp == 16u) {
-                    dst->RedSize = 5u;   dst->RedPos = 11u;
-                    dst->GreenSize = 6u; dst->GreenPos = 5u;
-                    dst->BlueSize = 5u;  dst->BluePos = 0u;
-                    ext->HasVirtual16 = TRUE;
-                } else {
-                    dst->RedSize = 8u;   dst->RedPos = 16u;
-                    dst->GreenSize = 8u; dst->GreenPos = 8u;
-                    dst->BlueSize = 8u;  dst->BluePos = 0u;
+#ifndef WINNT4
+            {
+                static const struct { USHORT w, h, bpp; } kVirtModes[] = {
+                    {  640u, 480u, 16u },
+                    {  800u, 600u, 16u },
+                    { 1024u, 768u, 16u },
+                    {  640u, 480u, 32u },
+                    {  800u, 600u, 32u },
+                    { 1024u, 768u, 32u },
+                };
+                ULONG v;
+                for (v = 0; v < (ULONG)(sizeof(kVirtModes) / sizeof(kVirtModes[0])) &&
+                            ext->ModeCount < IGFX2K_MAX_MODES; v++) {
+                    USHORT vw = kVirtModes[v].w;
+                    USHORT vh = kVirtModes[v].h;
+                    USHORT vbpp = kVirtModes[v].bpp;
+                    IGFX2K_MODE *dst;
+                    if (vw > ext->NativeMode.Width || vh > ext->NativeMode.Height) {
+                        continue;
+                    }
+                    if (vw == ext->NativeMode.Width && vh == ext->NativeMode.Height &&
+                        vbpp == ext->NativeMode.Bpp) {
+                        continue;
+                    }
+                    dst = &ext->Modes[ext->ModeCount++];
+                    dst->ModeId = ext->NativeMode.ModeId;
+                    dst->Width = vw;
+                    dst->Height = vh;
+                    dst->Bpp = vbpp;
+                    dst->Pitch = (USHORT)(vw * (vbpp / 8u));
+                    dst->PhysBase = ext->NativeMode.PhysBase;
+                    dst->FrameBytes = (ULONG)dst->Pitch * (ULONG)vh;
+                    if (vbpp == 16u) {
+                        dst->RedSize = 5u;   dst->RedPos = 11u;
+                        dst->GreenSize = 6u; dst->GreenPos = 5u;
+                        dst->BlueSize = 5u;  dst->BluePos = 0u;
+                        ext->HasVirtual16 = TRUE;
+                    } else {
+                        dst->RedSize = 8u;   dst->RedPos = 16u;
+                        dst->GreenSize = 8u; dst->GreenPos = 8u;
+                        dst->BlueSize = 8u;  dst->BluePos = 0u;
+                    }
                 }
             }
+#endif
         }
     }
     ext->Probed = TRUE;
@@ -1308,9 +1460,16 @@ static ULONG igfx_mask(UCHAR size, UCHAR pos) {
     return ((1UL << size) - 1UL) << pos;
 }
 
+#ifdef WINNT4
+/* NT 4.0 VIDEO_MODE_INFORMATION is 76 bytes (before DriverSpecificAttributeFlags) */
+#define IGFX_MODE_INFO_SIZE ((ULONG)FIELD_OFFSET(VIDEO_MODE_INFORMATION, DriverSpecificAttributeFlags))
+#else
+#define IGFX_MODE_INFO_SIZE ((ULONG)sizeof(VIDEO_MODE_INFORMATION))
+#endif
+
 static VOID igfx_fill_mode_info(const IGFX2K_MODE *m, ULONG index, PVIDEO_MODE_INFORMATION out) {
-    VideoPortZeroMemory(out, sizeof(*out));
-    out->Length = sizeof(*out);
+    VideoPortZeroMemory(out, IGFX_MODE_INFO_SIZE);
+    out->Length = IGFX_MODE_INFO_SIZE;
     out->ModeIndex = index;
     out->VisScreenWidth = m->Width;
     out->VisScreenHeight = m->Height;
@@ -1325,8 +1484,11 @@ static VOID igfx_fill_mode_info(const IGFX2K_MODE *m, ULONG index, PVIDEO_MODE_I
         out->NumberGreenBits = 6u;
         out->NumberBlueBits = 6u;
         out->AttributeFlags = VIDEO_MODE_GRAPHICS | VIDEO_MODE_COLOR |
-                              VIDEO_MODE_PALETTE_DRIVEN | VIDEO_MODE_MANAGED_PALETTE |
-                              VIDEO_MODE_NO_OFF_SCREEN;
+                              VIDEO_MODE_PALETTE_DRIVEN | VIDEO_MODE_MANAGED_PALETTE
+#ifndef WINNT4
+                              | VIDEO_MODE_NO_OFF_SCREEN
+#endif
+                              ;
     } else {
         out->NumberRedBits = m->RedSize;
         out->NumberGreenBits = m->GreenSize;
@@ -1334,7 +1496,11 @@ static VOID igfx_fill_mode_info(const IGFX2K_MODE *m, ULONG index, PVIDEO_MODE_I
         out->RedMask = igfx_mask(m->RedSize, m->RedPos);
         out->GreenMask = igfx_mask(m->GreenSize, m->GreenPos);
         out->BlueMask = igfx_mask(m->BlueSize, m->BluePos);
-        out->AttributeFlags = VIDEO_MODE_GRAPHICS | VIDEO_MODE_COLOR | VIDEO_MODE_NO_OFF_SCREEN;
+        out->AttributeFlags = VIDEO_MODE_GRAPHICS | VIDEO_MODE_COLOR
+#ifndef WINNT4
+                              | VIDEO_MODE_NO_OFF_SCREEN
+#endif
+                              ;
     }
     out->VideoMemoryBitmapWidth = m->Pitch / (m->Bpp / 8u);
     out->VideoMemoryBitmapHeight = m->Height;
@@ -1357,6 +1523,17 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
     UNREFERENCED_PARAMETER(ArgumentString);
 
     if (Again) *Again = 0;
+
+#ifdef WINNT4
+    {
+        /* NT 4.0 calls HwFindAdapter once per PCI bus; claim only Device0. */
+        static BOOLEAN s_Nt4Found = FALSE;
+        if (s_Nt4Found) {
+            return ERROR_DEV_NOT_EXIST;
+        }
+        s_Nt4Found = TRUE;
+    }
+#endif
 
     VideoPortZeroMemory(ext, sizeof(*ext));
 
@@ -1398,6 +1575,7 @@ static BOOLEAN NTAPI Igfx2kResetHw(PVOID HwDeviceExtension, ULONG Columns, ULONG
     return FALSE;
 }
 
+#ifndef WINNT4
 static VP_STATUS NTAPI Igfx2kGetPowerState(
     PVOID HwDeviceExtension,
     ULONG HwId,
@@ -1436,6 +1614,7 @@ static VP_STATUS NTAPI Igfx2kGetChildDescriptor(
     UNREFERENCED_PARAMETER(pUnused);
     return VIDEO_ENUM_NO_MORE_DEVICES;
 }
+#endif
 
 static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKET Vrp) {
     IGFX2K_EXT *ext = (IGFX2K_EXT *)HwDeviceExtension;
@@ -1457,7 +1636,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         }
         nm = (PVIDEO_NUM_MODES)Vrp->OutputBuffer;
         nm->NumModes = ext->ModeCount;
-        nm->ModeInformationLength = sizeof(VIDEO_MODE_INFORMATION);
+        nm->ModeInformationLength = IGFX_MODE_INFO_SIZE;
         sb->Information = sizeof(VIDEO_NUM_MODES);
         sb->Status = NO_ERROR;
         return TRUE;
@@ -1465,20 +1644,21 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
 
     case IOCTL_VIDEO_QUERY_AVAIL_MODES: {
         ULONG needed;
-        PVIDEO_MODE_INFORMATION arr;
+        PUCHAR arr;
         ULONG i;
         if (!igfx_ensure_probed(HwDeviceExtension, ext)) {
             sb->Status = ERROR_DEV_NOT_EXIST;
             return TRUE;
         }
-        needed = ext->ModeCount * sizeof(VIDEO_MODE_INFORMATION);
+        needed = ext->ModeCount * IGFX_MODE_INFO_SIZE;
         if (Vrp->OutputBufferLength < needed) {
             sb->Status = ERROR_INSUFFICIENT_BUFFER;
             return TRUE;
         }
-        arr = (PVIDEO_MODE_INFORMATION)Vrp->OutputBuffer;
+        arr = (PUCHAR)Vrp->OutputBuffer;
         for (i = 0; i < ext->ModeCount; i++) {
-            igfx_fill_mode_info(&ext->Modes[i], i, &arr[i]);
+            igfx_fill_mode_info(&ext->Modes[i], i,
+                                (PVIDEO_MODE_INFORMATION)(arr + i * IGFX_MODE_INFO_SIZE));
         }
         sb->Information = needed;
         sb->Status = NO_ERROR;
@@ -1490,7 +1670,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
             sb->Status = ERROR_DEV_NOT_EXIST;
             return TRUE;
         }
-        if (Vrp->OutputBufferLength < sizeof(VIDEO_MODE_INFORMATION)) {
+        if (Vrp->OutputBufferLength < IGFX_MODE_INFO_SIZE) {
             sb->Status = ERROR_INSUFFICIENT_BUFFER;
             return TRUE;
         }
@@ -1500,7 +1680,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         }
         igfx_fill_mode_info(&ext->Modes[ext->CurrentMode], ext->CurrentMode,
                             (PVIDEO_MODE_INFORMATION)Vrp->OutputBuffer);
-        sb->Information = sizeof(VIDEO_MODE_INFORMATION);
+        sb->Information = IGFX_MODE_INFO_SIZE;
         sb->Status = NO_ERROR;
         return TRUE;
     }
@@ -1925,6 +2105,9 @@ ULONG NTAPI DriverEntry(PVOID Context1, PVOID Context2) {
     VideoPortZeroMemory(&hwInit, sizeof(hwInit));
 #ifdef _WIN64
     hwInit.HwInitDataSize = sizeof(VIDEO_HW_INITIALIZATION_DATA);
+#elif defined(WINNT4)
+    /* Exact Windows NT 4.0 40-byte VIDEO_HW_INITIALIZATION_DATA size */
+    hwInit.HwInitDataSize = FIELD_OFFSET(VIDEO_HW_INITIALIZATION_DATA, HwStartDma);
 #else
     /* Exact Windows 2000 SP4 size (before HwLegacyResourceList added in late DDK/XP) */
     hwInit.HwInitDataSize = FIELD_OFFSET(VIDEO_HW_INITIALIZATION_DATA, HwLegacyResourceList);
@@ -1934,9 +2117,11 @@ ULONG NTAPI DriverEntry(PVOID Context1, PVOID Context2) {
     hwInit.HwInitialize = Igfx2kInitialize;
     hwInit.HwStartIO = Igfx2kStartIO;
     hwInit.HwResetHw = Igfx2kResetHw;
+#ifndef WINNT4
     hwInit.HwSetPowerState = Igfx2kSetPowerState;
     hwInit.HwGetPowerState = Igfx2kGetPowerState;
     hwInit.HwGetVideoChildDescriptor = Igfx2kGetChildDescriptor;
+#endif
     hwInit.HwDeviceExtensionSize = sizeof(IGFX2K_EXT);
 
     return VideoPortInitialize(Context1, Context2, &hwInit, NULL);

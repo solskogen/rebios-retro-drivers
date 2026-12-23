@@ -9,6 +9,8 @@ INF_SRCS2K += drivers/emmc_sdhci/emmc2k.inf
 TARGETSXP64  += $(DISTXP64)/emmc2k.sys
 INF_SRCSXP64 += drivers/emmc_sdhci/emmc2k.inf
 
+TARGETSNT4  += $(DISTNT4)/emmcnt4.sys
+
 $(BUILD)/emmc98.o: drivers/emmc_sdhci/emmc98.c common/hwcore/sdhci_core.h common/hwcore/osal.h | dirs
 	$(CC) $(CFLAGS_DRV) -c $< -o $@
 
@@ -38,3 +40,13 @@ $(BUILDXP64)/emmc_osal.o: drivers/emmc_sdhci/osal_scsiport.c common/hwcore/osal.
 $(DISTXP64)/emmc2k.sys: $(BUILDXP64)/emmc2k.o $(BUILDXP64)/emmc_osal.o $(BUILDXP64)/hwcore/sdhci_core.o $(SCSIPORT_LIB_XP64) $(CRT_OBJ_XP64) tools/pe_fixup.py | dirsxp64
 	$(CC64) $(LDFLAGS_SYSXP64) $(BUILDXP64)/emmc2k.o $(BUILDXP64)/emmc_osal.o $(BUILDXP64)/hwcore/sdhci_core.o $(CRT_OBJ_XP64) -lscsiport -o $@
 	$(PYTHON) tools/pe_fixup.py --winxp64 $@
+
+$(BUILDNT4)/emmcnt4.o: drivers/emmc_sdhci/emmc98.c common/hwcore/sdhci_core.h common/hwcore/osal.h | dirsnt4
+	$(CC) $(CFLAGS_DRVNT4) -c $< -o $@
+
+$(BUILDNT4)/emmc_osal.o: drivers/emmc_sdhci/osal_scsiport.c common/hwcore/osal.h | dirsnt4
+	$(CC) $(CFLAGS_DRVNT4) -c $< -o $@
+
+$(DISTNT4)/emmcnt4.sys: $(BUILDNT4)/emmcnt4.o $(BUILDNT4)/emmc_osal.o $(BUILDNT4)/hwcore/sdhci_core.o $(CRT_OBJ) tools/pe_fixup.py | dirsnt4
+	$(CC) $(LDFLAGS_SYSNT4) $(BUILDNT4)/emmcnt4.o $(BUILDNT4)/emmc_osal.o $(BUILDNT4)/hwcore/sdhci_core.o $(CRT_OBJ) -lscsiport -o $@
+	$(PYTHON) tools/pe_fixup.py $@

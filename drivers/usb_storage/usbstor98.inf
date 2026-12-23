@@ -7,7 +7,7 @@ Signature="$CHICAGO$"
 Class=USB
 ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
 Provider=%Mfg%
-DriverVer=12/15/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [DestinationDirs]
 UsbStor98.CopySys=10,system32\drivers
@@ -41,6 +41,6 @@ HKR,,DevLoader,,*NTKERN
 HKR,,NTMPDriver,,usbsto98.sys
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (USB Mass Storage)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (USB Mass Storage)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 USB\Class_08&SubClass_06&Prot_50.DeviceDesc="USB Mass Storage Device (Win98 BOT + IOS PDR)"

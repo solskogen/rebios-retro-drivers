@@ -1,127 +1,44 @@
 #!/usr/bin/env python3
 """
-pack_payload.py - Embeds all built Radxa X2L drivers & INFs into
-a C data module (payload_data.c / payload_data.h) for the self-contained
-x2l98.exe / x2l2k.exe / x2lxp64.exe installers, and auto-generates the
-HWID -> INF matching table directly from the staged INFs.
+pack_payload.py - Board-manifest-driven payload packer for ReBIOS Retro Drivers.
+
+Reads a board manifest (boards/<board>.json), optionally stages that board's
+selected binaries & INFs into dist/<board>/<os>/, and generates a self-contained
+C data module (payload_data.h / payload_data.c) with embedded file blobs,
+board branding/configuration constants, boot-storage tables, and HWID -> INF
+matching tables extracted directly from the board's INFs.
 """
 
+import json
 import os
 import re
+import shutil
 import sys
 
-# Component group bitmasks (must match installer/lpiota98.c)
-GRP_CHIPSET  = 1 << 0
-GRP_EMMC     = 1 << 1
-GRP_USB      = 1 << 2
-GRP_AUDIO    = 1 << 3
-GRP_DISPLAY  = 1 << 4
-GRP_NET      = 1 << 5
-GRP_PLATFORM = 1 << 6
+GROUP_MAP = {
+    "CHIPSET":  1 << 0,
+    "EMMC":     1 << 1,
+    "USB":      1 << 2,
+    "AUDIO":    1 << 3,
+    "DISPLAY":  1 << 4,
+    "NET":      1 << 5,
+    "PLATFORM": 1 << 6,
+}
 
-# Destination kinds (must match installer/x2l98.c)
-DEST_INF         = 0  # Stage in %WINDIR%\X2L98\ only
-DEST_SYS_DRIVERS = 2  # Stage + pre-deploy to %WINDIR%\SYSTEM32\DRIVERS\
-DEST_IOSUBSYS    = 3  # Stage + pre-deploy to %WINDIR%\SYSTEM\IOSUBSYS\
-DEST_SYSTEM      = 4  # Stage + pre-deploy to %WINDIR%\SYSTEM\
+DEST_MAP = {
+    "INF":         0,
+    "SYS_DRIVERS": 2,
+    "IOSUBSYS":    3,
+    "SYSTEM":      4,
+}
 
-# Complete manifest: (rel_path_in_dist, install_name, group_bit, dest_kind)
-PAYLOAD_MANIFEST = [
-    # Chipset / Ports / ACPI stubs + Win98 PCI IRQ Steering miniport (ReBIOS $PIR)
-    ("x2l_chipset.inf",              "x2l_chipset.inf",        GRP_CHIPSET,  DEST_INF),
-    ("x2lirq98.pci",                 "x2lirq98.pci",           GRP_CHIPSET,  DEST_SYSTEM),
-    ("x2l_ports.inf",                "x2l_ports.inf",          GRP_CHIPSET,  DEST_INF),
-    ("x2l_acpi.inf",                 "x2l_acpi.inf",           GRP_CHIPSET,  DEST_INF),
-    # Storage: NVMe, SATA AHCI, eMMC / SD SDHCI
-    ("nvme98.inf",                   "nvme98.inf",             GRP_EMMC,     DEST_INF),
-    ("nvme98.mpd",                   "nvme98.mpd",             GRP_EMMC,     DEST_IOSUBSYS),
-    ("ahci98.inf",                   "ahci98.inf",             GRP_EMMC,     DEST_INF),
-    ("ahci98.mpd",                   "ahci98.mpd",             GRP_EMMC,     DEST_IOSUBSYS),
-    ("emmc98.inf",                   "emmc98.inf",             GRP_EMMC,     DEST_INF),
-    ("emmc98.mpd",                   "emmc98.mpd",             GRP_EMMC,     DEST_IOSUBSYS),
-    # USB xHCI + BOT + IOS PDR + peripherals
-    ("xhci98.inf",                   "xhci98.inf",             GRP_USB,      DEST_INF),
-    ("xhci98.sys",                   "xhci98.sys",             GRP_USB,      DEST_SYS_DRIVERS),
-    ("usbstor98.inf",                "usbstor98.inf",          GRP_USB,      DEST_INF),
-    ("x2l_usb_periph.inf",           "x2l_usb_periph.inf",     GRP_USB,      DEST_INF),
-    ("usbsto98.sys",                 "usbsto98.sys",           GRP_USB,      DEST_SYS_DRIVERS),
-    ("usbmsc98.pdr",                 "usbmsc98.pdr",           GRP_USB,      DEST_IOSUBSYS),
-    # Audio HDA + ALC269VC + GLK HDMI
-    ("hda98.inf",                    "hda98.inf",              GRP_AUDIO,    DEST_INF),
-    ("hda98.sys",                    "hda98.sys",              GRP_AUDIO,    DEST_SYS_DRIVERS),
-    # Display VBE/GOP + DirectDraw 2D + Direct3D 7/8/9 HAL
-    ("igfx98.inf",                   "igfx98.inf",             GRP_DISPLAY,  DEST_INF),
-    ("igfx98.drv",                   "igfx98.drv",             GRP_DISPLAY,  DEST_SYSTEM),
-    ("igfx98.vxd",                   "igfx98.vxd",             GRP_DISPLAY,  DEST_SYSTEM),
-    ("vmhal9x.dll",                  "vmhal9x.dll",            GRP_DISPLAY,  DEST_SYSTEM),
-    # Networking (onboard RTL8111H / RTL8168h PCIe GbE)
-    ("r8168_98.inf",                 "r8168_98.inf",           GRP_NET,      DEST_INF),
-    ("r8168_98.sys",                 "r8168_98.sys",           GRP_NET,      DEST_SYSTEM),
-    # Platform Buses, CPU HWP & RP2040 CDC
-    ("rp2040cdc98.inf",              "rp2040cdc98.inf",        GRP_PLATFORM, DEST_INF),
-    ("rpcdc98.sys",                  "rpcdc98.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("i2cdw98.inf",                  "i2cdw98.inf",            GRP_PLATFORM, DEST_INF),
-    ("i2cdw98.sys",                  "i2cdw98.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("uartdw98.inf",                 "uartdw98.inf",           GRP_PLATFORM, DEST_INF),
-    ("uartdw98.sys",                 "uartdw98.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("spipxa98.inf",                 "spipxa98.inf",           GRP_PLATFORM, DEST_INF),
-    ("spipxa98.sys",                 "spipxa98.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("i801smb98.inf",                "i801smb98.inf",          GRP_PLATFORM, DEST_INF),
-    ("i801sm98.sys",                 "i801sm98.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("mei98.inf",                    "mei98.inf",              GRP_PLATFORM, DEST_INF),
-    ("mei98.sys",                    "mei98.sys",              GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("hwp98.inf",                    "hwp98.inf",              GRP_PLATFORM, DEST_INF),
-    ("hwp98.sys",                    "hwp98.sys",              GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("gpioglk98.inf",                "gpioglk98.inf",          GRP_PLATFORM, DEST_INF),
-    ("gpio98.sys",                   "gpio98.sys",             GRP_PLATFORM, DEST_SYS_DRIVERS),
-]
+BOOT_KIND_MAP = {
+    "scsi_pnp":    0,
+    "xhci_boot":   1,
+    "usbsto_boot": 2,
+}
 
-PAYLOAD_MANIFEST_WIN2K = [
-    # Chipset / ACPI stubs (ordered FIRST so PCIe Root Ports enumerate NVMe & RTL8168h)
-    ("x2l_chipset2k.inf",            "x2l_chipset2k.inf",      GRP_CHIPSET,  DEST_INF),
-    ("x2l_acpi2k.inf",               "x2l_acpi2k.inf",         GRP_CHIPSET,  DEST_INF),
-    # Storage: NVMe, SATA AHCI, eMMC / SD SDHCI
-    ("nvme2k.inf",                   "nvme2k.inf",             GRP_EMMC,     DEST_INF),
-    ("nvme2k.sys",                   "nvme2k.sys",             GRP_EMMC,     DEST_SYS_DRIVERS),
-    ("ahci2k.inf",                   "ahci2k.inf",             GRP_EMMC,     DEST_INF),
-    ("ahci2k.sys",                   "ahci2k.sys",             GRP_EMMC,     DEST_SYS_DRIVERS),
-    ("emmc2k.inf",                   "emmc2k.inf",             GRP_EMMC,     DEST_INF),
-    ("emmc2k.sys",                   "emmc2k.sys",             GRP_EMMC,     DEST_SYS_DRIVERS),
-    # USB xHCI 1.2 + Boot BOT Mass Storage + Billboard stub
-    ("xhci2k.inf",                   "xhci2k.inf",             GRP_USB,      DEST_INF),
-    ("xhci2k.sys",                   "xhci2k.sys",             GRP_USB,      DEST_SYS_DRIVERS),
-    ("usbsto2k.inf",                 "usbsto2k.inf",           GRP_USB,      DEST_INF),
-    ("usbsto2k.sys",                 "usbsto2k.sys",           GRP_USB,      DEST_SYS_DRIVERS),
-    ("x2l_usb_periph2k.inf",         "x2l_usb_periph2k.inf",   GRP_USB,      DEST_INF),
-    # Audio HDA + ALC269VC + GLK HDMI
-    ("hda2k.inf",                    "hda2k.inf",              GRP_AUDIO,    DEST_INF),
-    ("hda2k.sys",                    "hda2k.sys",              GRP_AUDIO,    DEST_SYS_DRIVERS),
-    # Display Video Miniport + Shadow-Buffered GDI/DDraw/D3D Display Driver
-    ("igfx2k.inf",                   "igfx2k.inf",             GRP_DISPLAY,  DEST_INF),
-    ("igfx2k.sys",                   "igfx2k.sys",             GRP_DISPLAY,  DEST_SYS_DRIVERS),
-    ("igfx2kd.dll",                  "igfx2kd.dll",            GRP_DISPLAY,  DEST_SYSTEM),
-    # Networking (onboard RTL8111H / RTL8168h PCIe GbE)
-    ("r8168_2k.inf",                 "r8168_2k.inf",           GRP_NET,      DEST_INF),
-    ("r8168_2k.sys",                 "r8168_2k.sys",           GRP_NET,      DEST_SYS_DRIVERS),
-    # Platform Buses, CPU HWP & RP2040 CDC
-    ("rp2040cdc2k.inf",              "rp2040cdc2k.inf",        GRP_PLATFORM, DEST_INF),
-    ("rpcdc2k.sys",                  "rpcdc2k.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("i2cdw2k.inf",                  "i2cdw2k.inf",            GRP_PLATFORM, DEST_INF),
-    ("i2cdw2k.sys",                  "i2cdw2k.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("uartdw2k.inf",                 "uartdw2k.inf",           GRP_PLATFORM, DEST_INF),
-    ("uartdw2k.sys",                 "uartdw2k.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("spipxa2k.inf",                 "spipxa2k.inf",           GRP_PLATFORM, DEST_INF),
-    ("spipxa2k.sys",                 "spipxa2k.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("i801smb2k.inf",                "i801smb2k.inf",          GRP_PLATFORM, DEST_INF),
-    ("i801sm2k.sys",                 "i801sm2k.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("mei2k.inf",                    "mei2k.inf",              GRP_PLATFORM, DEST_INF),
-    ("mei2k.sys",                    "mei2k.sys",              GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("hwp2k.inf",                    "hwp2k.inf",              GRP_PLATFORM, DEST_INF),
-    ("hwp2k.sys",                    "hwp2k.sys",              GRP_PLATFORM, DEST_SYS_DRIVERS),
-    ("gpioglk2k.inf",                "gpioglk2k.inf",          GRP_PLATFORM, DEST_INF),
-    ("gpio2k.sys",                   "gpio2k.sys",             GRP_PLATFORM, DEST_SYS_DRIVERS),
-]
-
+STAGE_CLEAN_EXTS = {".inf", ".oem", ".sys", ".mpd", ".drv", ".vxd", ".pdr", ".dll", ".pci"}
 HWID_TOKEN_RE = re.compile(r"(?:(?:PCI|USB|ACPI|LPUSBSTOR)\\[A-Z0-9&_]+|\*PNP[0-9A-F]{4})", re.IGNORECASE)
 
 
@@ -168,50 +85,223 @@ def extract_inf_hwids(inf_path: str) -> list[str]:
     return hwids
 
 
+def get_os_cfg(board: dict, target_os: str) -> dict:
+    """Resolve per-OS config, letting winxp64 inherit shared fields from win2k."""
+    if target_os == "winxp64":
+        cfg = dict(board["os"]["win2k"])
+        cfg.update(board["os"]["winxp64"])
+        return cfg
+    return dict(board["os"][target_os])
+
+
+def build_nt4_txtsetup_oem(board: dict, os_cfg: dict) -> bytes:
+    """Generate an NT 4.0 F6 TXTSETUP.OEM for the board's boot storage miniports."""
+    svcs = os_cfg.get("boot_services", [])
+    board_name = board["name"]
+    disk_tag = svcs[0]["sys"] if svcs else "txtsetup.oem"
+    lines = [
+        f"; TXTSETUP.OEM - Windows NT 4.0 F6 Storage Drivers for {board_name}",
+        "",
+        "[Disks]",
+        f'd1 = "{board_name} Windows NT 4.0 Storage Driver Disk", \\{disk_tag}, \\',
+        "",
+        "[Defaults]",
+        f'scsi = {svcs[0]["service"]}' if svcs else "",
+        "",
+        "[scsi]",
+    ]
+    for s in svcs:
+        desc = s.get("desc", f"{board_name} {s['service']} Storage Controller (NT4)")
+        lines.append(f'{s["service"]} = "{desc}"')
+    lines.append("")
+    for s in svcs:
+        svc = s["service"]
+        sysf = s["sys"]
+        lines.extend([
+            f"[Files.scsi.{svc}]",
+            f"driver = d1, {sysf}, {svc}",
+            "",
+            f"[Config.{svc}]",
+            'value = "", Tag, REG_DWORD, 20',
+            "",
+        ])
+    return ("\r\n".join(lines) + "\r\n").encode("ascii")
+
+
 def main() -> int:
     args = sys.argv[1:]
-    target_os = "win98"
-    if len(args) >= 2 and args[0] == "--os":
-        target_os = args[1].lower()
-        args = args[2:]
-    if len(args) != 3 or target_os not in ("win98", "win2k", "winxp64"):
-        print("Usage: pack_payload.py [--os win98|win2k|winxp64] <dist_dir> <out_h> <out_c>", file=sys.stderr)
+    board_path = None
+    target_os = None
+    stage_dist = None
+    pos = []
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--board" and i + 1 < len(args):
+            board_path = args[i + 1]
+            i += 2
+        elif args[i] == "--os" and i + 1 < len(args):
+            target_os = args[i + 1].lower()
+            i += 2
+        elif args[i] == "--stage-dist" and i + 1 < len(args):
+            stage_dist = args[i + 1]
+            i += 2
+        else:
+            pos.append(args[i])
+            i += 1
+
+    if not board_path or target_os not in ("win98", "win2k", "winxp64", "nt4") or len(pos) != 3:
+        print(
+            "Usage: pack_payload.py --board <boards/x.json> --os win98|win2k|winxp64|nt4 "
+            "[--stage-dist <dist_dir>] <drv_stage_dir> <out_h> <out_c>",
+            file=sys.stderr,
+        )
         return 1
 
-    dist_dir, out_h, out_c = args[0], args[1], args[2]
-    manifest = PAYLOAD_MANIFEST_WIN2K if target_os in ("win2k", "winxp64") else PAYLOAD_MANIFEST
+    drv_stage_dir, out_h, out_c = pos
+    with open(board_path, "r", encoding="utf-8") as bf:
+        board = json.load(bf)
+
+    os_cfg = get_os_cfg(board, target_os)
+    win98_exe = board["os"]["win98"]["exe_name"]
+    win2k_exe = board["os"]["win2k"]["exe_name"]
+
     hdr_name = os.path.basename(out_h)
     guard = re.sub(r"[^A-Za-z0-9]", "_", hdr_name).upper()
     os.makedirs(os.path.dirname(os.path.abspath(out_h)), exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(out_c)), exist_ok=True)
 
+    if stage_dist:
+        os.makedirs(stage_dist, exist_ok=True)
+        for existing in os.listdir(stage_dist):
+            ext = os.path.splitext(existing)[1].lower()
+            p = os.path.join(stage_dist, existing)
+            if ext in STAGE_CLEAN_EXTS and os.path.isfile(p):
+                os.remove(p)
+
     payload_rows = []
     hwid_rows = []
     seen_hwids = set()
     total_bytes = 0
+    inf_count = 0
+    bin_count = 0
 
-    for rel_path, install_name, group_bit, dest_kind in manifest:
-        full_path = os.path.join(dist_dir, rel_path)
+    for entry in os_cfg["payload"]:
+        fname = entry[0]
+        group_bit = GROUP_MAP[entry[1]]
+        dest_kind = DEST_MAP[entry[2]]
+        is_boot = bool(entry[3]) if len(entry) >= 4 else False
+        flags = 1 if is_boot else 0
+
+        full_path = os.path.join(drv_stage_dir, fname)
         if not os.path.isfile(full_path):
             print(f"pack_payload.py error: missing {full_path}", file=sys.stderr)
             return 1
+
+        if stage_dist:
+            shutil.copy2(full_path, os.path.join(stage_dist, fname))
+
         with open(full_path, "rb") as f:
             raw = f.read()
         total_bytes += len(raw)
-        sym = c_ident(install_name)
-        payload_rows.append((sym, install_name, group_bit, dest_kind, raw))
+        sym = c_ident(fname)
+        payload_rows.append((sym, fname, group_bit, dest_kind, flags, raw))
 
-        if dest_kind == DEST_INF:
+        if dest_kind == DEST_MAP["INF"]:
+            inf_count += 1
             for hw in extract_inf_hwids(full_path):
                 if hw not in seen_hwids:
                     seen_hwids.add(hw)
-                    hwid_rows.append((hw, install_name, group_bit))
+                    hwid_rows.append((hw, fname, group_bit))
+        else:
+            bin_count += 1
+
+    if target_os == "nt4" and os_cfg.get("boot_services"):
+        oem_bytes = build_nt4_txtsetup_oem(board, os_cfg)
+        if stage_dist:
+            with open(os.path.join(stage_dist, "txtsetup.oem"), "wb") as f_oem:
+                f_oem.write(oem_bytes)
+        total_bytes += len(oem_bytes)
+        payload_rows.append((c_ident("txtsetup.oem"), "txtsetup.oem", GROUP_MAP["EMMC"], DEST_MAP["INF"], 1, oem_bytes))
+
+    group_labels = os_cfg["group_labels"]
+    if len(group_labels) != 7:
+        print(f"pack_payload.py error: expected 7 group_labels in {board_path}", file=sys.stderr)
+        return 1
 
     h_lines = [
         "/* Auto-generated by installer/pack_payload.py — do not edit manually. */",
         f"#ifndef {guard}",
         f"#define {guard}",
         "",
+        f"#define BOARD_ID             {c_str(board['id'])}",
+        f"#define BOARD_NAME           {c_str(board['name'])}",
+        f"#define BOARD_SOC            {c_str(board['soc'])}",
+        f"#define BOARD_EXE_NAME       {c_str(os_cfg['exe_name'])}",
+        f"#define BOARD_WIN98_EXE_NAME {c_str(win98_exe)}",
+        f"#define BOARD_WIN2K_EXE_NAME {c_str(win2k_exe)}",
+        f"#define BOARD_STAGE_DIR      {c_str(os_cfg['stage_dir'])}",
+        f"#define BOARD_CLASS_NAME     {c_str(os_cfg['class_name'])}",
+        f"#define BOARD_TITLE          {c_str(os_cfg['title'])}",
+        f"#define BOARD_SHORT_NAME     {c_str(os_cfg['short_name'])}",
+        f"#define BOARD_BANNER         {c_str(os_cfg['banner'])}",
+        f"#define BOARD_XHCI_LABEL     {c_str(os_cfg['xhci_label'])}",
+        f"#define BOARD_XHCI_HELP      {c_str(os_cfg['xhci_help'])}",
+        f"#define BOARD_INF_COUNT      {inf_count}u",
+        f"#define BOARD_BIN_COUNT      {bin_count}u",
+        f"#define BOARD_PACK_SUMMARY   {c_str(f'Contains {bin_count} driver binaries and {inf_count} INFs for ' + board['name'] + '.')}",
+        "",
+    ]
+
+    for idx, lbl in enumerate(group_labels):
+        h_lines.append(f"#define BOARD_GROUP_LABEL_{idx}  {c_str(lbl)}")
+    h_lines.append("")
+
+    if target_os == "win98":
+        h_lines.append(f"#define BOARD_INTRO          {c_str(os_cfg['intro'])}")
+        irq_mp = os_cfg.get("irq_miniport")
+        if irq_mp:
+            h_lines.append(f"#define BOARD_IRQ_MINIPORT_KEY  {c_str(irq_mp['key'])}")
+            h_lines.append(f"#define BOARD_IRQ_MINIPORT_FILE {c_str(irq_mp['file'])}")
+            h_lines.append(f"#define BOARD_IRQ_MINIPORT_NAME {c_str(irq_mp['name'])}")
+        bridge_hwids = os_cfg.get("pci_bridge_hwids", [])
+        h_lines.append(f"#define PCI_BRIDGE_HWID_COUNT {len(bridge_hwids)}u")
+        h_lines.append("extern const char * const g_PciBridgeHwids[PCI_BRIDGE_HWID_COUNT];")
+        h_lines.append("")
+    else:
+        boot_svcs = os_cfg.get("boot_services", [])
+        cddb = os_cfg.get("critical_db", [])
+        h_lines.extend([
+            f"#define BOARD_PREP_LABEL     {c_str(os_cfg['prep_label'])}",
+            f"#define BOARD_PREP_STATUS    {c_str(os_cfg['prep_status'])}",
+            f"#define BOARD_PREP_HELP      {c_str(os_cfg['prep_help'])}",
+            "",
+            "#define BOOT_SVC_KIND_SCSI_PNP   0u",
+            "#define BOOT_SVC_KIND_XHCI_BOOT  1u",
+            "#define BOOT_SVC_KIND_USBSTO_BOOT 2u",
+            "",
+            "typedef struct BOOT_SERVICE_ENTRY {",
+            "    const char  *service_name;",
+            "    const char  *sys_file;",
+            "    const char  *load_group;",
+            "    unsigned int kind;",
+            "} BOOT_SERVICE_ENTRY;",
+            "",
+            "typedef struct CRITICAL_DB_ENTRY {",
+            "    const char *cddb_key;",
+            "    const char *service_name;",
+            "    const char *class_guid;",
+            "} CRITICAL_DB_ENTRY;",
+            "",
+            f"#define BOOT_SVC_COUNT    {len(boot_svcs)}u",
+            f"#define CRITICAL_DB_COUNT {len(cddb)}u",
+            "extern const BOOT_SERVICE_ENTRY g_BootServices[BOOT_SVC_COUNT];",
+        ])
+        if cddb:
+            h_lines.append("extern const CRITICAL_DB_ENTRY  g_CriticalDbEntries[CRITICAL_DB_COUNT];")
+        h_lines.append("")
+
+    h_lines.extend([
         "#define GRP_CHIPSET   (1u << 0)",
         "#define GRP_EMMC      (1u << 1)",
         "#define GRP_USB       (1u << 2)",
@@ -226,10 +316,13 @@ def main() -> int:
         "#define DEST_IOSUBSYS    3u",
         "#define DEST_SYSTEM      4u",
         "",
+        "#define PAYLOAD_FLAG_BOOT_STORAGE (1u << 0)",
+        "",
         "typedef struct PAYLOAD_ENTRY {",
         "    const char          *name;",
         "    unsigned int         group_mask;",
         "    unsigned int         dest_kind;",
+        "    unsigned int         flags;",
         "    unsigned int         size;",
         "    const unsigned char *data;",
         "} PAYLOAD_ENTRY;",
@@ -249,7 +342,7 @@ def main() -> int:
         "",
         f"#endif /* {guard} */",
         "",
-    ]
+    ])
 
     with open(out_h, "w", encoding="utf-8") as fh:
         fh.write("\n".join(h_lines))
@@ -259,7 +352,7 @@ def main() -> int:
         f'#include "{hdr_name}"',
         "",
     ]
-    for sym, install_name, _, _, raw in payload_rows:
+    for sym, _, _, _, _, raw in payload_rows:
         c_lines.append(f"static const unsigned char {sym}[{len(raw)}] = {{")
         for off in range(0, len(raw), 16):
             chunk = raw[off : off + 16]
@@ -268,9 +361,9 @@ def main() -> int:
         c_lines.append("")
 
     c_lines.append("const PAYLOAD_ENTRY g_PayloadEntries[PAYLOAD_COUNT] = {")
-    for sym, install_name, group_bit, dest_kind, raw in payload_rows:
+    for sym, fname, group_bit, dest_kind, flags, raw in payload_rows:
         c_lines.append(
-            f"    {{ {c_str(install_name)}, 0x{group_bit:02x}u, {dest_kind}u, {len(raw)}u, {sym} }},"
+            f"    {{ {c_str(fname)}, 0x{group_bit:02x}u, {dest_kind}u, 0x{flags:02x}u, {len(raw)}u, {sym} }},"
         )
     c_lines.append("};")
     c_lines.append("")
@@ -281,10 +374,37 @@ def main() -> int:
     c_lines.append("};")
     c_lines.append("")
 
+    if target_os == "win98":
+        bridge_hwids = os_cfg.get("pci_bridge_hwids", [])
+        c_lines.append("const char * const g_PciBridgeHwids[PCI_BRIDGE_HWID_COUNT] = {")
+        for bh in bridge_hwids:
+            c_lines.append(f"    {c_str(bh)},")
+        c_lines.append("};")
+        c_lines.append("")
+    else:
+        c_lines.append("const BOOT_SERVICE_ENTRY g_BootServices[BOOT_SVC_COUNT] = {")
+        for svc in os_cfg.get("boot_services", []):
+            kind_val = BOOT_KIND_MAP[svc["kind"]]
+            c_lines.append(
+                f"    {{ {c_str(svc['service'])}, {c_str(svc['sys'])}, {c_str(svc['group'])}, {kind_val}u }},"
+            )
+        c_lines.append("};")
+        c_lines.append("")
+
+        if os_cfg.get("critical_db"):
+            c_lines.append("const CRITICAL_DB_ENTRY g_CriticalDbEntries[CRITICAL_DB_COUNT] = {")
+            for key, svc_name, guid in os_cfg.get("critical_db", []):
+                c_lines.append(f"    {{ {c_str(key)}, {c_str(svc_name)}, {c_str(guid)} }},")
+            c_lines.append("};")
+            c_lines.append("")
+
     with open(out_c, "w", encoding="utf-8") as fc:
         fc.write("\n".join(c_lines))
 
-    print(f"pack_payload ({target_os}): packed {len(payload_rows)} files ({total_bytes} B), {len(hwid_rows)} HWIDs")
+    print(
+        f"pack_payload ({board['id']}/{target_os}): packed {len(payload_rows)} files "
+        f"({total_bytes} B), {len(hwid_rows)} HWIDs"
+    )
     return 0
 
 

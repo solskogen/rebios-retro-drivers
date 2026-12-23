@@ -1,15 +1,15 @@
-; x2l_acpi.inf - Windows 98 / 98SE ACPI Platform Devices INF for Radxa X2L
-; Only relevant if Windows 98 was installed in ACPI mode.
+; rebios_acpi2k.inf - Windows 2000 SP4 / XP / XP x64 ACPI Platform Stubs INF (GLK / ADL-N)
+; The 16550 UART (PNP0501) is handled natively by Windows 2000/XP inbox msports.inf.
 
 [Version]
-Signature="$CHICAGO$"
+Signature="$WINDOWS NT$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,1.0.0.0
+DriverVer=12/22/2026,5.1.0.4
 
 [Manufacturer]
-%Mfg%=AcpiDevices
+%Mfg%=AcpiDevices,NTx86.5.1
 
 [AcpiDevices]
 %ACPI\INT33A1.DeviceDesc%=NO_DRV,ACPI\INT33A1
@@ -17,6 +17,7 @@ DriverVer=12/20/2026,1.0.0.0
 %ACPI\INT3400.DeviceDesc%=NO_DRV,ACPI\INT3400
 %ACPI\INT3403.DeviceDesc%=NO_DRV,ACPI\INT3403
 %ACPI\INT33D5.DeviceDesc%=NO_DRV,ACPI\INT33D5
+%ACPI\INTC1099.DeviceDesc%=NO_DRV,ACPI\INTC1099
 %ACPI\PNP0103.DeviceDesc%=NO_DRV,ACPI\PNP0103
 %ACPI\PNP0C0C.DeviceDesc%=NO_DRV,ACPI\PNP0C0C
 %ACPI\PNP0C0E.DeviceDesc%=NO_DRV,ACPI\PNP0C0E
@@ -24,22 +25,36 @@ DriverVer=12/20/2026,1.0.0.0
 %ACPI\ACPI000C.DeviceDesc%=NO_DRV,ACPI\ACPI000C
 %ACPI\ACPI000E.DeviceDesc%=NO_DRV,ACPI\ACPI000E
 
-[NO_DRV]
-AddReg=NO_DRV.AddReg
+; Windows XP / XP x64 inbox machine.inf handles PNP0C0C/PNP0C0E, but inbox cpu.inf
+; does NOT match ACPI 4.0 ACPI\ACPI0007 processor objects, so keep ACPI0007 here.
+[AcpiDevices.NTx86.5.1]
+%ACPI\INT33A1.DeviceDesc%=NO_DRV,ACPI\INT33A1
+%ACPI\INT340E.DeviceDesc%=NO_DRV,ACPI\INT340E
+%ACPI\INT3400.DeviceDesc%=NO_DRV,ACPI\INT3400
+%ACPI\INT3403.DeviceDesc%=NO_DRV,ACPI\INT3403
+%ACPI\INT33D5.DeviceDesc%=NO_DRV,ACPI\INT33D5
+%ACPI\INTC1099.DeviceDesc%=NO_DRV,ACPI\INTC1099
+%ACPI\PNP0103.DeviceDesc%=NO_DRV,ACPI\PNP0103
+%ACPI\ACPI0007.DeviceDesc%=NO_DRV,ACPI\ACPI0007
+%ACPI\ACPI000C.DeviceDesc%=NO_DRV,ACPI\ACPI000C
+%ACPI\ACPI000E.DeviceDesc%=NO_DRV,ACPI\ACPI000E
 
-[NO_DRV.AddReg]
-HKR,,DevLoader,,*CONFIGMG
+[NO_DRV]
+
+[NO_DRV.Services]
+AddService=,2
 
 [ControlFlags]
 ExcludeFromSelect=*
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (ACPI)"
+Mfg="ReBIOS Retro Drivers (ACPI)"
 ACPI\INT33A1.DeviceDesc="Intel Power Engine Plug-in (PEP)"
 ACPI\INT340E.DeviceDesc="Intel Motherboard Thermal Resources"
 ACPI\INT3400.DeviceDesc="Intel Dynamic Platform and Thermal Framework Manager"
 ACPI\INT3403.DeviceDesc="Intel DPTF Generic Participant"
 ACPI\INT33D5.DeviceDesc="Intel HID Event Filter"
+ACPI\INTC1099.DeviceDesc="Intel Innovation Platform Framework Participant"
 ACPI\PNP0103.DeviceDesc="High Precision Event Timer (HPET)"
 ACPI\PNP0C0C.DeviceDesc="ACPI Power Button"
 ACPI\PNP0C0E.DeviceDesc="ACPI Sleep Button"

@@ -1,11 +1,11 @@
-; i801smb2k.inf - Windows 2000 SP4 WDM Driver for Intel Gemini Lake SMBus (i801)
+; i801smb2k.inf - Windows 2000 SP4 / XP / XP x64 WDM Driver for Intel PCH SMBus (i801, GLK / ADL-N)
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -22,6 +22,7 @@ i801sm2k.sys=1
 
 [IntelSmb]
 %PCI\VEN_8086&DEV_31D4.DeviceDesc%=Smb.Install,PCI\VEN_8086&DEV_31D4
+%PCI\VEN_8086&DEV_54A3.DeviceDesc%=Smb.Install,PCI\VEN_8086&DEV_54A3
 
 [Smb.Install]
 CopyFiles=Smb.CopyFiles
@@ -39,6 +40,7 @@ ErrorControl=1
 ServiceBinary=%12%\i801sm2k.sys
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Intel i801 SMBus)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Intel i801 SMBus)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
 PCI\VEN_8086&DEV_31D4.DeviceDesc="Intel Gemini Lake SMBus Controller (i801)"
+PCI\VEN_8086&DEV_54A3.DeviceDesc="Intel Alder Lake-N PCH SMBus Controller (i801)"

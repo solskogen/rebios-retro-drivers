@@ -109,7 +109,7 @@ $(IGFX_BUILD)/igfx98_drv.lnk: $(IGFX_SRC)/rules.mk | $(IGFX_BUILD)/dirs.stamp
 		'library $(IGFX_BUILD)/dibeng.lib' \
 		'library clibs.lib' \
 		'option modname=DISPLAY' \
-		"option description 'DISPLAY : 100, 96, 96 : Intel Gemini Lake UHD 600 VBE/GOP Win98 Display Driver.'" \
+		"option description 'DISPLAY : 100, 96, 96 : Intel Integrated Graphics VBE/GOP Win98 Display Driver.'" \
 		'option oneautodata' \
 		'segment type data preload fixed' \
 		"segment '_TEXT'  preload shared" \

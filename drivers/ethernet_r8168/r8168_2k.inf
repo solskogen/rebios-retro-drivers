@@ -1,12 +1,12 @@
-; r8168_2k.inf - Windows 2000 SP4 NDIS 5.0 Miniport Driver for Realtek RTL8168h
-; Hardware: PCI\VEN_10EC&DEV_8168 (Radxa X2L onboard GbE)
+; r8168_2k.inf - Windows 2000 SP4 / XP / XP x64 NDIS 5.0 Miniport Driver for Realtek RTL8168h
+; Hardware: PCI\VEN_10EC&DEV_8168 (onboard GbE)
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=Net
 ClassGUID={4D36E972-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -50,6 +50,6 @@ ServiceBinary=%12%\r8168_2k.sys
 LoadOrderGroup=NDIS
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Realtek RTL8168h)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
-RTL8168.DeviceDesc="Realtek PCIe GbE Family Controller (RTL8168h, Win2k)"
+Mfg="ReBIOS Retro Drivers (Realtek RTL8168h)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
+RTL8168.DeviceDesc="Realtek PCIe GbE Family Controller (RTL8168h, Win2k/XP)"

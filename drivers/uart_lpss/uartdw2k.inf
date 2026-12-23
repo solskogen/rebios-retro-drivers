@@ -5,7 +5,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -42,8 +42,8 @@ ErrorControl=1
 ServiceBinary=%12%\uartdw2k.sys
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Intel LPSS UART)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Intel LPSS UART)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
 PCI\VEN_8086&DEV_31BC.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 0"
 PCI\VEN_8086&DEV_31BE.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 1"
 PCI\VEN_8086&DEV_31C0.DeviceDesc="Intel Gemini Lake LPSS Serial IO UART Controller 2"

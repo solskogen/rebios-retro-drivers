@@ -358,7 +358,7 @@ static NTSTATUS NTAPI SpiAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     NTSTATUS status;
     ULONG idx = (ULONG)(InterlockedIncrement((PLONG)&g_SpiInstance) - 1);
 
-    SpiFormatIndexedName(devBuf, L"\\Device\\X2LSPI", idx);
+    SpiFormatIndexedName(devBuf, L"\\Device\\LPSSSPI", idx);
     RtlInitUnicodeString(&devName, devBuf);
     status = IoCreateDevice(DriverObject, sizeof(SPIPXA_DEV_EXT), &devName,
                             FILE_DEVICE_UNKNOWN, 0, FALSE, &fdo);
@@ -369,7 +369,7 @@ static NTSTATUS NTAPI SpiAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     ext->Self = fdo;
     ext->Pdo = Pdo;
     ext->Instance = idx;
-    SpiFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\X2LSPI", idx);
+    SpiFormatIndexedName(ext->SymLinkBuf, L"\\DosDevices\\LPSSSPI", idx);
     RtlInitUnicodeString(&ext->SymLink, ext->SymLinkBuf);
     ext->IoCount = 1;
     KeInitializeEvent(&ext->RemoveEvent, NotificationEvent, FALSE);

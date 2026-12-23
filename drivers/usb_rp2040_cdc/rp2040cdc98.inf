@@ -1,11 +1,11 @@
-; rp2040cdc98.inf - Windows 98 / 98SE USB CDC-ACM Virtual COM Driver for Radxa X2L RP2040
+; rp2040cdc98.inf - Windows 98 / 98SE USB CDC-ACM Virtual COM Driver for Onboard RP2040
 
 [Version]
 Signature="$CHICAGO$"
 Class=Ports
 ClassGUID={4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/14/2026,1.0.0.0
+DriverVer=12/22/2026,1.1.0.0
 
 [DestinationDirs]
 Cdc.CopyFiles=10,system32\drivers
@@ -36,7 +36,7 @@ HKR,,NTMPDriver,,rpcdc98.sys
 HKR,,PortName,,COM5
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (RP2040)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
-USB\VID_2E8A&PID_0005.DeviceDesc="Radxa X2L Onboard RP2040 MicroPython CDC-ACM Serial (COM5)"
-USB\VID_2E8A&PID_000A.DeviceDesc="Radxa X2L Onboard RP2040 Pico SDK CDC-ACM Serial (COM5)"
+Mfg="ReBIOS Retro Drivers (RP2040)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
+USB\VID_2E8A&PID_0005.DeviceDesc="Onboard RP2040 MicroPython CDC-ACM Serial (COM5)"
+USB\VID_2E8A&PID_000A.DeviceDesc="Onboard RP2040 Pico SDK CDC-ACM Serial (COM5)"

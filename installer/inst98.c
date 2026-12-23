@@ -1,6 +1,6 @@
 /*
- * x2l98.c - Self-Contained Windows 98 / 98SE Driver Pack Installer
- *           for Radxa X2L (Intel Celeron J4125 / Gemini Lake)
+ * inst98.c - Unified Self-Contained Windows 98 / 98SE Driver Pack Installer
+ *            for ReBIOS Retro Drivers (board metadata generated from boards/<board>.json)
  *
  * Toolchain: i686-w64-mingw32-gcc -nostdlib (freestanding Win32 GUI/CLI app).
  * Target OS: Windows 95 / 98 / 98SE (strict Win98 KERNEL32/USER32/GDI32/ADVAPI32
@@ -50,13 +50,13 @@
 #define NUM_GROUPS      7
 
 static const char * const g_GroupLabels[NUM_GROUPS] = {
-    "Chipset / Win98 PCI IRQ Steering miniport / UART / ACPI stubs",
-    "Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvme98 / ahci98 / emmc98)",
-    "Intel xHCI USB 3.0 + USB Mass Storage (xhci98 / usbsto98 / usbmsc98)",
-    "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda98.sys)",
-    "Intel UHD 600 VBE/GOP + DirectDraw 2D HAL (igfx98.drv / igfx98.vxd / vmhal9x.dll)",
-    "Networking: Realtek RTL8111H / RTL8168h PCIe GbE (r8168_98.sys)",
-    "Platform buses, HWP && RP2040 (I2C, UART, SPI, SMBus, TXE, HWP, GPIO)"
+    BOARD_GROUP_LABEL_0,
+    BOARD_GROUP_LABEL_1,
+    BOARD_GROUP_LABEL_2,
+    BOARD_GROUP_LABEL_3,
+    BOARD_GROUP_LABEL_4,
+    BOARD_GROUP_LABEL_5,
+    BOARD_GROUP_LABEL_6
 };
 
 /* Global static buffers (keep stack frames tiny to avoid __chkstk) */
@@ -995,14 +995,18 @@ static BOOL IsOtherInfReferenced(const char *shortName) {
     return found;
 }
 
-static void RemoveStaleOtherInfs(UINT groupMask) {
+static BOOL IsOurInfProvider(const char *prov) {
+    return (s_contains_ci(prov, "ReBIOS Retro") ||
+            s_contains_ci(prov, "Radxa X2L") ||
+            s_contains_ci(prov, "LattePanda Iota")) ? TRUE : FALSE;
+}
+
+static void RemoveStaleOtherInfsPattern(const char *infOtherDir, const char *globName, UINT groupMask) {
     WIN32_FIND_DATAA fd;
     HANDLE hFind;
     char pattern[MAX_PATH];
-    char infOtherDir[MAX_PATH];
 
-    s_join_path(infOtherDir, sizeof(infOtherDir), g_WinDir, "INF\\OTHER");
-    s_join_path(pattern, sizeof(pattern), infOtherDir, "Radxa X2L*.inf");
+    s_join_path(pattern, sizeof(pattern), infOtherDir, globName);
 
     hFind = FindFirstFileA(pattern, &fd);
     if (hFind == INVALID_HANDLE_VALUE) {
@@ -1032,6 +1036,21 @@ static void RemoveStaleOtherInfs(UINT groupMask) {
         }
     } while (FindNextFileA(hFind, &fd));
     FindClose(hFind);
+}
+
+static void RemoveStaleOtherInfs(UINT groupMask) {
+    static const char * const kPatterns[] = {
+        "ReBIOS Retro*.inf",
+        "Radxa X2L*.inf",
+        "LattePanda Iota*.inf"
+    };
+    char infOtherDir[MAX_PATH];
+    UINT i;
+
+    s_join_path(infOtherDir, sizeof(infOtherDir), g_WinDir, "INF\\OTHER");
+    for (i = 0; i < (sizeof(kPatterns) / sizeof(kPatterns[0])); i++) {
+        RemoveStaleOtherInfsPattern(infOtherDir, kPatterns[i], groupMask);
+    }
 }
 
 static void DeleteIfExists(const char *path, const char *label) {
@@ -1113,7 +1132,7 @@ static BOOL IsBoundToExpectedInf(const char *driverVal, const char *expectedInf)
     cb = sizeof(prov) - 1;
     rc = RegQueryValueExA(hClass, "ProviderName", NULL, &type, (LPBYTE)prov, &cb);
     RegCloseKey(hClass);
-    return (rc == ERROR_SUCCESS && type == REG_SZ && s_contains_ci(prov, "Radxa X2L")) ? TRUE : FALSE;
+    return (rc == ERROR_SUCCESS && type == REG_SZ && IsOurInfProvider(prov)) ? TRUE : FALSE;
 }
 
 static void ScanBusAndMarkReinstall(
@@ -1329,7 +1348,7 @@ static BOOL RunExtractOnly(const char *targetDir, UINT groupMask) {
 
     if (groupMask == 0) {
         if (!g_bSilent) {
-            MessageBoxA(g_hMainWnd, "Please select at least one driver group.", "Radxa X2L Win98 Installer", MB_ICONWARNING | MB_OK);
+            MessageBoxA(g_hMainWnd, "Please select at least one driver group.", BOARD_SHORT_NAME, MB_ICONWARNING | MB_OK);
         }
         return FALSE;
     }
@@ -1466,11 +1485,14 @@ static void RepairInstalledPciBridge(BOOL *pRebootRequired) {
         memset(g_DrvVal, 0, sizeof(g_DrvVal));
         cb = sizeof(g_DrvVal) - 1;
         if (RegQueryValueExA(hSub, "MatchingDeviceId", NULL, &type, (LPBYTE)g_DrvVal, &cb) == ERROR_SUCCESS &&
-            type == REG_SZ &&
-            (s_contains_ci(g_DrvVal, "VEN_8086&DEV_31D8") ||
-             s_contains_ci(g_DrvVal, "VEN_8086&DEV_31D6") ||
-             s_contains_ci(g_DrvVal, "VEN_8086&DEV_31D7"))) {
-            matched = TRUE;
+            type == REG_SZ) {
+            UINT bi;
+            for (bi = 0; bi < PCI_BRIDGE_HWID_COUNT; bi++) {
+                if (s_contains_ci(g_DrvVal, g_PciBridgeHwids[bi])) {
+                    matched = TRUE;
+                    break;
+                }
+            }
         }
 
         if (!matched) {
@@ -1481,7 +1503,7 @@ static void RepairInstalledPciBridge(BOOL *pRebootRequired) {
                 type == REG_SZ && lstrcmpiA(g_DrvVal, "PCI_BRIDGE_DRV") == 0) {
                 cb = sizeof(g_InfPathVal) - 1;
                 if (RegQueryValueExA(hSub, "ProviderName", NULL, &type, (LPBYTE)g_InfPathVal, &cb) == ERROR_SUCCESS &&
-                    type == REG_SZ && s_contains_ci(g_InfPathVal, "Radxa X2L")) {
+                    type == REG_SZ && IsOurInfProvider(g_InfPathVal)) {
                     matched = TRUE;
                 }
             }
@@ -1600,15 +1622,16 @@ static void RepairInstalledR8168Net(BOOL *pRebootRequired) {
     RegCloseKey(hNet);
 }
 
+#ifdef BOARD_IRQ_MINIPORT_KEY
 static void RegisterPciIrqMiniport(BOOL *pRebootRequired) {
     HKEY hKey = NULL;
     DWORD disp = 0;
     static const char kMiniportKey[] =
-        "System\\CurrentControlSet\\Services\\VxD\\PCI\\IRQMiniports\\31F08086";
+        "System\\CurrentControlSet\\Services\\VxD\\PCI\\IRQMiniports\\" BOARD_IRQ_MINIPORT_KEY;
     static const char kPciKey[] =
         "System\\CurrentControlSet\\Services\\VxD\\PCI";
-    static const char kPath[] = "X2LIRQ98.PCI";
-    static const char kName[] = "Radxa X2L / ReBIOS Fixed PCI IRQ Router";
+    static const char kPath[] = BOARD_IRQ_MINIPORT_FILE;
+    static const char kName[] = BOARD_IRQ_MINIPORT_NAME;
     static const BYTE kInst[4] = { 0, 0, 0, 0 };
 
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kMiniportKey, 0, NULL, 0,
@@ -1642,12 +1665,12 @@ static void RegisterPciIrqMiniport(BOOL *pRebootRequired) {
 
         if (changed) {
             *pRebootRequired = TRUE;
-            LogLine("  [REG]    VxD\\PCI\\IRQMiniports\\31F08086 -> X2LIRQ98.PCI (PCI IRQ Steering enabled)");
+            LogLine("  [REG]    VxD\\PCI\\IRQMiniports\\" BOARD_IRQ_MINIPORT_KEY " -> " BOARD_IRQ_MINIPORT_FILE " (PCI IRQ Steering enabled)");
         } else {
-            LogLine("  [OK]     VxD\\PCI\\IRQMiniports\\31F08086 -> X2LIRQ98.PCI");
+            LogLine("  [OK]     VxD\\PCI\\IRQMiniports\\" BOARD_IRQ_MINIPORT_KEY " -> " BOARD_IRQ_MINIPORT_FILE);
         }
     } else {
-        LogLine("  [WARN]   Failed registering VxD\\PCI\\IRQMiniports\\31F08086");
+        LogLine("  [WARN]   Failed registering VxD\\PCI\\IRQMiniports\\" BOARD_IRQ_MINIPORT_KEY);
     }
 
     /* Ensure PCI.VXD IRQ Steering (bit 1 = 0x02) is enabled and MS $PIR table
@@ -1670,6 +1693,7 @@ static void RegisterPciIrqMiniport(BOOL *pRebootRequired) {
         RegCloseKey(hKey);
     }
 }
+#endif
 
 static void EnsureSystemIniRamSetting(
     const char *section, const char *key, const char *val, const char *desc, BOOL *pRebootRequired)
@@ -1730,7 +1754,7 @@ static BOOL RunInstall(UINT groupMask) {
 
     if (groupMask == 0) {
         if (!g_bSilent) {
-            MessageBoxA(g_hMainWnd, "Please select at least one driver group.", "Radxa X2L Win98 Installer", MB_ICONWARNING | MB_OK);
+            MessageBoxA(g_hMainWnd, "Please select at least one driver group.", BOARD_SHORT_NAME, MB_ICONWARNING | MB_OK);
         }
         return FALSE;
     }
@@ -1745,7 +1769,7 @@ static BOOL RunInstall(UINT groupMask) {
         s_copy(g_WinDir, sizeof(g_WinDir), "C:\\WINDOWS");
     }
 
-    s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, "X2L98");
+    s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, BOARD_STAGE_DIR);
     s_join_path(g_SysDir, sizeof(g_SysDir), g_WinDir, "SYSTEM");
     s_join_path(g_SysDriversDir, sizeof(g_SysDriversDir), g_WinDir, "SYSTEM32\\DRIVERS");
     s_join_path(g_IoSubsysDir, sizeof(g_IoSubsysDir), g_WinDir, "SYSTEM\\IOSUBSYS");
@@ -1764,7 +1788,7 @@ static BOOL RunInstall(UINT groupMask) {
     g_LogBuf[0] = '\0';
     if (g_hEditLog) SetWindowTextA(g_hEditLog, "");
 
-    LogLine("=== Radxa X2L Win98 / 98SE Driver Pack Installer ===");
+    LogLine(BOARD_BANNER);
     LogKV("Windows directory : ", g_WinDir);
     LogKV("Staging directory : ", g_StageDir);
     if (groupMask & GRP_USB) {
@@ -1885,7 +1909,9 @@ static BOOL RunInstall(UINT groupMask) {
     ScanBusAndMarkReinstall("ACPI", groupMask, &matchedCount, &markedCount, &rebootRequired);
     if (groupMask & GRP_CHIPSET) {
         RepairInstalledPciBridge(&rebootRequired);
+#ifdef BOARD_IRQ_MINIPORT_KEY
         RegisterPciIrqMiniport(&rebootRequired);
+#endif
     }
     if (groupMask & GRP_USB) {
         UpdateInstalledXhciTakeover(g_bXhciTakeover, &rebootRequired);
@@ -1935,7 +1961,7 @@ static BOOL RunInstall(UINT groupMask) {
         if (MessageBoxA(
                 g_hMainWnd,
                 "Driver installation is complete.\n\nRestart Windows now to finish activating all drivers?",
-                "Radxa X2L Win98 Driver Installer",
+                BOARD_SHORT_NAME,
                 MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
             ExitWindowsEx(EWX_REBOOT, 0);
         }
@@ -1968,8 +1994,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
         hCtl = CreateWindowExA(
             0, "STATIC",
-            "Installs all Windows 98 / 98SE drivers for Radxa X2L (Intel J4125) to %WINDIR%\\X2L98 and "
-            "configures Windows 98 Plug && Play.",
+            BOARD_INTRO,
             WS_CHILD | WS_VISIBLE | SS_LEFT,
             12, y, 508, 30, hWnd, NULL, NULL, NULL);
         SendMessageA(hCtl, WM_SETFONT, (WPARAM)hFont, FALSE);
@@ -1991,7 +2016,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             if (i == 2) {
                 hCtl = CreateWindowExA(
                     0, "BUTTON",
-                    "Enable xHCI full USB 3.2 takeover (internal eMMC boot only, NOT USB)",
+                    BOARD_XHCI_LABEL,
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                     32, y, 484, 18, hWnd, (HMENU)(UINT_PTR)ID_CHK_XHCI_TAKEOVER, NULL, NULL);
                 SendMessageA(hCtl, WM_SETFONT, (WPARAM)hFont, FALSE);
@@ -2043,8 +2068,8 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
         SetFocus(hBtnInstall);
 
-        LogLine("Radxa X2L Windows 98 / 98SE Driver Pack Ready.");
-        LogLine("Contains 20 driver binaries and 20 INFs for Radxa X2L.");
+        LogLine(BOARD_NAME " Windows 98 / 98SE Driver Pack Ready.");
+        LogLine(BOARD_PACK_SUMMARY);
         return 0;
     }
 
@@ -2084,7 +2109,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             if (GetWindowsDirectoryA(g_WinDir, sizeof(g_WinDir)) == 0) {
                 s_copy(g_WinDir, sizeof(g_WinDir), "C:\\WINDOWS");
             }
-            s_join_path(extDir, sizeof(extDir), g_WinDir, "X2L98");
+            s_join_path(extDir, sizeof(extDir), g_WinDir, BOARD_STAGE_DIR);
             RunExtractOnly(extDir, ReadGroupCheckboxes(hWnd));
             return 0;
         }
@@ -2177,18 +2202,18 @@ static int ParseCommandLineFlags(const char *cmdLine) {
                    MatchSwitch(tok, "/H") || MatchSwitch(tok, "-H")) {
             MessageBoxA(
                 NULL,
-                "Radxa X2L Win98 / 98SE Driver Pack Installer\n\n"
-                "Usage: x2l98.exe [options]\n\n"
+                BOARD_TITLE "\n\n"
+                "Usage: " BOARD_EXE_NAME " [options]\n\n"
                 "  (no args)         Open interactive GUI installer\n"
-                "  /S, /SILENT       Unattended install (writes %WINDIR%\\X2L98\\INSTALL.LOG)\n"
+                "  /S, /SILENT       Unattended install (writes %WINDIR%\\" BOARD_STAGE_DIR "\\INSTALL.LOG)\n"
                 "  /NOREBOOT         Suppress restart prompt after install\n"
                 "  /NOIGFX           Skip igfx98 display driver\n"
-                "  /XHCITAKEOVER     Enable xHCI full USB 3.0 takeover (internal NVMe/eMMC boot only)\n"
+                "  /XHCITAKEOVER     " BOARD_XHCI_HELP "\n"
                 "  /NORAMLIMIT       Skip writing SYSTEM.INI MaxPhysPage/MaxFileCache limits\n"
                 "  /REINSTALL        Re-queue already bound devices (never storage/chipset)\n"
                 "  /EXTRACT:<dir>    Extract all driver/INF files to <dir> only\n"
                 "  /?, /H            Show this help message",
-                "x2l98.exe",
+                BOARD_EXE_NAME,
                 MB_OK | MB_ICONINFORMATION);
             return 1;
         } else if (StartsWithSwitchCI(tok, "/EXTRACT:", &rest) ||
@@ -2233,7 +2258,7 @@ void __stdcall WinMainCRTStartup(void) {
     wc.hIcon         = LoadIconA(NULL, IDI_APPLICATION);
     wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = "RadxaX2LWin98Setup";
+    wc.lpszClassName = BOARD_CLASS_NAME;
 
     if (!RegisterClassA(&wc)) {
         ExitProcess(1);
@@ -2245,7 +2270,7 @@ void __stdcall WinMainCRTStartup(void) {
     g_hMainWnd = CreateWindowExA(
         WS_EX_DLGMODALFRAME,
         wc.lpszClassName,
-        "Radxa X2L Windows 98 / 98SE Driver Pack Installer",
+        BOARD_TITLE,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         (scrW > winW) ? (scrW - winW) / 2 : 0,
         (scrH > winH) ? (scrH - winH) / 2 : 0,

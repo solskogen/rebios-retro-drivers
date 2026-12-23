@@ -283,7 +283,7 @@ static ULONG NTAPI HwFindAdapter(
             USHORT did = pciHdr[1];
             USHORT pciCmd = pciHdr[2];
             USHORT want = (USHORT)((pciCmd | 0x0006u) & (USHORT)~0x0400u);
-            if (vid == 0x8086u && did != 0x31CCu && did != 0x31CAu) {
+            if (vid == 0x8086u && did != 0x31CCu && did != 0x31CAu && did != 0x54C4u) {
                 return SP_RETURN_NOT_FOUND;
             }
             if (vid == 0x8086u && did == 0x31CAu) {
@@ -842,7 +842,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     return TRUE;
 }
 
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
 static SCSI_ADAPTER_CONTROL_STATUS NTAPI EmmcAdapterControl(
     PVOID HwDeviceExtension,
     SCSI_ADAPTER_CONTROL_TYPE ControlType,
@@ -898,12 +898,13 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     UCHAR ven[5] = "8086";
     UCHAR devEmmc[5] = "31CC";
     UCHAR devSd[5] = "31CA";
-    ULONG i, rc1, rc2;
+    UCHAR devAdln[5] = "54C4";
+    ULONG i, rc1, rc2, rc3;
     PUCHAR p = (PUCHAR)&hwInit;
 
     for (i = 0u; i < sizeof(hwInit); i++) p[i] = 0;
 
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
     hwInit.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
     hwInit.HwAdapterControl = EmmcAdapterControl;
 #else
@@ -929,5 +930,7 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     rc1 = ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, NULL);
     hwInit.DeviceId = devSd;
     rc2 = ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, NULL);
-    return (rc1 == 0u || rc2 == 0u) ? 0u : rc1;
+    hwInit.DeviceId = devAdln;
+    rc3 = ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, NULL);
+    return (rc1 == 0u || rc2 == 0u || rc3 == 0u) ? 0u : rc1;
 }

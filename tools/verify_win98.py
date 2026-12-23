@@ -19,6 +19,7 @@ Verifies:
 """
 
 import glob
+import json
 import os
 import re
 import struct
@@ -827,9 +828,11 @@ def is_valid_dos_83(filename: str) -> bool:
     return bool(DOS_83_PART_RE.match(stem) and DOS_83_PART_RE.match(ext))
 
 
-def verify_infs(dist_dir):
+def verify_infs(dist_dir, required_hwids=None):
     """Check every INF (recursively) references files present in its own directory;
     HWID coverage is computed from the top-level (default install) INFs only."""
+    if required_hwids is None:
+        required_hwids = REQUIRED_HWIDS
     errors = []
     top_infs = sorted(glob.glob(os.path.join(dist_dir, "*.inf")))
     all_infs = sorted(glob.glob(os.path.join(dist_dir, "**", "*.inf"), recursive=True))
@@ -919,7 +922,7 @@ def verify_infs(dist_dir):
         if len(infs) > 1:
             errors.append(f"Duplicate HWID claim for {hu} across default INFs: {sorted(infs)}")
 
-    for hwid in REQUIRED_HWIDS:
+    for hwid in required_hwids:
         if hwid.upper() not in top_hwids:
             errors.append(f"Hardware ID NOT covered by any default INF: {hwid}")
 
@@ -930,20 +933,36 @@ def verify_infs(dist_dir):
     if not errors:
         print(
             f"  [PASS INFs] {len(all_infs)} INF files validated ({len(top_infs)} default); "
-            f"{len(REQUIRED_HWIDS)} custom HWIDs + {len(INBOX_COVERED_HWIDS)} inbox-HID HWIDs covered"
+            f"{len(required_hwids)} custom HWIDs + {len(INBOX_COVERED_HWIDS)} inbox-HID HWIDs covered"
         )
     return errors
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: verify_win98.py <dist_dir>", file=sys.stderr)
+    args = sys.argv[1:]
+    board_path = None
+    if len(args) >= 2 and args[0] == "--board":
+        board_path = args[1]
+        args = args[2:]
+    if len(args) != 1:
+        print("Usage: verify_win98.py [--board <boards/x.json>] <dist_dir>", file=sys.stderr)
         return 1
 
-    dist_dir = sys.argv[1]
+    dist_dir = args[0]
+    required_hwids = REQUIRED_HWIDS
+    expected_exe = None
+    board_label = ""
+    if board_path:
+        with open(board_path, "r", encoding="utf-8") as bf:
+            board = json.load(bf)
+        os_cfg = board["os"]["win98"]
+        required_hwids = os_cfg["required_hwids"]
+        expected_exe = os_cfg["exe_name"]
+        board_label = f" [{board['name']}]"
+
     all_errors = []
 
-    print("=== Verifying Windows 98 / 98SE Driver Pack ===")
+    print(f"=== Verifying Windows 98 / 98SE Driver Pack{board_label} ===")
     pe_paths = sorted(
         glob.glob(os.path.join(dist_dir, "**", "*.sys"), recursive=True)
         + glob.glob(os.path.join(dist_dir, "**", "*.mpd"), recursive=True)
@@ -994,7 +1013,10 @@ def main():
         for e in errs:
             all_errors.append(f"{os.path.basename(path)}: {e}")
 
-    all_errors.extend(verify_infs(dist_dir))
+    if expected_exe and not os.path.isfile(os.path.join(dist_dir, expected_exe)):
+        all_errors.append(f"Missing expected installer: {os.path.join(dist_dir, expected_exe)}")
+
+    all_errors.extend(verify_infs(dist_dir, required_hwids))
 
     if all_errors:
         print("\nVERIFICATION FAILED:")

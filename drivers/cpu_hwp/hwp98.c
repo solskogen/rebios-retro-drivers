@@ -6,7 +6,7 @@
  * lightweight passive driver binds to the Host Bridge (00:00.0) and enables
  * Intel HWP autonomous turbo (or EIST burst turbo fallback) across all active
  * CPUs, logging effective MHz / HWP / thermal telemetry to Services\hwp2k and
- * exposing \\.\X2LHWP0 IOCTL_HWP_INFO.
+ * exposing \\.\INTHWP0 IOCTL_HWP_INFO.
  */
 
 #include "../../common/win98_wdm.h"
@@ -423,8 +423,8 @@ static NTSTATUS NTAPI HwpAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     PHWP_DEV_EXT ext;
     NTSTATUS status;
 
-    RtlInitUnicodeString(&devName, L"\\Device\\X2LHWP0");
-    RtlInitUnicodeString(&symLink, L"\\DosDevices\\X2LHWP0");
+    RtlInitUnicodeString(&devName, L"\\Device\\INTHWP0");
+    RtlInitUnicodeString(&symLink, L"\\DosDevices\\INTHWP0");
     status = IoCreateDevice(DriverObject, sizeof(HWP_DEV_EXT), &devName,
                             FILE_DEVICE_UNKNOWN, 0, FALSE, &fdo);
     if (!NT_SUCCESS(status)) return status;

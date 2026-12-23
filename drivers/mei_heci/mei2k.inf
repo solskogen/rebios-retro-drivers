@@ -1,11 +1,11 @@
-; mei2k.inf - Windows 2000 SP4 WDM Driver for Intel Gemini Lake TXE / HECI (MEI)
+; mei2k.inf - Windows 2000 SP4 / XP / XP x64 WDM Driver for Intel TXE / CSME HECI (GLK / ADL-N)
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -22,6 +22,7 @@ mei2k.sys=1
 
 [IntelMei]
 %PCI\VEN_8086&DEV_319A.DeviceDesc%=Mei.Install,PCI\VEN_8086&DEV_319A
+%PCI\VEN_8086&DEV_54E0.DeviceDesc%=Mei.Install,PCI\VEN_8086&DEV_54E0
 
 [Mei.Install]
 CopyFiles=Mei.CopyFiles
@@ -39,6 +40,7 @@ ErrorControl=1
 ServiceBinary=%12%\mei2k.sys
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Intel TXE/MEI)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Intel TXE/MEI)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
 PCI\VEN_8086&DEV_319A.DeviceDesc="Intel Gemini Lake Trusted Execution Engine Interface (HECI)"
+PCI\VEN_8086&DEV_54E0.DeviceDesc="Intel Alder Lake-N Management Engine Interface (HECI)"

@@ -1,5 +1,5 @@
-; igfx2k.inf - Windows 2000 SP4 Video Miniport Driver for Intel Gemini Lake UHD Graphics 600
-; Device: PCI\VEN_8086&DEV_3185 (Radxa X2L, Intel Celeron J4125)
+; igfx2k.inf - Windows 2000 SP4 / XP / XP x64 Video Miniport Driver for Intel Integrated Graphics
+; Devices: PCI\VEN_8086&DEV_3185 (Gemini Lake UHD 600), PCI\VEN_8086&DEV_46D4 (Alder Lake-N)
 ; Pairs igfx2k.sys (videoprt.sys) with shadow-buffered igfx2kd.dll display driver.
 
 [Version]
@@ -7,7 +7,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.2026.0.6
+DriverVer=12/22/2026,5.2026.0.7
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -25,7 +25,8 @@ igfx2kd.dll=1
 %Mfg%=IntelGfx
 
 [IntelGfx]
-%Igfx2k.DeviceDesc%=Igfx2k.Install, PCI\VEN_8086&DEV_3185
+%Igfx2k.GLK.DeviceDesc%=Igfx2k.Install, PCI\VEN_8086&DEV_3185
+%Igfx2k.ADLN.DeviceDesc%=Igfx2k.Install, PCI\VEN_8086&DEV_46D4
 
 [Igfx2k.Install]
 CopyFiles=Igfx2k.Copy,Igfx2k.CopyDll
@@ -57,8 +58,9 @@ LoadOrderGroup=Video
 ServiceBinary=%12%\igfx2k.sys
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Intel Graphics)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
-Igfx2k.DeviceDesc="Intel UHD Graphics 600 / Gemini Lake VBE/GOP Display Adapter (Win2k)"
+Mfg="ReBIOS Retro Drivers (Intel Graphics)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
+Igfx2k.GLK.DeviceDesc="Intel UHD Graphics 600 / Gemini Lake VBE/GOP Display Adapter (Win2k/XP)"
+Igfx2k.ADLN.DeviceDesc="Intel Alder Lake-N VBE/GOP Display Adapter (Win2k/XP)"
 REG_MULTI_SZ=0x00010000
 REG_DWORD=0x00010001

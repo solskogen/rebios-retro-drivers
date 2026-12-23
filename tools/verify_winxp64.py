@@ -24,6 +24,7 @@ Verifies:
 """
 
 import glob
+import json
 import os
 import re
 import struct
@@ -392,7 +393,9 @@ def verify_pe_xp64(path: str, is_exe: bool = False, is_dll: bool = False) -> lis
     return errs
 
 
-def verify_infs_xp64(dist_dir: str) -> list[str]:
+def verify_infs_xp64(dist_dir: str, required_hwids=None) -> list[str]:
+    if required_hwids is None:
+        required_hwids = REQUIRED_HWIDS_XP64
     errs = []
     inf_files = sorted(glob.glob(os.path.join(dist_dir, "*.inf")))
     covered_hwids = set()
@@ -456,22 +459,40 @@ def verify_infs_xp64(dist_dir: str) -> list[str]:
                     errs.append(f"{name}: missing [{svc_sec}] section for {install_sec}")
                 for tok in hwid_re.findall(rhs):
                     tu = tok.upper()
-                    if name.lower() == "x2l_acpi2k.inf" and tu in ACPI_INBOX_OMIT:
+                    if name.lower() == "rebios_acpi2k.inf" and tu in ACPI_INBOX_OMIT:
                         errs.append(f"{name}: must omit inbox XP x64 ACPI ID {tu}")
                     covered_hwids.add(tu)
 
-    for req in sorted(REQUIRED_HWIDS_XP64):
+    for req in sorted(required_hwids):
         if not any(h == req or h.startswith(req + "&") for h in covered_hwids):
             errs.append(f"Missing required XP x64 HWID coverage: {req}")
 
     if not errs:
-        print(f"  [PASS INFs ] {len(inf_files)} XP x64 NTamd64 INF files validated; all {len(REQUIRED_HWIDS_XP64)} required HWIDs covered")
+        print(f"  [PASS INFs ] {len(inf_files)} XP x64 NTamd64 INF files validated; all {len(required_hwids)} required HWIDs covered")
     return errs
 
 
 def main() -> int:
-    dist_dir = sys.argv[1] if len(sys.argv) > 1 else "dist/winxp64"
-    print("=== Verifying Windows XP x64 (NT 5.2 AMD64) Driver Pack ===")
+    args = sys.argv[1:]
+    board_path = None
+    if len(args) >= 2 and args[0] == "--board":
+        board_path = args[1]
+        args = args[2:]
+    dist_dir = args[0] if args else "dist/x2l/winxp64"
+
+    required_hwids = REQUIRED_HWIDS_XP64
+    exe_name = "x2lxp64.exe"
+    board_label = ""
+    if board_path:
+        with open(board_path, "r", encoding="utf-8") as bf:
+            board = json.load(bf)
+        os_cfg = dict(board["os"]["win2k"])
+        os_cfg.update(board["os"]["winxp64"])
+        required_hwids = set(os_cfg["required_hwids"])
+        exe_name = os_cfg["exe_name"]
+        board_label = f" [{board['name']}]"
+
+    print(f"=== Verifying Windows XP x64 (NT 5.2 AMD64) Driver Pack{board_label} ===")
     all_errs = []
 
     for sys_path in sorted(glob.glob(os.path.join(dist_dir, "*.sys"))):
@@ -480,13 +501,13 @@ def main() -> int:
     for dll_path in sorted(glob.glob(os.path.join(dist_dir, "*.dll"))):
         all_errs.extend(verify_pe_xp64(dll_path, is_exe=False, is_dll=True))
 
-    exe_path = os.path.join(dist_dir, "x2lxp64.exe")
+    exe_path = os.path.join(dist_dir, exe_name)
     if os.path.isfile(exe_path):
         all_errs.extend(verify_pe_xp64(exe_path, is_exe=True, is_dll=False))
     else:
         all_errs.append(f"Missing installer: {exe_path}")
 
-    all_errs.extend(verify_infs_xp64(dist_dir))
+    all_errs.extend(verify_infs_xp64(dist_dir, required_hwids))
 
     if all_errs:
         print("\nVERIFICATION FAILED:")

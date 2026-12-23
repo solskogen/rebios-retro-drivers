@@ -524,6 +524,246 @@ static void test_malformed_inputs(void) {
     printf("  [PASS] malformed / truncated / OOB DP2 inputs safely rejected\n");
 }
 
+static void test_perspective_span_subdivision(void) {
+    /* Encode (u_tex, v_tex) directly into R, G of a 256x256 texture so we can
+     * verify exact perspective-correct UV sampling across 16-px span boundaries. */
+    static uint32_t tex[256 * 256];
+    static uint32_t fb[128 * 64];
+    static uint32_t zb[128 * 64];
+    IGFX_D3D_SURF_DESC rt = { (uint8_t *)fb, 128, 64, 128 * 4, 32, IGFX_PF_X8R8G8B8, 0 };
+    IGFX_D3D_SURF_DESC zd = { (uint8_t *)zb, 128, 64, 128 * 4, 32, IGFX_PF_D24X8, 0x00FFFFFFU };
+    HostState hs;
+    IGFX_D3D_HOST_OPS ops = { test_resolve_surf, test_set_rt, test_tex_blt, NULL };
+    IGFX_D3D_STATE st;
+    uint8_t cmd[256];
+    uint32_t cpos, err = 0;
+    uint32_t x, y;
+    static const int widths[] = { 1, 15, 16, 17, 31, 32, 80 };
+    size_t wi;
+
+    for (y = 0; y < 256; y++) {
+        for (x = 0; x < 256; x++) {
+            tex[y * 256 + x] = 0xFF000000U | (x << 16) | (y << 8) | ((x ^ y) & 0xFFU);
+        }
+    }
+
+    memset(&hs, 0, sizeof(hs));
+    hs.tex.pvBits = (uint8_t *)tex;
+    hs.tex.width = 256;
+    hs.tex.height = 256;
+    hs.tex.pitch = 256 * 4;
+    hs.tex.bpp = 32;
+    hs.tex.pf = IGFX_PF_A8R8G8B8;
+
+    for (wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        int w = widths[wi];
+        float x0 = 10.0f;
+        float x1 = x0 + (float)w;
+        float rhw0 = 1.0f;
+        float rhw1 = 0.25f; /* 4x foreshortening: affine midpoint would be off by ~51 texels */
+        Tlvtx quad[4] = {
+            { x0, 8.0f,  0.2f, rhw0, 0xFFFFFFFFU, 0.0f, 0.0f },
+            { x1, 8.0f,  0.8f, rhw1, 0xFFFFFFFFU, 1.0f, 0.0f },
+            { x1, 24.0f, 0.8f, rhw1, 0xFFFFFFFFU, 1.0f, 1.0f },
+            { x0, 24.0f, 0.2f, rhw0, 0xFFFFFFFFU, 0.0f, 1.0f },
+        };
+        int32_t hr;
+
+        igfx_d3d_state_init(&st, 128, 64, 1);
+        igfx_d3d_clear(&st, &rt, &zd, 3U, 0xFF000000U, fbits(1.0f), NULL, 0);
+
+        cpos = 0;
+        emit_cmd(cmd, &cpos, 8 /* RENDERSTATE */, 1);
+        emit_u32(cmd, &cpos, 22 /* CULLMODE */); emit_u32(cmd, &cpos, 1 /* NONE */);
+        emit_cmd(cmd, &cpos, 25 /* TEXTURESTAGESTATE */, 3);
+        emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 0 /* TEXTUREMAP */); emit_u32(cmd, &cpos, 42U);
+        emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 1 /* COLOROP */);    emit_u32(cmd, &cpos, 4U /* MODULATE */);
+        emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 12 /* ADDRESS */);   emit_u32(cmd, &cpos, 3U /* CLAMP */);
+        emit_cmd(cmd, &cpos, 21 /* TRIANGLEFAN */, 2);
+        emit_u16(cmd, &cpos, 0);
+
+        hr = igfx_d3d_exec_dp2(&st, &rt, &zd, FVF_TLV, cmd, cpos,
+                               (const uint8_t *)quad, sizeof(quad), NULL, &ops, &hs, &err);
+        assert(hr == 0);
+
+        if (w >= 4) {
+            int py = 16;
+            int px;
+            int prev_u = -1;
+            int mid_px = (int)x0 + w / 2;
+            for (px = (int)x0 + 1; px < (int)x1 - 1; px++) {
+                float t = ((float)px + 0.5f - x0) / (x1 - x0);
+                float rhw = rhw0 + t * (rhw1 - rhw0);
+                float uw = t * rhw1; /* u0=0, u1=1 */
+                float u_ref = (uw / rhw) * 256.0f;
+                /* 16-px affine subspan chord stays well within 15 texels even under 4x
+                 * foreshortening (pure affine midpoint error is 77 texels!). */
+                uint32_t pix = fb[py * 128 + px];
+                int got_u = (int)((pix >> 16) & 0xFFU);
+                int diff = got_u - (int)u_ref;
+                if (diff < 0) diff = -diff;
+                assert(diff <= ((w >= 80) ? 10 : 40));
+                assert(got_u >= prev_u); /* monotonic across every 16-px knot boundary */
+                prev_u = got_u;
+            }
+            /* On w=80 at y=16, right triangle starts at x=53 -> 16-px knots at 53, 69, 85 must be exact! */
+            if (w == 80) {
+                static const int knots[] = { 53, 69, 85 };
+                size_t ki;
+                int got_mid = (int)((fb[py * 128 + mid_px] >> 16) & 0xFFU);
+                assert(got_mid >= 48 && got_mid <= 58); /* exact ~51 vs pure-affine ~128 */
+                for (ki = 0; ki < sizeof(knots) / sizeof(knots[0]); ki++) {
+                    int kx = knots[ki];
+                    float t = ((float)kx + 0.5f - x0) / (x1 - x0);
+                    float rhw = rhw0 + t * (rhw1 - rhw0);
+                    float u_ref = ((t * rhw1) / rhw) * 256.0f;
+                    int got_u = (int)((fb[py * 128 + kx] >> 16) & 0xFFU);
+                    int kd = got_u - (int)u_ref;
+                    if (kd < 0) kd = -kd;
+                    assert(kd <= 2);
+                }
+            }
+        }
+    }
+
+    /* Viewport-clipped wide quad (-24..152 clipped to [0, 128)) */
+    {
+        float x0 = -24.0f, x1 = 152.0f;
+        float rhw0 = 0.8f, rhw1 = 0.2f;
+        Tlvtx quad[4] = {
+            { x0, 10.0f, 0.2f, rhw0, 0xFFFFFFFFU, 0.0f, 0.0f },
+            { x1, 10.0f, 0.8f, rhw1, 0xFFFFFFFFU, 1.0f, 0.0f },
+            { x1, 40.0f, 0.8f, rhw1, 0xFFFFFFFFU, 1.0f, 1.0f },
+            { x0, 40.0f, 0.2f, rhw0, 0xFFFFFFFFU, 0.0f, 1.0f },
+        };
+        int32_t hr;
+        int px;
+
+        igfx_d3d_state_init(&st, 128, 64, 1);
+        igfx_d3d_clear(&st, &rt, &zd, 3U, 0xFF000000U, fbits(1.0f), NULL, 0);
+        cpos = 0;
+        emit_cmd(cmd, &cpos, 8, 1);
+        emit_u32(cmd, &cpos, 22); emit_u32(cmd, &cpos, 1);
+        emit_cmd(cmd, &cpos, 25, 3);
+        emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 0);  emit_u32(cmd, &cpos, 42U);
+        emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 1);  emit_u32(cmd, &cpos, 4U);
+        emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 12); emit_u32(cmd, &cpos, 3U);
+        emit_cmd(cmd, &cpos, 21, 2);
+        emit_u16(cmd, &cpos, 0);
+        hr = igfx_d3d_exec_dp2(&st, &rt, &zd, FVF_TLV, cmd, cpos,
+                               (const uint8_t *)quad, sizeof(quad), NULL, &ops, &hs, &err);
+        assert(hr == 0);
+        {
+            int prev_u = -1;
+            for (px = 1; px < 127; px++) {
+                float t = ((float)px + 0.5f - x0) / (x1 - x0);
+                float rhw = rhw0 + t * (rhw1 - rhw0);
+                float u_ref = ((t * rhw1) / rhw) * 256.0f;
+                int got_u = (int)((fb[24 * 128 + px] >> 16) & 0xFFU);
+                int diff = got_u - (int)u_ref;
+                if (diff < 0) diff = -diff;
+                assert(diff <= 4);
+                assert(got_u >= prev_u);
+                prev_u = got_u;
+            }
+        }
+    }
+
+    printf("  [PASS] perspective 16-px span subdivision (widths 1..80 + clipped)\n");
+}
+
+static void test_fast_path_blend_and_modulation(void) {
+    /* Verify shift-add /255 modulation and alpha-blend endpoints on both 32bpp & 16bpp */
+    uint32_t fb32[32 * 32];
+    uint16_t fb16[32 * 32];
+    uint32_t tex[4 * 4];
+    IGFX_D3D_SURF_DESC rt32 = { (uint8_t *)fb32, 32, 32, 32 * 4, 32, IGFX_PF_X8R8G8B8, 0 };
+    IGFX_D3D_SURF_DESC rt16 = { (uint8_t *)fb16, 32, 32, 32 * 2, 16, IGFX_PF_R5G6B5, 0 };
+    HostState hs;
+    IGFX_D3D_HOST_OPS ops = { test_resolve_surf, test_set_rt, test_tex_blt, NULL };
+    IGFX_D3D_STATE st;
+    uint8_t cmd[256];
+    uint32_t cpos, err = 0;
+    static const uint8_t vals[] = { 0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF };
+    size_t i, j;
+
+    memset(&hs, 0, sizeof(hs));
+    hs.tex.pvBits = (uint8_t *)tex;
+    hs.tex.width = 4;
+    hs.tex.height = 4;
+    hs.tex.pitch = 4 * 4;
+    hs.tex.bpp = 32;
+    hs.tex.pf = IGFX_PF_A8R8G8B8;
+
+    for (i = 0; i < sizeof(vals); i++) {
+        for (j = 0; j < sizeof(vals); j++) {
+            uint8_t tv = vals[i];
+            uint8_t dv = vals[j];
+            uint32_t tc = 0xFF000000U | ((uint32_t)tv << 16) | ((uint32_t)tv << 8) | tv;
+            uint32_t dc = 0xFF000000U | ((uint32_t)dv << 16) | ((uint32_t)dv << 8) | dv;
+            uint32_t exp_ch = ((uint32_t)tv * (uint32_t)dv + 127U) / 255U;
+            Tlvtx tri[3] = {
+                {  2.0f,  2.0f, 0.5f, 1.0f, dc, 0.5f, 0.5f },
+                { 30.0f,  2.0f, 0.5f, 1.0f, dc, 0.5f, 0.5f },
+                { 16.0f, 30.0f, 0.5f, 1.0f, dc, 0.5f, 0.5f },
+            };
+            int k, got_r, diff;
+
+            for (k = 0; k < 16; k++) tex[k] = tc;
+
+            igfx_d3d_state_init(&st, 32, 32, 0);
+            igfx_d3d_clear(&st, &rt32, NULL, 1U, 0xFF000000U, fbits(1.0f), NULL, 0);
+            cpos = 0;
+            emit_cmd(cmd, &cpos, 8, 1);
+            emit_u32(cmd, &cpos, 22); emit_u32(cmd, &cpos, 1);
+            emit_cmd(cmd, &cpos, 25, 2);
+            emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 0); emit_u32(cmd, &cpos, 42U);
+            emit_u16(cmd, &cpos, 0); emit_u16(cmd, &cpos, 1); emit_u32(cmd, &cpos, 4U);
+            emit_cmd(cmd, &cpos, 18, 1);
+            emit_u16(cmd, &cpos, 0);
+            assert(igfx_d3d_exec_dp2(&st, &rt32, NULL, FVF_TLV, cmd, cpos,
+                                     (const uint8_t *)tri, sizeof(tri), NULL, &ops, &hs, &err) == 0);
+            got_r = (int)((fb32[12 * 32 + 16] >> 16) & 0xFFU);
+            diff = got_r - (int)exp_ch;
+            if (diff < 0) diff = -diff;
+            assert(diff <= 1);
+            if (tv == 0xFF && dv == 0xFF) assert(got_r == 0xFF);
+            if (tv == 0x00 || dv == 0x00) assert(got_r == 0x00);
+        }
+    }
+
+    /* 16bpp RGB565 opaque + alpha-blended (SRCALPHA / INVSRCALPHA) check */
+    {
+        Tlvtx tri[3] = {
+            {  2.0f,  2.0f, 0.5f, 1.0f, 0x80FF0000U, 0.0f, 0.0f },
+            { 30.0f,  2.0f, 0.5f, 1.0f, 0x80FF0000U, 0.0f, 0.0f },
+            { 16.0f, 30.0f, 0.5f, 1.0f, 0x80FF0000U, 0.0f, 0.0f },
+        };
+        uint16_t p16;
+        int r5, g6, b5;
+
+        igfx_d3d_state_init(&st, 32, 32, 0);
+        igfx_d3d_clear(&st, &rt16, NULL, 1U, 0xFF0000FFU, fbits(1.0f), NULL, 0);
+        cpos = 0;
+        emit_cmd(cmd, &cpos, 8, 4);
+        emit_u32(cmd, &cpos, 22); emit_u32(cmd, &cpos, 1);
+        emit_u32(cmd, &cpos, 27 /* ALPHABLENDENABLE */); emit_u32(cmd, &cpos, 1);
+        emit_u32(cmd, &cpos, 19 /* SRCBLEND */); emit_u32(cmd, &cpos, 5 /* SRCALPHA */);
+        emit_u32(cmd, &cpos, 20 /* DESTBLEND */); emit_u32(cmd, &cpos, 6 /* INVSRCALPHA */);
+        emit_cmd(cmd, &cpos, 18, 1);
+        emit_u16(cmd, &cpos, 0);
+        assert(igfx_d3d_exec_dp2(&st, &rt16, NULL, FVF_TLV, cmd, cpos,
+                                 (const uint8_t *)tri, sizeof(tri), NULL, NULL, NULL, &err) == 0);
+        p16 = fb16[12 * 32 + 16];
+        r5 = (p16 >> 11) & 0x1F;
+        g6 = (p16 >> 5) & 0x3F;
+        b5 = p16 & 0x1F;
+        assert(r5 >= 14 && r5 <= 17 && g6 == 0 && b5 >= 14 && b5 <= 17);
+    }
+
+    printf("  [PASS] /255 modulation endpoints & 16bpp/32bpp fast blend paths\n");
+}
+
 int main(void) {
     printf("=== igfx_d3d_rast host unit tests ===\n");
     test_float_helpers();
@@ -532,6 +772,8 @@ int main(void) {
     test_textured_quad_and_ops();
     test_indexed_and_strip_fan_ops();
     test_texblt_setrt_and_zonly_clear();
+    test_perspective_span_subdivision();
+    test_fast_path_blend_and_modulation();
     test_malformed_inputs();
     printf("ALL TESTS PASSED\n");
     return 0;

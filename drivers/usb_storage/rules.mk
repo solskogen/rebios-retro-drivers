@@ -1,11 +1,11 @@
 # drivers/usb_storage/rules.mk - build rules for USB Mass Storage (usbsto98.sys + usbmsc98.pdr)
 
 TARGETS  += $(DIST)/usbsto98.sys $(DIST)/usbmsc98.pdr
-INF_SRCS += drivers/usb_storage/x2l_usb_periph.inf drivers/usb_storage/usbstor98.inf
+INF_SRCS += drivers/usb_storage/rebios_usb_periph.inf drivers/usb_storage/usbstor98.inf
 TARGETS2K  += $(DIST2K)/usbsto2k.sys
-INF_SRCS2K += drivers/usb_storage/x2l_usb_periph2k.inf drivers/usb_storage/usbsto2k.inf
+INF_SRCS2K += drivers/usb_storage/rebios_usb_periph2k.inf drivers/usb_storage/usbsto2k.inf
 TARGETSXP64  += $(DISTXP64)/usbsto2k.sys
-INF_SRCSXP64 += drivers/usb_storage/x2l_usb_periph2k.inf drivers/usb_storage/usbsto2k.inf
+INF_SRCSXP64 += drivers/usb_storage/rebios_usb_periph2k.inf drivers/usb_storage/usbsto2k.inf
 
 $(DIST2K)/usbsto2k.sys: drivers/usb_storage/usbstor2k.c \
                         common/win98_wdm.h \

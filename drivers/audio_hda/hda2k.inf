@@ -1,12 +1,12 @@
-; hda2k.inf - Windows 2000 SP4 WDM PortCls HD Audio Driver for Radxa X2L
-; Hardware: Intel Gemini Lake HD Audio (8086:3198) + Realtek ALC269VC (SUBSYS_115A10EC) + GLK HDMI (8086:280D)
+; hda2k.inf - Windows 2000 SP4 / XP / XP x64 WDM PortCls HD Audio Driver (GLK / ADL-N)
+; Hardware: Intel GLK HDA (8086:3198) & Intel ADL-N HDA (8086:54C8) + Realtek ALC269VC + HDMI
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGUID={4D36E96C-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -22,8 +22,10 @@ hda2k.sys=222
 %Mfg%=IntelHda
 
 [IntelHda]
-%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198&SUBSYS_115A10EC
-%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198
+%HDA.GLK.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198&SUBSYS_115A10EC
+%HDA.GLK.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_3198
+%HDA.ADLN.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8&SUBSYS_1C6C1249
+%HDA.ADLN.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8
 
 [Hda.Install]
 Include=ks.inf,wdmaudio.inf
@@ -75,8 +77,10 @@ ErrorControl=1
 ServiceBinary=%12%\hda2k.sys
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (Intel HDA + Realtek ALC269VC)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
-HDA.DeviceDesc="Intel Gemini Lake High Definition Audio (Realtek ALC269VC + HDMI)"
-HDA.WaveName="Radxa X2L HD Audio Wave"
-HDA.TopoName="Radxa X2L HD Audio Mixer"
+Mfg="ReBIOS Retro Drivers (Intel HDA + Realtek ALC269VC)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
+HDA.DeviceDesc="Intel High Definition Audio (Realtek ALC269VC + HDMI)"
+HDA.GLK.DeviceDesc="Intel Gemini Lake High Definition Audio (Realtek ALC269VC + HDMI)"
+HDA.ADLN.DeviceDesc="Intel Alder Lake-N High Definition Audio (Realtek ALC269VC + HDMI)"
+HDA.WaveName="Intel HD Audio Wave"
+HDA.TopoName="Intel HD Audio Mixer"

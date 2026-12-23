@@ -1,11 +1,11 @@
-; i2cdw98.inf - Windows 98 / 98SE WDM Driver for Intel Gemini Lake LPSS I2C (0-7)
+; i2cdw98.inf - Windows 98 / 98SE WDM Driver for Intel LPSS I2C (GLK / ADL-N)
 
 [Version]
 Signature="$CHICAGO$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,1.1.0.0
+DriverVer=12/22/2026,1.1.0.1
 
 [DestinationDirs]
 I2cDw.CopyFiles=10,system32\drivers
@@ -28,6 +28,7 @@ i2cdw98.sys=1
 %PCI\VEN_8086&DEV_31B6.DeviceDesc%=I2cDw.Install,PCI\VEN_8086&DEV_31B6
 %PCI\VEN_8086&DEV_31B8.DeviceDesc%=I2cDw.Install,PCI\VEN_8086&DEV_31B8
 %PCI\VEN_8086&DEV_31BA.DeviceDesc%=I2cDw.Install,PCI\VEN_8086&DEV_31BA
+%PCI\VEN_8086&DEV_54E8.DeviceDesc%=I2cDw.Install,PCI\VEN_8086&DEV_54E8
 
 [I2cDw.Install]
 CopyFiles=I2cDw.CopyFiles
@@ -41,8 +42,8 @@ HKR,,DevLoader,,*NTKERN
 HKR,,NTMPDriver,,i2cdw98.sys
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Intel LPSS I2C)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Intel LPSS I2C)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 PCI\VEN_8086&DEV_31AC.DeviceDesc="Intel Gemini Lake LPSS DesignWare I2C Controller 0"
 PCI\VEN_8086&DEV_31AE.DeviceDesc="Intel Gemini Lake LPSS DesignWare I2C Controller 1"
 PCI\VEN_8086&DEV_31B0.DeviceDesc="Intel Gemini Lake LPSS DesignWare I2C Controller 2"
@@ -51,3 +52,4 @@ PCI\VEN_8086&DEV_31B4.DeviceDesc="Intel Gemini Lake LPSS DesignWare I2C Controll
 PCI\VEN_8086&DEV_31B6.DeviceDesc="Intel Gemini Lake LPSS DesignWare I2C Controller 5"
 PCI\VEN_8086&DEV_31B8.DeviceDesc="Intel Gemini Lake LPSS DesignWare I2C Controller 6"
 PCI\VEN_8086&DEV_31BA.DeviceDesc="Intel Gemini Lake LPSS DesignWare I2C Controller 7"
+PCI\VEN_8086&DEV_54E8.DeviceDesc="Intel Alder Lake-N LPSS DesignWare I2C Controller 0"

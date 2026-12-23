@@ -1,12 +1,12 @@
 ; xhci98.inf - Windows 98 / 98SE Monolithic WDM xHCI 1.2 USB Host Stack
-; Hardware: PCI\VEN_8086&DEV_31A8 (Intel Gemini Lake USB 3.0 xHCI)
+; Hardware: PCI\VEN_8086&DEV_31A8 (GLK USB 3.0 xHCI), PCI\VEN_8086&DEV_54ED (ADL-N USB 3.2 xHCI)
 
 [Version]
 Signature="$CHICAGO$"
 Class=USB
 ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
 Provider=%Mfg%
-DriverVer=12/15/2026,2.0.0.0
+DriverVer=12/22/2026,2.0.0.1
 
 [DestinationDirs]
 Xhci.CopyFiles=10,system32\drivers
@@ -22,6 +22,7 @@ xhci98.sys=1
 
 [IntelXhci]
 %PCI\VEN_8086&DEV_31A8.DeviceDesc%=Xhci.Install,PCI\VEN_8086&DEV_31A8
+%PCI\VEN_8086&DEV_54ED.DeviceDesc%=Xhci.Install,PCI\VEN_8086&DEV_54ED
 
 [Xhci.Install]
 CopyFiles=Xhci.CopyFiles
@@ -40,6 +41,7 @@ HKR,,NTMPDriver,,xhci98.sys
 HKR,,EnableXhciTakeover,1,00
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Intel xHCI)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Intel xHCI)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 PCI\VEN_8086&DEV_31A8.DeviceDesc="Intel Gemini Lake USB 3.0 xHCI Host Controller (Win98)"
+PCI\VEN_8086&DEV_54ED.DeviceDesc="Intel Alder Lake-N PCH USB 3.2 xHCI Host Controller (Win98)"

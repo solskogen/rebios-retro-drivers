@@ -1,15 +1,15 @@
-# Top-level Makefile: Windows 98 / 98SE, Windows 2000 SP4 / XP (32-bit), & XP x64 Driver Pack for Radxa X2L (Intel Celeron J4125 / Gemini Lake)
+# Top-level Makefile: Unified ReBIOS Retro Driver Pack
+# Supported boards: Radxa X2L (boards/x2l.json), LattePanda Iota (boards/lpiota.json)
+# Supported OSes:   Windows 98 / 98SE, Windows 2000 SP4 / XP (32-bit), Windows XP x64 (AMD64)
 #
 # Toolchains:
 #   i686-w64-mingw32-*     all 32-bit WDM/NDIS/SCSIPORT/VideoPort drivers (.sys/.mpd) and installers
 #   x86_64-w64-mingw32-*   all 64-bit Windows XP x64 (NT 5.2 AMD64) drivers (.sys/.dll) and installer
 #   Open Watcom v2         16-bit Win98 display driver (.drv) and VxDs only (see drivers/*/rules.mk)
 #
-# Per-driver build rules live in drivers/<dir>/rules.mk. Each fragment appends:
-#   Win98:   TARGETS, INF_SRCS
-#   Win2000: TARGETS2K, INF_SRCS2K
-#   XP x64:  TARGETSXP64, INF_SRCSXP64
-# Hardware cores shared with the QEMU test harness live in common/hwcore/.
+# All shared driver binaries & INFs build ONCE into build/drivers/{win98,win2k,winxp64}/.
+# Per-board targets (make x2l, make lpiota, make all) stage each board's manifest into
+# dist/<board>/{win98,win2k,winxp64}/, build self-contained installers, and run strict verification.
 
 .DELETE_ON_ERROR:
 
@@ -26,14 +26,16 @@ export WATCOM
 WATCOM_BIN := $(WATCOM)/binl64
 
 BUILD     := build
-DIST_ROOT := dist
-DIST      := $(DIST_ROOT)/win98
-
 BUILD2K   := build2k
-DIST2K    := $(DIST_ROOT)/win2k
-
 BUILDXP64 := buildxp64
-DISTXP64  := $(DIST_ROOT)/winxp64
+BUILDNT4  := buildnt4
+DIST_ROOT := dist
+
+# Shared driver staging directories (compiled once per OS; referenced by drivers/*/rules.mk)
+DIST      := $(BUILD)/drivers/win98
+DIST2K    := $(BUILD)/drivers/win2k
+DISTXP64  := $(BUILD)/drivers/winxp64
+DISTNT4   := $(BUILD)/drivers/nt4
 
 DDK_INC   := -I$(BUILD)/fix_inc -I/usr/i686-w64-mingw32/include/ddk -Icommon -Icommon/hwcore
 DDK_INC64 := -I$(BUILDXP64)/fix_inc -I/usr/x86_64-w64-mingw32/include/ddk -Icommon -Icommon/hwcore
@@ -45,6 +47,7 @@ CFLAGS_DRV := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
               -mpreferred-stack-boundary=2 -march=i586 -D_X86_=1 $(DDK_INC)
 
 CFLAGS_DRV2K := $(CFLAGS_DRV) -DWIN2K
+CFLAGS_DRVNT4 := $(CFLAGS_DRV2K) -DWINNT4
 
 # Strict freestanding AMD64 kernel flags: -mno-red-zone, no MMX/x87 (keep SSE for mingw intrin-impl.h)
 # Keep x64 unwind tables (.pdata/.xdata) enabled so kernel SEH unwinding works on XP x64.
@@ -53,7 +56,7 @@ CFLAGS_DRVXP64 := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                   -mno-red-zone -mno-mmx -mno-80387 \
                   -D_AMD64_=1 -D_WIN64 -DWIN2K -DWINXP64 $(DDK_INC64)
 
-# Shared PE32 kernel link flags (pe_fixup.py normalizes OS/Subsys, flags, checksum)
+# Shared PE32/PE32+ kernel link flags (pe_fixup.py normalizes OS/Subsys, flags, checksum)
 LDFLAGS_SYS := -nostdlib -shared -Wl,--subsystem,native:4.0 \
                -Wl,--entry,_DriverEntry@8 -Wl,--image-base,0x10000 \
                -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \
@@ -69,22 +72,24 @@ LDFLAGS_SYSXP64 := -nostdlib -shared -Wl,--subsystem,native:5.2 \
                    -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \
                    -Wl,--exclude-all-symbols -Wl,--strip-debug -L$(BUILDXP64)/lib
 
-PORTCLS_LIB      := $(BUILD)/lib/libportcls.a
-PORTCLS_LIB_XP64 := $(BUILDXP64)/lib/libportcls.a
+LDFLAGS_SYSNT4 := -nostdlib -shared -Wl,--subsystem,native:4.0 \
+                  -Wl,--entry,_DriverEntry@8 -Wl,--image-base,0x10000 \
+                  -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \
+                  -Wl,--exclude-all-symbols -Wl,--strip-debug -L$(BUILD)/lib
+
+PORTCLS_LIB       := $(BUILD)/lib/libportcls.a
+PORTCLS_LIB_XP64  := $(BUILDXP64)/lib/libportcls.a
 SCSIPORT_LIB_XP64 := $(BUILDXP64)/lib/libscsiport.a
 VIDEOPRT_LIB_XP64 := $(BUILDXP64)/lib/libvideoprt.a
 WIN32K_LIB_XP64   := $(BUILDXP64)/lib/libwin32k.a
 
-CRT_OBJ      := $(BUILD)/win98_crt.o
-CRT_OBJ_XP64 := $(BUILDXP64)/win98_crt.o
-NDIS_FIX     := $(BUILD)/fix_inc/ndis.h
+CRT_OBJ       := $(BUILD)/win98_crt.o
+CRT_OBJ_XP64  := $(BUILDXP64)/win98_crt.o
+NDIS_FIX      := $(BUILD)/fix_inc/ndis.h
 NDIS_FIX_XP64 := $(BUILDXP64)/fix_inc/ndis.h
-OSAL_W98     := $(BUILD)/hwcore/osal_win98.o
-OSAL_W2K     := $(BUILD2K)/hwcore/osal_win98.o
-OSAL_XP64    := $(BUILDXP64)/hwcore/osal_win98.o
-INSTALLER    := $(DIST)/x2l98.exe
-INSTALLER2K  := $(DIST2K)/x2l2k.exe
-INSTALLERXP64 := $(DISTXP64)/x2lxp64.exe
+OSAL_W98      := $(BUILD)/hwcore/osal_win98.o
+OSAL_W2K      := $(BUILD2K)/hwcore/osal_win98.o
+OSAL_XP64     := $(BUILDXP64)/hwcore/osal_win98.o
 
 CFLAGS_APP  := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
@@ -102,31 +107,65 @@ TARGETS2K    :=
 INF_SRCS2K   :=
 TARGETSXP64  :=
 INF_SRCSXP64 :=
+TARGETSNT4   :=
+INF_SRCSNT4  :=
 
 include $(sort $(wildcard drivers/*/rules.mk))
 
 DIST_INFS     := $(addprefix $(DIST)/,$(notdir $(INF_SRCS)))
 DIST_INFS2K   := $(addprefix $(DIST2K)/,$(notdir $(INF_SRCS2K)))
 DIST_INFSXP64 := $(addprefix $(DISTXP64)/,$(notdir $(INF_SRCSXP64)))
+DIST_INFSNT4  := $(addprefix $(DISTNT4)/,$(notdir $(INF_SRCSNT4)))
 
-.PHONY: all win98 win2k winxp64 verify verify-win2k verify-winxp64 clean dirs dirs2k dirsxp64 infs infs2k infsxp64 host-tests qemu-tests analyze
+# Board registry: <board_id> -> installer names (must match boards/<board_id>.json)
+BOARDS := x2l lpiota
 
-all: win98 win2k winxp64
+EXE98_x2l      := x2l98.exe
+EXE2K_x2l      := x2l2k.exe
+EXEXP64_x2l    := x2lxp64.exe
+EXENT4_x2l     := x2lnt4.exe
 
-win98: dirs $(NDIS_FIX) $(PORTCLS_LIB) $(CRT_OBJ) $(TARGETS) $(DIST_INFS) $(INSTALLER) verify
+EXE98_lpiota   := lpiota98.exe
+EXE2K_lpiota   := lpiota2k.exe
+EXEXP64_lpiota := lpiotaxp64.exe
+EXENT4_lpiota  := lpiotant4.exe
 
-win2k: dirs2k $(NDIS_FIX) $(PORTCLS_LIB) $(CRT_OBJ) $(TARGETS2K) $(DIST_INFS2K) $(INSTALLER2K) verify-win2k
+.PHONY: all drivers drivers-win98 drivers-win2k drivers-winxp64 drivers-nt4 \
+        win98 win2k winxp64 nt4 clean dirs dirs2k dirsxp64 dirsnt4 \
+        infs infs2k infsxp64 infsnt4 host-tests qemu-tests analyze \
+        $(BOARDS) $(addsuffix -win98,$(BOARDS)) $(addsuffix -win2k,$(BOARDS)) $(addsuffix -winxp64,$(BOARDS)) $(addsuffix -nt4,$(BOARDS))
 
-winxp64: dirsxp64 $(NDIS_FIX_XP64) $(PORTCLS_LIB_XP64) $(SCSIPORT_LIB_XP64) $(VIDEOPRT_LIB_XP64) $(WIN32K_LIB_XP64) $(CRT_OBJ_XP64) $(TARGETSXP64) $(DIST_INFSXP64) $(INSTALLERXP64) verify-winxp64
+all: $(BOARDS)
+
+drivers: drivers-win98 drivers-win2k drivers-winxp64 drivers-nt4
+
+drivers-win98: dirs $(NDIS_FIX) $(PORTCLS_LIB) $(CRT_OBJ) $(TARGETS) $(DIST_INFS)
+
+drivers-win2k: dirs2k $(NDIS_FIX) $(PORTCLS_LIB) $(CRT_OBJ) $(TARGETS2K) $(DIST_INFS2K)
+
+drivers-winxp64: dirsxp64 $(NDIS_FIX_XP64) $(PORTCLS_LIB_XP64) $(SCSIPORT_LIB_XP64) $(VIDEOPRT_LIB_XP64) $(WIN32K_LIB_XP64) $(CRT_OBJ_XP64) $(TARGETSXP64) $(DIST_INFSXP64)
+
+drivers-nt4: dirsnt4 $(NDIS_FIX) $(CRT_OBJ) $(TARGETSNT4) $(DIST_INFSNT4)
+
+win98: $(addsuffix -win98,$(BOARDS))
+
+win2k: $(addsuffix -win2k,$(BOARDS))
+
+winxp64: $(addsuffix -winxp64,$(BOARDS))
+
+nt4: $(addsuffix -nt4,$(BOARDS))
 
 dirs:
-	@mkdir -p $(BUILD)/fix_inc $(BUILD)/hwcore $(BUILD)/lib $(BUILD)/installer $(DIST)
+	@mkdir -p $(BUILD)/fix_inc $(BUILD)/hwcore $(BUILD)/lib $(DIST)
 
 dirs2k: dirs
-	@mkdir -p $(BUILD2K)/hwcore $(BUILD2K)/installer $(DIST2K)
+	@mkdir -p $(BUILD2K)/hwcore $(DIST2K)
 
 dirsxp64:
-	@mkdir -p $(BUILDXP64)/fix_inc $(BUILDXP64)/hwcore $(BUILDXP64)/lib $(BUILDXP64)/installer $(DISTXP64)
+	@mkdir -p $(BUILDXP64)/fix_inc $(BUILDXP64)/hwcore $(BUILDXP64)/lib $(DISTXP64)
+
+dirsnt4: dirs
+	@mkdir -p $(BUILDNT4)/hwcore $(DISTNT4)
 
 # Workaround upstream mingw-w64 ndis.h bugs (missing comma & duplicate macro warning)
 $(NDIS_FIX): /usr/i686-w64-mingw32/include/ddk/ndis.h | dirs
@@ -166,6 +205,9 @@ $(BUILD2K)/hwcore/%.o: common/hwcore/%.c $(wildcard common/hwcore/*.h) common/wi
 $(BUILDXP64)/hwcore/%.o: common/hwcore/%.c $(wildcard common/hwcore/*.h) common/win98_wdm.h | dirsxp64
 	$(CC64) $(CFLAGS_DRVXP64) -c $< -o $@
 
+$(BUILDNT4)/hwcore/%.o: common/hwcore/%.c $(wildcard common/hwcore/*.h) common/win98_wdm.h | dirsnt4
+	$(CC) $(CFLAGS_DRVNT4) -c $< -o $@
+
 define COPY_INF_RULE
 $(2)/$(notdir $(1)): $(1) | $(3)
 	cp $$< $$@
@@ -179,6 +221,7 @@ endef
 $(foreach f,$(INF_SRCS),$(eval $(call COPY_INF_RULE,$(f),$(DIST),dirs)))
 $(foreach f,$(INF_SRCS2K),$(eval $(call COPY_INF_RULE,$(f),$(DIST2K),dirs2k)))
 $(foreach f,$(INF_SRCSXP64),$(eval $(call GEN_XP64_INF_RULE,$(f))))
+$(foreach f,$(INF_SRCSNT4),$(eval $(call COPY_INF_RULE,$(f),$(DISTNT4),dirsnt4)))
 
 infs: $(DIST_INFS)
 
@@ -186,62 +229,107 @@ infs2k: $(DIST_INFS2K)
 
 infsxp64: $(DIST_INFSXP64)
 
-$(BUILD)/installer/payload_data.c: $(TARGETS) $(DIST_INFS) installer/pack_payload.py | dirs
-	$(PYTHON) installer/pack_payload.py --os win98 $(DIST) $(BUILD)/installer/payload_data.h $@
+infsnt4: $(DIST_INFSNT4)
 
-$(BUILD)/installer/payload_data.o: $(BUILD)/installer/payload_data.c | dirs
-	$(CC) $(CFLAGS_APP) -I$(BUILD)/installer -c $< -o $@
+# Per-board packaging, installer compilation, and static verification
+define BOARD_RULES
+$(BUILD)/boards/$(1)/win98/payload_data.c: boards/$(1).json $(TARGETS) $(DIST_INFS) installer/pack_payload.py | dirs
+	@mkdir -p $(BUILD)/boards/$(1)/win98 $(DIST_ROOT)/$(1)/win98
+	$(PYTHON) installer/pack_payload.py --board boards/$(1).json --os win98 --stage-dist $(DIST_ROOT)/$(1)/win98 $(DIST) $(BUILD)/boards/$(1)/win98/payload_data.h $$@
 
-$(BUILD)/installer/x2l98.o: installer/x2l98.c $(BUILD)/installer/payload_data.c | dirs
-	$(CC) $(CFLAGS_APP) -I$(BUILD)/installer -c $< -o $@
+$(BUILD)/boards/$(1)/win98/payload_data.o: $(BUILD)/boards/$(1)/win98/payload_data.c
+	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win98 -c $$< -o $$@
 
-$(INSTALLER): $(BUILD)/installer/x2l98.o $(BUILD)/installer/payload_data.o $(CRT_OBJ) tools/pe_fixup.py | dirs
+$(BUILD)/boards/$(1)/win98/inst98.o: installer/inst98.c $(BUILD)/boards/$(1)/win98/payload_data.c
+	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win98 -c $$< -o $$@
+
+$(DIST_ROOT)/$(1)/win98/$(EXE98_$(1)): $(BUILD)/boards/$(1)/win98/inst98.o $(BUILD)/boards/$(1)/win98/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
+	@mkdir -p $(DIST_ROOT)/$(1)/win98
 	$(CC) -nostdlib -Wl,--subsystem,windows:4.0 -Wl,--entry,_WinMainCRTStartup@0 -Wl,--strip-debug \
-		$(BUILD)/installer/x2l98.o $(BUILD)/installer/payload_data.o $(CRT_OBJ) \
-		-lkernel32 -luser32 -lgdi32 -ladvapi32 -o $@
-	$(PYTHON) tools/pe_fixup.py --gui $@
+		$(BUILD)/boards/$(1)/win98/inst98.o $(BUILD)/boards/$(1)/win98/payload_data.o $(CRT_OBJ) \
+		-lkernel32 -luser32 -lgdi32 -ladvapi32 -o $$@
+	$(PYTHON) tools/pe_fixup.py --gui $$@
 
-$(BUILD2K)/installer/payload2k_data.c: $(TARGETS2K) $(DIST_INFS2K) installer/pack_payload.py | dirs2k
-	$(PYTHON) installer/pack_payload.py --os win2k $(DIST2K) $(BUILD2K)/installer/payload2k_data.h $@
+$(1)-win98: drivers-win98 $(DIST_ROOT)/$(1)/win98/$(EXE98_$(1))
+	$(PYTHON) tools/verify_win98.py --board boards/$(1).json $(DIST_ROOT)/$(1)/win98
 
-$(BUILD2K)/installer/payload2k_data.o: $(BUILD2K)/installer/payload2k_data.c | dirs2k
-	$(CC) $(CFLAGS_APP) -I$(BUILD2K)/installer -c $< -o $@
+$(BUILD)/boards/$(1)/win2k/payload_data.c: boards/$(1).json $(TARGETS2K) $(DIST_INFS2K) installer/pack_payload.py | dirs2k
+	@mkdir -p $(BUILD)/boards/$(1)/win2k $(DIST_ROOT)/$(1)/win2k
+	$(PYTHON) installer/pack_payload.py --board boards/$(1).json --os win2k --stage-dist $(DIST_ROOT)/$(1)/win2k $(DIST2K) $(BUILD)/boards/$(1)/win2k/payload_data.h $$@
 
-$(BUILD2K)/installer/x2l2k.o: installer/x2l2k.c $(BUILD2K)/installer/payload2k_data.c | dirs2k
-	$(CC) $(CFLAGS_APP) -I$(BUILD2K)/installer -c $< -o $@
+$(BUILD)/boards/$(1)/win2k/payload_data.o: $(BUILD)/boards/$(1)/win2k/payload_data.c
+	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win2k -c $$< -o $$@
 
-$(INSTALLER2K): $(BUILD2K)/installer/x2l2k.o $(BUILD2K)/installer/payload2k_data.o $(CRT_OBJ) tools/pe_fixup.py | dirs2k
+$(BUILD)/boards/$(1)/win2k/inst2k.o: installer/inst2k.c $(BUILD)/boards/$(1)/win2k/payload_data.c
+	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win2k -c $$< -o $$@
+
+$(DIST_ROOT)/$(1)/win2k/$(EXE2K_$(1)): $(BUILD)/boards/$(1)/win2k/inst2k.o $(BUILD)/boards/$(1)/win2k/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
+	@mkdir -p $(DIST_ROOT)/$(1)/win2k
 	$(CC) -nostdlib -Wl,--subsystem,windows:5.0 -Wl,--entry,_WinMainCRTStartup@0 -Wl,--strip-debug \
-		$(BUILD2K)/installer/x2l2k.o $(BUILD2K)/installer/payload2k_data.o $(CRT_OBJ) \
-		-lkernel32 -luser32 -lgdi32 -ladvapi32 -lsetupapi -lnewdev -o $@
-	$(PYTHON) tools/pe_fixup.py --win2k --gui $@
+		$(BUILD)/boards/$(1)/win2k/inst2k.o $(BUILD)/boards/$(1)/win2k/payload_data.o $(CRT_OBJ) \
+		-lkernel32 -luser32 -lgdi32 -ladvapi32 -lsetupapi -lnewdev -o $$@
+	$(PYTHON) tools/pe_fixup.py --win2k --gui $$@
 
-$(BUILDXP64)/installer/payloadxp64_data.c: $(TARGETSXP64) $(DIST_INFSXP64) installer/pack_payload.py | dirsxp64
-	$(PYTHON) installer/pack_payload.py --os winxp64 $(DISTXP64) $(BUILDXP64)/installer/payloadxp64_data.h $@
+$(1)-win2k: drivers-win2k $(DIST_ROOT)/$(1)/win2k/$(EXE2K_$(1))
+	$(PYTHON) tools/verify_win2k.py --board boards/$(1).json $(DIST_ROOT)/$(1)/win2k
 
-$(BUILDXP64)/installer/payloadxp64_data.o: $(BUILDXP64)/installer/payloadxp64_data.c | dirsxp64
-	$(CC64) $(CFLAGS_APPXP64) -I$(BUILDXP64)/installer -c $< -o $@
+$(BUILD)/boards/$(1)/winxp64/payload_data.c: boards/$(1).json $(TARGETSXP64) $(DIST_INFSXP64) installer/pack_payload.py | dirsxp64
+	@mkdir -p $(BUILD)/boards/$(1)/winxp64 $(DIST_ROOT)/$(1)/winxp64
+	$(PYTHON) installer/pack_payload.py --board boards/$(1).json --os winxp64 --stage-dist $(DIST_ROOT)/$(1)/winxp64 $(DISTXP64) $(BUILD)/boards/$(1)/winxp64/payload_data.h $$@
 
-$(BUILDXP64)/installer/x2lxp64.o: installer/x2l2k.c $(BUILDXP64)/installer/payloadxp64_data.c | dirsxp64
-	$(CC64) $(CFLAGS_APPXP64) -I$(BUILDXP64)/installer -c $< -o $@
+$(BUILD)/boards/$(1)/winxp64/payload_data.o: $(BUILD)/boards/$(1)/winxp64/payload_data.c
+	$(CC64) $(CFLAGS_APPXP64) -I$(BUILD)/boards/$(1)/winxp64 -c $$< -o $$@
 
-$(INSTALLERXP64): $(BUILDXP64)/installer/x2lxp64.o $(BUILDXP64)/installer/payloadxp64_data.o $(CRT_OBJ_XP64) tools/pe_fixup.py | dirsxp64
+$(BUILD)/boards/$(1)/winxp64/instxp64.o: installer/inst2k.c $(BUILD)/boards/$(1)/winxp64/payload_data.c
+	$(CC64) $(CFLAGS_APPXP64) -I$(BUILD)/boards/$(1)/winxp64 -c $$< -o $$@
+
+$(DIST_ROOT)/$(1)/winxp64/$(EXEXP64_$(1)): $(BUILD)/boards/$(1)/winxp64/instxp64.o $(BUILD)/boards/$(1)/winxp64/payload_data.o $(CRT_OBJ_XP64) tools/pe_fixup.py
+	@mkdir -p $(DIST_ROOT)/$(1)/winxp64
 	$(CC64) -nostdlib -Wl,--subsystem,windows:5.2 -Wl,--entry,WinMainCRTStartup -Wl,--strip-debug \
-		$(BUILDXP64)/installer/x2lxp64.o $(BUILDXP64)/installer/payloadxp64_data.o $(CRT_OBJ_XP64) \
-		-lkernel32 -luser32 -lgdi32 -ladvapi32 -lsetupapi -lnewdev -o $@
-	$(PYTHON) tools/pe_fixup.py --winxp64 --gui $@
+		$(BUILD)/boards/$(1)/winxp64/instxp64.o $(BUILD)/boards/$(1)/winxp64/payload_data.o $(CRT_OBJ_XP64) \
+		-lkernel32 -luser32 -lgdi32 -ladvapi32 -lsetupapi -lnewdev -o $$@
+	$(PYTHON) tools/pe_fixup.py --winxp64 --gui $$@
 
-verify: $(TARGETS) $(DIST_INFS) $(INSTALLER)
-	$(PYTHON) tools/verify_win98.py $(DIST)
+$(1)-winxp64: drivers-winxp64 $(DIST_ROOT)/$(1)/winxp64/$(EXEXP64_$(1))
+	$(PYTHON) tools/verify_winxp64.py --board boards/$(1).json $(DIST_ROOT)/$(1)/winxp64
 
-verify-win2k: $(TARGETS2K) $(DIST_INFS2K) $(INSTALLER2K)
-	$(PYTHON) tools/verify_win2k.py $(DIST2K)
+$(BUILD)/boards/$(1)/nt4/payload_data.c: boards/$(1).json $(TARGETSNT4) $(DIST_INFSNT4) installer/pack_payload.py | dirsnt4
+	@mkdir -p $(BUILD)/boards/$(1)/nt4 $(DIST_ROOT)/$(1)/nt4
+	$(PYTHON) installer/pack_payload.py --board boards/$(1).json --os nt4 --stage-dist $(DIST_ROOT)/$(1)/nt4 $(DISTNT4) $(BUILD)/boards/$(1)/nt4/payload_data.h $$@
 
-verify-winxp64: $(TARGETSXP64) $(DIST_INFSXP64) $(INSTALLERXP64)
-	$(PYTHON) tools/verify_winxp64.py $(DISTXP64)
+$(BUILD)/boards/$(1)/nt4/payload_data.o: $(BUILD)/boards/$(1)/nt4/payload_data.c
+	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/nt4 -c $$< -o $$@
+
+$(BUILD)/boards/$(1)/nt4/instnt4.o: installer/instnt4.c $(BUILD)/boards/$(1)/nt4/payload_data.c
+	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/nt4 -c $$< -o $$@
+
+$(DIST_ROOT)/$(1)/nt4/$(EXENT4_$(1)): $(BUILD)/boards/$(1)/nt4/instnt4.o $(BUILD)/boards/$(1)/nt4/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
+	@mkdir -p $(DIST_ROOT)/$(1)/nt4
+	$(CC) -nostdlib -Wl,--subsystem,windows:4.0 -Wl,--entry,_WinMainCRTStartup@0 -Wl,--strip-debug \
+		$(BUILD)/boards/$(1)/nt4/instnt4.o $(BUILD)/boards/$(1)/nt4/payload_data.o $(CRT_OBJ) \
+		-lkernel32 -luser32 -lgdi32 -ladvapi32 -o $$@
+	$(PYTHON) tools/pe_fixup.py --gui $$@
+
+$(1)-nt4: drivers-nt4 $(DIST_ROOT)/$(1)/nt4/$(EXENT4_$(1))
+	$(PYTHON) tools/verify_nt4.py --board boards/$(1).json $(DIST_ROOT)/$(1)/nt4
+
+$(1): $(1)-win98 $(1)-win2k $(1)-winxp64 $(1)-nt4
+endef
+
+$(foreach b,$(BOARDS),$(eval $(call BOARD_RULES,$(b))))
 
 HOST_CC     ?= gcc
 HOST_CFLAGS := -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined
+HOST_VMHAL_CFLAGS := -m32 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined \
+                     -D_X86_=1 -D_WIN32 -D__MINGW32__ -D__int64='long long' \
+                     -D__cdecl='__attribute__((cdecl))' -D__stdcall='__attribute__((stdcall))' \
+                     -D__fastcall='__attribute__((fastcall))' -D'__declspec(x)=' \
+                     -DWINAPI='__attribute__((stdcall))' \
+                     -DCreateFileA=mock_CreateFileA -DDeviceIoControl=mock_DeviceIoControl \
+                     -DCloseHandle=mock_CloseHandle -DGetCurrentProcessId=mock_GetCurrentProcessId \
+                     -DGetTickCount=mock_GetTickCount -DSleep=mock_Sleep \
+                     -DDisableThreadLibraryCalls=mock_DisableThreadLibraryCalls \
+                     -isystem /usr/i686-w64-mingw32/include -Idrivers/display_igfx -Idrivers/display_igfx2k
 
 host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
 	@mkdir -p $(BUILD)/host_tests
@@ -249,18 +337,21 @@ host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
 	$(BUILD)/host_tests/test_d3d_rast
 	$(HOST_CC) $(HOST_CFLAGS) -Icommon tests/host/test_rebios_mtrr.c -o $(BUILD)/host_tests/test_rebios_mtrr
 	$(BUILD)/host_tests/test_rebios_mtrr
+	$(HOST_CC) $(HOST_VMHAL_CFLAGS) tests/host/test_vmhal9x.c drivers/display_igfx/vmhal9x.c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILD)/host_tests/test_vmhal9x
+	$(BUILD)/host_tests/test_vmhal9x
 	$(PYTHON) tools/verify_abi.py
+	$(PYTHON) tools/verify_manifests.py
 
 # Bare-metal hardware-core tests in QEMU (no Windows needed)
 qemu-tests:
 	$(MAKE) -C tests/qemu check
 
-compile_commands.json: $(NDIS_FIX) $(NDIS_FIX_XP64) $(BUILD)/installer/payload_data.c $(BUILDXP64)/installer/payloadxp64_data.c tools/gen_compile_commands.py
+compile_commands.json: $(NDIS_FIX) $(NDIS_FIX_XP64) $(BUILD)/boards/x2l/win98/payload_data.c $(BUILD)/boards/x2l/winxp64/payload_data.c $(BUILD)/boards/x2l/nt4/payload_data.c tools/gen_compile_commands.py
 	$(PYTHON) tools/gen_compile_commands.py $@
 
 analyze: compile_commands.json tools/analyze.py
 	$(PYTHON) tools/analyze.py
 
 clean:
-	rm -rf $(BUILD) $(BUILD2K) $(BUILDXP64) $(DIST_ROOT)
+	rm -rf $(BUILD) $(BUILD2K) $(BUILDXP64) $(BUILDNT4) $(DIST_ROOT)
 	$(MAKE) -C tests/qemu clean

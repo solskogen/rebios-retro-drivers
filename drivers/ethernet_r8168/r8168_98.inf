@@ -5,7 +5,7 @@ Signature="$CHICAGO$"
 Class=Net
 ClassGUID={4d36e972-e325-11ce-bfc1-08002be10318}
 Provider=%Mfg%
-DriverVer=12/16/2026,1.2.0.0
+DriverVer=12/22/2026,1.2.0.1
 
 [DestinationDirs]
 R8168.CopyFiles=11
@@ -55,6 +55,6 @@ HKR,NDIS,MinorNdisVersion,1,00
 r8168_98.sys
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Realtek)"
-DiskName="Radxa X2L Windows 98 Driver Disk"
+Mfg="ReBIOS Retro Drivers (Realtek)"
+DiskName="ReBIOS Retro Windows 98 Driver Disk"
 RTL8168.DeviceDesc="Realtek RTL8111/8168h PCIe Gigabit Ethernet Controller (Win98)"

@@ -1,5 +1,5 @@
-; igfx98.inf - Windows 98 / 98SE Display Driver for Intel Gemini Lake UHD Graphics 600
-; Device: PCI\VEN_8086&DEV_3185 (Radxa X2L, Intel Celeron J4125)
+; igfx98.inf - Windows 98 / 98SE Display Driver for Intel Integrated Graphics (GLK / ADL-N)
+; Devices: PCI\VEN_8086&DEV_3185 (Gemini Lake UHD 600), PCI\VEN_8086&DEV_46D4 (Alder Lake-N)
 ;
 ; Installs the DIBENG-based 16-bit display minidriver (igfx98.drv) and 32-bit
 ; VBE 2.0/3.0 + UEFI GOP MiniVDD (igfx98.vxd), adapted from VMDisp9x (MIT).
@@ -11,14 +11,14 @@ Signature="$CHICAGO$"
 Class=DISPLAY
 ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/15/2026,4.2026.0.1
+DriverVer=12/22/2026,4.2026.0.2
 
 [DestinationDirs]
 DefaultDestDir=11 ; LDID_SYS (WINDOWS\SYSTEM)
 Igfx.Copy=11
 
 [SourceDisksNames]
-1="Radxa X2L Win98 Display Driver Disk",,0
+1="ReBIOS Retro Windows 98 Display Driver Disk",,0
 
 [SourceDisksFiles]
 igfx98.drv=1
@@ -29,7 +29,8 @@ vmhal9x.dll=1
 %Mfg%=IntelGfx
 
 [IntelGfx]
-%Igfx.DeviceDesc%=Igfx, PCI\VEN_8086&DEV_3185
+%Igfx.GLK.DeviceDesc%=Igfx, PCI\VEN_8086&DEV_3185
+%Igfx.ADLN.DeviceDesc%=Igfx, PCI\VEN_8086&DEV_46D4
 
 [Igfx]
 CopyFiles=Igfx.Copy
@@ -127,5 +128,6 @@ HKLM,Software\vmdisp9x\vesa,DosWindowSetMode,,0
 HKLM,Software\vmdisp9x\vesa,HWDoubleBuffer,,0
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Intel Display)"
-Igfx.DeviceDesc="Intel UHD Graphics 600 / Gemini Lake (VBE/GOP Win98 Display Driver)"
+Mfg="ReBIOS Retro Drivers (Intel Display)"
+Igfx.GLK.DeviceDesc="Intel UHD Graphics 600 / Gemini Lake (VBE/GOP Win98 Display Driver)"
+Igfx.ADLN.DeviceDesc="Intel Alder Lake-N Graphics (VBE/GOP Win98 Display Driver)"

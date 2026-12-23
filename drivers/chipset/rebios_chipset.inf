@@ -1,19 +1,19 @@
-; x2l_chipset.inf - Windows 98 / 98SE Chipset INF for Radxa X2L (Intel Gemini Lake)
-; Covers PCIe Root Ports (Bus 01 NVMe, Bus 02 RTL8168h, Bus 03 M.2 E-Key),
-; LPC/ISA Bridge, SDIO Host Controller, and hidden PMC SRAM / SPI Flash if exposed.
-; Note: Host Bridge (8086:31F0) is bound by hwp98.inf for Intel HWP/EIST turbo.
+; rebios_chipset.inf - Windows 98 / 98SE Chipset INF for Intel ReBIOS Boards (GLK / ADL-N)
+; Covers PCIe Root Ports, LPC/eSPI Bridges, SDIO Host Controller, and Shared SRAM.
+; Note: GLK Host Bridge (8086:31F0) is bound by hwp98.inf for Intel HWP/EIST turbo.
 
 [Version]
 Signature="$CHICAGO$"
 Class=System
 ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,1.1.0.0
+DriverVer=12/22/2026,1.2.0.0
 
 [Manufacturer]
-%Mfg%=IntelGlk
+%Mfg%=IntelChipset
 
-[IntelGlk]
+[IntelChipset]
+; Intel Gemini Lake (Radxa X2L)
 %PCI\VEN_8086&DEV_31D8.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_31D8
 %PCI\VEN_8086&DEV_31D6.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_31D6
 %PCI\VEN_8086&DEV_31D7.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_31D7
@@ -21,6 +21,11 @@ DriverVer=12/20/2026,1.1.0.0
 %PCI\VEN_8086&DEV_31D0.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_31D0
 %PCI\VEN_8086&DEV_3192.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_3192
 %PCI\VEN_8086&DEV_3196.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_3196
+; Intel Alder Lake-N (LattePanda Iota)
+%PCI\VEN_8086&DEV_461C.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_461C
+%PCI\VEN_8086&DEV_54BE.DeviceDesc%=PCI_BRIDGE_DRV,PCI\VEN_8086&DEV_54BE
+%PCI\VEN_8086&DEV_5481.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_5481
+%PCI\VEN_8086&DEV_54EF.DeviceDesc%=NO_DRV,PCI\VEN_8086&DEV_54EF
 
 [NO_DRV]
 AddReg=NO_DRV.AddReg
@@ -28,7 +33,6 @@ AddReg=NO_DRV.AddReg
 [NO_DRV.AddReg]
 HKR,,DevLoader,,*CONFIGMG
 
-; PCIe Root Ports are the parents of NVMe (bus 01), RTL8168h (bus 02), and M.2 E-Key (bus 03).
 ; In Windows 98 (MACHINE2.INF [PCI_BRIDGE_DRV]), PCI-to-PCI bridges MUST NOT
 ; set DevLoader=*CONFIGMG or Enumerator=pci.vxd so PCI.VXD natively enumerates
 ; secondary buses. Delete any stale values from earlier installs.
@@ -43,7 +47,7 @@ HKR,,Enumerator
 ExcludeFromSelect=*
 
 [Strings]
-Mfg="Radxa X2L Win98 Project (Intel Gemini Lake)"
+Mfg="ReBIOS Retro Drivers (Intel Chipset)"
 PCI\VEN_8086&DEV_31D8.DeviceDesc="Intel Gemini Lake PCI Express Root Port (Bus 01 / NVMe)"
 PCI\VEN_8086&DEV_31D6.DeviceDesc="Intel Gemini Lake PCI Express Root Port (Bus 02 / GbE)"
 PCI\VEN_8086&DEV_31D7.DeviceDesc="Intel Gemini Lake PCI Express Root Port (Bus 03 / M.2)"
@@ -51,3 +55,7 @@ PCI\VEN_8086&DEV_31E8.DeviceDesc="Intel Gemini Lake LPC / ISA Bridge"
 PCI\VEN_8086&DEV_31D0.DeviceDesc="Intel Gemini Lake SDIO Host Controller"
 PCI\VEN_8086&DEV_3192.DeviceDesc="Intel Gemini Lake PMC Shared SRAM"
 PCI\VEN_8086&DEV_3196.DeviceDesc="Intel Gemini Lake PCH SPI Controller"
+PCI\VEN_8086&DEV_461C.DeviceDesc="Intel Alder Lake-N Host Bridge / DRAM Registers"
+PCI\VEN_8086&DEV_54BE.DeviceDesc="Intel Alder Lake-N PCI Express Root Port #7"
+PCI\VEN_8086&DEV_5481.DeviceDesc="Intel Alder Lake-N PCH eSPI / LPC Bridge"
+PCI\VEN_8086&DEV_54EF.DeviceDesc="Intel Alder Lake-N PCH Shared SRAM"

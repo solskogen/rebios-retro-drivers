@@ -6,7 +6,7 @@ Signature="$WINDOWS NT$"
 Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/20/2026,5.1.0.0
+DriverVer=12/22/2026,5.1.0.1
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -46,7 +46,7 @@ AddReg=Ahci.PnP
 HKR,"Parameters\PnpInterface","5",0x00010001,1
 
 [Strings]
-Mfg="Radxa X2L Win2k Project (SATA AHCI)"
-DiskName="Radxa X2L Windows 2000 Driver Disk"
+Mfg="ReBIOS Retro Drivers (SATA AHCI)"
+DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
 PCI\VEN_8086&DEV_31E3.DeviceDesc="Intel Gemini Lake SATA AHCI Controller (Win2k)"
 PCI\CC_010601.DeviceDesc="Standard SATA AHCI 1.0 Controller (Win2k)"

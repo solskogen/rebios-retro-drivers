@@ -199,6 +199,13 @@ static VOID NTAPI AhciWatchdog(PVOID HwDeviceExtension) {
     ScsiPortNotification(RequestTimerCall, HwDeviceExtension, AhciWatchdog, AHCI_WD_PERIOD_US);
 }
 
+#ifdef WINNT4
+typedef struct _AHCI_NT4_SCAN {
+    ULONG LastBus;
+    ULONG NextDevFn;
+} AHCI_NT4_SCAN;
+#endif
+
 static ULONG NTAPI HwFindAdapter(
     PVOID HwDeviceExtension,
     PVOID Context,
@@ -210,11 +217,10 @@ static ULONG NTAPI HwFindAdapter(
     PAHCI_DEV_EXT e = (PAHCI_DEV_EXT)HwDeviceExtension;
     PACCESS_RANGE abarRange = NULL;
     PVOID uncached;
-    UCHAR pciCfg[40];
+    UCHAR pciCfg[64];
     ULONG bar5Phys = 0u;
     ULONG i;
 
-    UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(BusInformation);
     UNREFERENCED_PARAMETER(ArgumentString);
 
@@ -222,6 +228,72 @@ static ULONG NTAPI HwFindAdapter(
     if (ConfigInfo->NumberOfAccessRanges == 0) {
         return SP_RETURN_NOT_FOUND;
     }
+
+#ifdef WINNT4
+    {
+        AHCI_NT4_SCAN *scan = (AHCI_NT4_SCAN *)Context;
+        ULONG bus = ConfigInfo->SystemIoBusNumber;
+        BOOLEAN found = FALSE;
+        ULONG devFn;
+
+        if (!scan) {
+            return SP_RETURN_NOT_FOUND;
+        }
+        if (scan->LastBus != bus) {
+            scan->LastBus = bus;
+            scan->NextDevFn = 0u;
+        }
+        for (devFn = scan->NextDevFn; devFn < 256u; devFn++) {
+            ULONG dev = devFn >> 3;
+            ULONG fn  = devFn & 7u;
+            ULONG slot = (fn << 5) | dev;
+            USHORT vid;
+
+            for (i = 0u; i < sizeof(pciCfg); i++) pciCfg[i] = 0u;
+            if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
+                                   bus, slot, pciCfg, sizeof(pciCfg)) != sizeof(pciCfg)) {
+                if (fn == 0u) devFn |= 7u;
+                continue;
+            }
+            vid = (USHORT)pciCfg[0] | ((USHORT)pciCfg[1] << 8);
+            if (vid == 0xFFFFu || vid == 0x0000u) {
+                if (fn == 0u) devFn |= 7u;
+                continue;
+            }
+            if (pciCfg[11] == 0x01u && pciCfg[10] == 0x06u && pciCfg[9] == 0x01u) {
+                ULONG rawBar5 = (ULONG)pciCfg[0x24] | ((ULONG)pciCfg[0x25] << 8) |
+                                ((ULONG)pciCfg[0x26] << 16) | ((ULONG)pciCfg[0x27] << 24);
+                ULONG phys5 = rawBar5 & ~0x0Fu;
+                if ((rawBar5 & 0x01u) == 0u && phys5 != 0u) {
+                    UCHAR irqLine = pciCfg[0x3C];
+                    PACCESS_RANGE r0 = &((*ConfigInfo->AccessRanges)[0]);
+                    ConfigInfo->SlotNumber = slot;
+                    r0->RangeStart.LowPart = phys5;
+                    r0->RangeStart.HighPart = 0;
+                    r0->RangeLength = 0x2000u;
+                    r0->RangeInMemory = TRUE;
+                    if (irqLine > 0u && irqLine < 0xFFu) {
+                        ConfigInfo->BusInterruptLevel = irqLine;
+                        ConfigInfo->InterruptMode = LevelSensitive;
+                    }
+                    scan->NextDevFn = devFn + 1u;
+                    *Again = TRUE;
+                    found = TRUE;
+                    break;
+                }
+            }
+            if (fn == 0u && (pciCfg[0x0E] & 0x80u) == 0u) {
+                devFn |= 7u;
+            }
+        }
+        if (!found) {
+            scan->NextDevFn = 256u;
+            return SP_RETURN_NOT_FOUND;
+        }
+    }
+#else
+    UNREFERENCED_PARAMETER(Context);
+#endif
 
     for (i = 0u; i < sizeof(pciCfg); i++) pciCfg[i] = 0u;
     if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
@@ -635,7 +707,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     return TRUE;
 }
 
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
 static SCSI_ADAPTER_CONTROL_STATUS NTAPI AhciAdapterControl(
     PVOID HwDeviceExtension,
     SCSI_ADAPTER_CONTROL_TYPE ControlType,
@@ -693,9 +765,13 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     ULONG i;
     PUCHAR p = (PUCHAR)&hwInit;
 
+#ifdef WINNT4
+    static AHCI_NT4_SCAN s_nt4Scan;
+#endif
+
     for (i = 0u; i < sizeof(hwInit); i++) p[i] = 0;
 
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
     hwInit.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
     hwInit.HwAdapterControl = AhciAdapterControl;
 #else
@@ -708,7 +784,7 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     hwInit.HwFindAdapter = HwFindAdapter;
     hwInit.HwResetBus = HwResetBus;
     hwInit.DeviceExtensionSize = sizeof(AHCI_DEV_EXT);
-#ifdef WIN2K
+#if defined(WIN2K) && !defined(WINNT4)
     hwInit.NumberOfAccessRanges = 6;
 #else
     hwInit.NumberOfAccessRanges = 1;
@@ -719,5 +795,11 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     hwInit.VendorIdLength = 0;
     hwInit.DeviceIdLength = 0;
 
+#ifdef WINNT4
+    s_nt4Scan.LastBus = 0xFFFFFFFFu;
+    s_nt4Scan.NextDevFn = 0u;
+    return ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, &s_nt4Scan);
+#else
     return ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, NULL);
+#endif
 }

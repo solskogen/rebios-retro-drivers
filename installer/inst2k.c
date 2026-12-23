@@ -1,19 +1,13 @@
 /*
- * x2l2k.c - Self-Contained Windows 2000 SP4 / Windows XP (32-bit & x64) Driver Pack Installer
- *           for Radxa X2L (Intel Celeron J4125 / Gemini Lake)
+ * inst2k.c - Unified Self-Contained Windows 2000 SP4 / Windows XP (32-bit & x64)
+ *            Driver Pack Installer for ReBIOS Retro Drivers
  *
- * Toolchain: i686-w64-mingw32-gcc / x86_64-w64-mingw32-gcc -nostdlib (freestanding Win32/Win64 GUI/CLI app).
+ * Board metadata, payload manifest, boot-start services, and CriticalDeviceDatabase
+ * bindings are generated per board into payload_data.h / payload_data.c from
+ * boards/<board>.json.
+ *
+ * Toolchain: i686-w64-mingw32-gcc / x86_64-w64-mingw32-gcc -nostdlib (freestanding).
  * Target OS: Windows 2000 SP4 (NT 5.0+), Windows XP (NT 5.1), Windows XP x64 (NT 5.2 AMD64).
- *
- * CLI flags (case-insensitive):
- *   /S or /SILENT     Unattended silent install of selected groups (writes INSTALL.LOG)
- *   /NOREBOOT         Do not prompt to restart Windows on completion
- *   /NOIGFX           Skip Display driver (igfx2k.sys + igfx2kd.dll)
- *   /XHCITAKEOVER     Enable xHCI full USB 3.0 takeover (internal disk boot only)
- *   /PREPAREBOOT      Pre-stage nvme2k + ahci2k + emmc2k + xhci2k + usbsto2k as Start=0 + CriticalDeviceDatabase
- *                     (run inside QEMU/VirtualBox before moving disk to Radxa X2L)
- *   /EXTRACT:<dir>    Extract all embedded drivers & INFs to <dir> only
- *   /? or /H          Show command-line usage
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -21,23 +15,7 @@
 #include <setupapi.h>
 #include <newdev.h>
 #include <stddef.h>
-#ifdef WINXP64
-#include "payloadxp64_data.h"
-#define INSTALLER_TITLE      "Radxa X2L - Windows XP x64 (64-bit) Driver Installer"
-#define INSTALLER_SHORT_NAME "Radxa X2L XP x64 Installer"
-#define INSTALLER_CLASS_NAME "X2LXP64_INSTALLER"
-#define INSTALLER_STAGE_DIR  "X2LXP64"
-#define INSTALLER_BANNER     "=== Radxa X2L Windows XP x64 (64-bit) Driver Installer ==="
-#define INSTALLER_EXE_NAME   "x2lxp64.exe"
-#else
-#include "payload2k_data.h"
-#define INSTALLER_TITLE      "Radxa X2L - Windows 2000 SP4 / XP (32-bit) Driver Installer"
-#define INSTALLER_SHORT_NAME "Radxa X2L Win2k/XP Installer"
-#define INSTALLER_CLASS_NAME "X2L2K_INSTALLER"
-#define INSTALLER_STAGE_DIR  "X2L2K"
-#define INSTALLER_BANNER     "=== Radxa X2L Windows 2000 SP4 / XP (32-bit) Driver Installer ==="
-#define INSTALLER_EXE_NAME   "x2l2k.exe"
-#endif
+#include "payload_data.h"
 
 #ifndef INSTALLFLAG_FORCE
 #define INSTALLFLAG_FORCE 0x00000001u
@@ -71,13 +49,13 @@
 #define NUM_GROUPS           7
 
 static const char * const g_GroupLabels[NUM_GROUPS] = {
-    "Chipset / PCIe bridges / ACPI stubs (2 INFs)",
-    "Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvme2k / ahci2k / emmc2k)",
-    "Intel xHCI USB 3.0 (xhci2k.sys + usbsto2k.sys boot BOT)",
-    "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda2k.sys)",
-    "Intel UHD 600 Display Miniport (igfx2k.sys + shadow igfx2kd.dll)",
-    "Networking: Realtek RTL8111H / RTL8168h PCIe GbE (r8168_2k.sys)",
-    "Platform buses, HWP && RP2040 (I2C, UART, SPI, SMBus, TXE, HWP, GPIO)"
+    BOARD_GROUP_LABEL_0,
+    BOARD_GROUP_LABEL_1,
+    BOARD_GROUP_LABEL_2,
+    BOARD_GROUP_LABEL_3,
+    BOARD_GROUP_LABEL_4,
+    BOARD_GROUP_LABEL_5,
+    BOARD_GROUP_LABEL_6
 };
 
 /* Global static buffers (keep stack frames tiny to avoid __chkstk) */
@@ -100,6 +78,9 @@ static char   g_StageDir[MAX_PATH];
 static char   g_LogBuf[32768];
 static DWORD  g_LogLen = 0;
 static char   g_TmpPath[MAX_PATH];
+static char   g_KeyBuf[256];
+static char   g_SubKeyBuf[256];
+static char   g_ImgPathBuf[256];
 static char   g_IdBuf[2048];
 static char   g_LineBuf[512];
 static unsigned char g_InfBuf[8192];
@@ -332,14 +313,6 @@ static void patch_xhci_takeover_inf(const char *path) {
 
 /* ---- Extraction & Installation ------------------------------------------ */
 
-static BOOL is_boot_storage_file(const char *name) {
-    return (s_cmp_ci(name, "nvme2k.sys")   == 0 || s_cmp_ci(name, "nvme2k.inf")   == 0 ||
-            s_cmp_ci(name, "ahci2k.sys")   == 0 || s_cmp_ci(name, "ahci2k.inf")   == 0 ||
-            s_cmp_ci(name, "emmc2k.sys")   == 0 || s_cmp_ci(name, "emmc2k.inf")   == 0 ||
-            s_cmp_ci(name, "xhci2k.sys")   == 0 || s_cmp_ci(name, "xhci2k.inf")   == 0 ||
-            s_cmp_ci(name, "usbsto2k.sys") == 0 || s_cmp_ci(name, "usbsto2k.inf") == 0);
-}
-
 static BOOL extract_payload(const char *destDir, unsigned int groupMask, BOOL patchTakeover, BOOL bootOnly) {
     unsigned int i;
     BOOL ok = TRUE;
@@ -347,7 +320,7 @@ static BOOL extract_payload(const char *destDir, unsigned int groupMask, BOOL pa
     for (i = 0; i < PAYLOAD_COUNT; i++) {
         const PAYLOAD_ENTRY *e = &g_PayloadEntries[i];
         if ((e->group_mask & groupMask) == 0u) continue;
-        if (bootOnly && !is_boot_storage_file(e->name)) continue;
+        if (bootOnly && !(e->flags & PAYLOAD_FLAG_BOOT_STORAGE)) continue;
         s_join_path(g_TmpPath, sizeof(g_TmpPath), destDir, e->name);
         if (!write_file_bytes(g_TmpPath, e->data, e->size)) {
             s_copy(g_LineBuf, sizeof(g_LineBuf), "ERROR: failed to write ");
@@ -468,7 +441,7 @@ static void request_reboot_if_needed(BOOL needReboot) {
     if (!g_bSilent) {
         if (MessageBoxA(g_hMainWnd,
                         "Drivers installed. Restart Windows now to complete installation?",
-                        INSTALLER_SHORT_NAME,
+                        BOARD_SHORT_NAME,
                         MB_YESNO | MB_ICONQUESTION) != IDYES) {
             return;
         }
@@ -529,180 +502,108 @@ static BOOL copy_sys_to_drivers(const char *fileName) {
 }
 
 static BOOL register_safeboot_storage(void) {
-    static const char * const kKeys[] = {
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\nvme2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\ahci2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\emmc2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\xhci2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\usbsto2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\nvme2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\ahci2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\emmc2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\xhci2k.sys",
-        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\usbsto2k.sys"
-    };
     BOOL ok = TRUE;
     unsigned int i;
-    for (i = 0; i < (sizeof(kKeys) / sizeof(kKeys[0])); i++) {
-        if (!reg_write_str(HKEY_LOCAL_MACHINE, kKeys[i], NULL, REG_SZ, "Driver")) {
+    for (i = 0; i < BOOT_SVC_COUNT; i++) {
+        const BOOT_SERVICE_ENTRY *svc = &g_BootServices[i];
+        s_copy(g_KeyBuf, sizeof(g_KeyBuf), "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\");
+        s_cat(g_KeyBuf, sizeof(g_KeyBuf), svc->sys_file);
+        if (!reg_write_str(HKEY_LOCAL_MACHINE, g_KeyBuf, NULL, REG_SZ, "Driver")) {
+            ok = FALSE;
+        }
+        s_copy(g_KeyBuf, sizeof(g_KeyBuf), "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\");
+        s_cat(g_KeyBuf, sizeof(g_KeyBuf), svc->sys_file);
+        if (!reg_write_str(HKEY_LOCAL_MACHINE, g_KeyBuf, NULL, REG_SZ, "Driver")) {
             ok = FALSE;
         }
     }
-    log_line(ok ? "  OK: SafeBoot\\Minimal + Network entries for nvme2k, ahci2k, emmc2k, xhci2k & usbsto2k"
+    log_line(ok ? "  OK: SafeBoot\\Minimal + Network entries registered for boot storage drivers"
                 : "  WARN: failed writing one or more SafeBoot entries for storage drivers");
     return ok;
 }
 
 static BOOL prepare_boot_storage(void) {
     BOOL ok = TRUE;
-    static const char kNvmeSvc[]   = "SYSTEM\\CurrentControlSet\\Services\\nvme2k";
-    static const char kNvmePnp[]   = "SYSTEM\\CurrentControlSet\\Services\\nvme2k\\Parameters\\PnpInterface";
-    static const char kAhciSvc[]   = "SYSTEM\\CurrentControlSet\\Services\\ahci2k";
-    static const char kAhciPnp[]   = "SYSTEM\\CurrentControlSet\\Services\\ahci2k\\Parameters\\PnpInterface";
-    static const char kXhciSvc[]   = "SYSTEM\\CurrentControlSet\\Services\\xhci2k";
-    static const char kXhciPar[]   = "SYSTEM\\CurrentControlSet\\Services\\xhci2k\\Parameters";
-    static const char kStorSvc[]   = "SYSTEM\\CurrentControlSet\\Services\\usbsto2k";
-    static const char kStorPar[]   = "SYSTEM\\CurrentControlSet\\Services\\usbsto2k\\Parameters";
-    static const char kEmmcSvc[]   = "SYSTEM\\CurrentControlSet\\Services\\emmc2k";
-    static const char kEmmcPnp[]   = "SYSTEM\\CurrentControlSet\\Services\\emmc2k\\Parameters\\PnpInterface";
-    static const char kCddNvme1[]  = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\pci#ven_8086&dev_f1a5";
-    static const char kCddNvme2[]  = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\pci#cc_010802";
-    static const char kCddAhci1[]  = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\pci#ven_8086&dev_31e3";
-    static const char kCddAhci2[]  = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\pci#cc_010601";
-    static const char kCddXhci[]   = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\pci#ven_8086&dev_31a8";
-    static const char kCddBot[]    = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\lpusbstor#bot";
-    static const char kCddEmmc[]   = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\pci#ven_8086&dev_31cc";
-    static const char kCddSd[]     = "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\pci#ven_8086&dev_31ca";
-    static const char kClassUsb[]  = "{36FC9E60-C465-11CF-8056-444553540000}";
-    static const char kClassScsi[] = "{4D36E97B-E325-11CE-BFC1-08002BE10318}";
+    unsigned int i;
 
-    set_status("Preparing NVMe/AHCI/eMMC/USB boot-start drivers...");
-    log_line("--- Preparing boot-start storage drivers (NVMe + AHCI + eMMC + USB) ---");
+    set_status("Preparing boot-start storage drivers...");
+    log_line("--- Preparing boot-start storage drivers ---");
 
-    if (!copy_sys_to_drivers("nvme2k.sys")) ok = FALSE;
-    if (!copy_sys_to_drivers("ahci2k.sys")) ok = FALSE;
-    if (!copy_sys_to_drivers("emmc2k.sys")) ok = FALSE;
-    if (!copy_sys_to_drivers("xhci2k.sys")) ok = FALSE;
-    if (!copy_sys_to_drivers("usbsto2k.sys")) ok = FALSE;
+    for (i = 0; i < BOOT_SVC_COUNT; i++) {
+        const BOOT_SERVICE_ENTRY *svc = &g_BootServices[i];
+        BOOL svcOk;
 
-    /* nvme2k service (SCSI Miniport, Start=0, PnpInterface\5=1) */
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, kNvmeSvc, "Type", 1u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kNvmeSvc, "Start", 0u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kNvmeSvc, "ErrorControl", 1u) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kNvmeSvc, "Group", REG_SZ, "SCSI Miniport") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kNvmeSvc, "ImagePath", REG_EXPAND_SZ, "system32\\drivers\\nvme2k.sys") &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kNvmePnp, "5", 1u)) {
-        log_line("  OK: Services\\nvme2k (Start=0, SCSI Miniport, PnpInterface\\5=1)");
-    } else {
-        log_line("  ERROR: failed writing Services\\nvme2k registry keys");
-        ok = FALSE;
+        if (!copy_sys_to_drivers(svc->sys_file)) {
+            ok = FALSE;
+        }
+
+        s_copy(g_KeyBuf, sizeof(g_KeyBuf), "SYSTEM\\CurrentControlSet\\Services\\");
+        s_cat(g_KeyBuf, sizeof(g_KeyBuf), svc->service_name);
+        s_copy(g_ImgPathBuf, sizeof(g_ImgPathBuf), "system32\\drivers\\");
+        s_cat(g_ImgPathBuf, sizeof(g_ImgPathBuf), svc->sys_file);
+
+        svcOk = reg_write_dword(HKEY_LOCAL_MACHINE, g_KeyBuf, "Type", 1u) &&
+                reg_write_dword(HKEY_LOCAL_MACHINE, g_KeyBuf, "Start", 0u) &&
+                reg_write_dword(HKEY_LOCAL_MACHINE, g_KeyBuf, "ErrorControl", 1u) &&
+                reg_write_str(HKEY_LOCAL_MACHINE, g_KeyBuf, "Group", REG_SZ, svc->load_group) &&
+                reg_write_str(HKEY_LOCAL_MACHINE, g_KeyBuf, "ImagePath", REG_EXPAND_SZ, g_ImgPathBuf);
+
+        if (svcOk) {
+            if (svc->kind == BOOT_SVC_KIND_SCSI_PNP) {
+                s_copy(g_SubKeyBuf, sizeof(g_SubKeyBuf), g_KeyBuf);
+                s_cat(g_SubKeyBuf, sizeof(g_SubKeyBuf), "\\Parameters\\PnpInterface");
+                svcOk = reg_write_dword(HKEY_LOCAL_MACHINE, g_SubKeyBuf, "5", 1u);
+            } else if (svc->kind == BOOT_SVC_KIND_XHCI_BOOT) {
+                s_copy(g_SubKeyBuf, sizeof(g_SubKeyBuf), g_KeyBuf);
+                s_cat(g_SubKeyBuf, sizeof(g_SubKeyBuf), "\\Parameters");
+                svcOk = reg_write_dword(HKEY_LOCAL_MACHINE, g_SubKeyBuf, "EnableXhciTakeover", 1u) &&
+                        reg_write_dword(HKEY_LOCAL_MACHINE, g_SubKeyBuf, "BootUsbStorage", 1u);
+            } else if (svc->kind == BOOT_SVC_KIND_USBSTO_BOOT) {
+                s_copy(g_SubKeyBuf, sizeof(g_SubKeyBuf), g_KeyBuf);
+                s_cat(g_SubKeyBuf, sizeof(g_SubKeyBuf), "\\Parameters");
+                svcOk = reg_write_dword(HKEY_LOCAL_MACHINE, g_SubKeyBuf, "BootFixedDisk", 1u);
+            }
+        }
+
+        if (svcOk) {
+            s_copy(g_LineBuf, sizeof(g_LineBuf), "  OK: Services\\");
+            s_cat(g_LineBuf, sizeof(g_LineBuf), svc->service_name);
+            s_cat(g_LineBuf, sizeof(g_LineBuf), " (Start=0, ");
+            s_cat(g_LineBuf, sizeof(g_LineBuf), svc->load_group);
+            s_cat(g_LineBuf, sizeof(g_LineBuf), ")");
+            log_line(g_LineBuf);
+        } else {
+            s_copy(g_LineBuf, sizeof(g_LineBuf), "  ERROR: failed writing Services\\");
+            s_cat(g_LineBuf, sizeof(g_LineBuf), svc->service_name);
+            log_line(g_LineBuf);
+            ok = FALSE;
+        }
     }
 
-    /* ahci2k service (SCSI Miniport, Start=0, PnpInterface\5=1) */
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, kAhciSvc, "Type", 1u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kAhciSvc, "Start", 0u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kAhciSvc, "ErrorControl", 1u) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kAhciSvc, "Group", REG_SZ, "SCSI Miniport") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kAhciSvc, "ImagePath", REG_EXPAND_SZ, "system32\\drivers\\ahci2k.sys") &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kAhciPnp, "5", 1u)) {
-        log_line("  OK: Services\\ahci2k (Start=0, SCSI Miniport, PnpInterface\\5=1)");
-    } else {
-        log_line("  ERROR: failed writing Services\\ahci2k registry keys");
-        ok = FALSE;
-    }
-
-    /* xhci2k service (Boot Bus Extender, Start=0, Takeover=1, BootUsbStorage=1) */
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, kXhciSvc, "Type", 1u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kXhciSvc, "Start", 0u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kXhciSvc, "ErrorControl", 1u) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kXhciSvc, "Group", REG_SZ, "Boot Bus Extender") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kXhciSvc, "ImagePath", REG_EXPAND_SZ, "system32\\drivers\\xhci2k.sys") &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kXhciPar, "EnableXhciTakeover", 1u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kXhciPar, "BootUsbStorage", 1u)) {
-        log_line("  OK: Services\\xhci2k (Start=0, Boot Bus Extender, Takeover=1, BootUsbStorage=1)");
-    } else {
-        log_line("  ERROR: failed writing Services\\xhci2k registry keys");
-        ok = FALSE;
-    }
-
-    /* usbsto2k service (SCSI Miniport, Start=0, BootFixedDisk=1) */
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, kStorSvc, "Type", 1u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kStorSvc, "Start", 0u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kStorSvc, "ErrorControl", 1u) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kStorSvc, "Group", REG_SZ, "SCSI Miniport") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kStorSvc, "ImagePath", REG_EXPAND_SZ, "system32\\drivers\\usbsto2k.sys") &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kStorPar, "BootFixedDisk", 1u)) {
-        log_line("  OK: Services\\usbsto2k (Start=0, SCSI Miniport, BootFixedDisk=1)");
-    } else {
-        log_line("  ERROR: failed writing Services\\usbsto2k registry keys");
-        ok = FALSE;
-    }
-
-    /* emmc2k service (SCSI Miniport, Start=0, PnpInterface\5=1) */
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, kEmmcSvc, "Type", 1u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kEmmcSvc, "Start", 0u) &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kEmmcSvc, "ErrorControl", 1u) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kEmmcSvc, "Group", REG_SZ, "SCSI Miniport") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kEmmcSvc, "ImagePath", REG_EXPAND_SZ, "system32\\drivers\\emmc2k.sys") &&
-        reg_write_dword(HKEY_LOCAL_MACHINE, kEmmcPnp, "5", 1u)) {
-        log_line("  OK: Services\\emmc2k (Start=0, SCSI Miniport, PnpInterface\\5=1)");
-    } else {
-        log_line("  ERROR: failed writing Services\\emmc2k registry keys");
-        ok = FALSE;
-    }
-
-    /* CriticalDeviceDatabase bindings */
-    if (reg_write_str(HKEY_LOCAL_MACHINE, kCddNvme1, "Service", REG_SZ, "nvme2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddNvme1, "ClassGUID", REG_SZ, kClassScsi) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddNvme2, "Service", REG_SZ, "nvme2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddNvme2, "ClassGUID", REG_SZ, kClassScsi)) {
-        log_line("  OK: CriticalDeviceDatabase\\pci#ven_8086&dev_f1a5 + pci#cc_010802 -> nvme2k");
-    } else {
-        log_line("  ERROR: failed writing CDDB entries for nvme2k");
-        ok = FALSE;
-    }
-
-    if (reg_write_str(HKEY_LOCAL_MACHINE, kCddAhci1, "Service", REG_SZ, "ahci2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddAhci1, "ClassGUID", REG_SZ, kClassScsi) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddAhci2, "Service", REG_SZ, "ahci2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddAhci2, "ClassGUID", REG_SZ, kClassScsi)) {
-        log_line("  OK: CriticalDeviceDatabase\\pci#ven_8086&dev_31e3 + pci#cc_010601 -> ahci2k");
-    } else {
-        log_line("  ERROR: failed writing CDDB entries for ahci2k");
-        ok = FALSE;
-    }
-
-    if (reg_write_str(HKEY_LOCAL_MACHINE, kCddXhci, "Service", REG_SZ, "xhci2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddXhci, "ClassGUID", REG_SZ, kClassUsb)) {
-        log_line("  OK: CriticalDeviceDatabase\\pci#ven_8086&dev_31a8 -> xhci2k");
-    } else {
-        log_line("  ERROR: failed writing CDDB entry for pci#ven_8086&dev_31a8");
-        ok = FALSE;
-    }
-
-    if (reg_write_str(HKEY_LOCAL_MACHINE, kCddBot, "Service", REG_SZ, "usbsto2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddBot, "ClassGUID", REG_SZ, kClassUsb)) {
-        log_line("  OK: CriticalDeviceDatabase\\lpusbstor#bot -> usbsto2k");
-    } else {
-        log_line("  ERROR: failed writing CDDB entry for lpusbstor#bot");
-        ok = FALSE;
-    }
-
-    if (reg_write_str(HKEY_LOCAL_MACHINE, kCddEmmc, "Service", REG_SZ, "emmc2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddEmmc, "ClassGUID", REG_SZ, kClassScsi) &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddSd, "Service", REG_SZ, "emmc2k") &&
-        reg_write_str(HKEY_LOCAL_MACHINE, kCddSd, "ClassGUID", REG_SZ, kClassScsi)) {
-        log_line("  OK: CriticalDeviceDatabase\\pci#ven_8086&dev_31cc + dev_31ca -> emmc2k");
-    } else {
-        log_line("  ERROR: failed writing CDDB entries for emmc2k");
-        ok = FALSE;
+    for (i = 0; i < CRITICAL_DB_COUNT; i++) {
+        const CRITICAL_DB_ENTRY *ce = &g_CriticalDbEntries[i];
+        s_copy(g_KeyBuf, sizeof(g_KeyBuf), "SYSTEM\\CurrentControlSet\\Control\\CriticalDeviceDatabase\\");
+        s_cat(g_KeyBuf, sizeof(g_KeyBuf), ce->cddb_key);
+        if (reg_write_str(HKEY_LOCAL_MACHINE, g_KeyBuf, "Service", REG_SZ, ce->service_name) &&
+            reg_write_str(HKEY_LOCAL_MACHINE, g_KeyBuf, "ClassGUID", REG_SZ, ce->class_guid)) {
+            s_copy(g_LineBuf, sizeof(g_LineBuf), "  OK: CriticalDeviceDatabase\\");
+            s_cat(g_LineBuf, sizeof(g_LineBuf), ce->cddb_key);
+            s_cat(g_LineBuf, sizeof(g_LineBuf), " -> ");
+            s_cat(g_LineBuf, sizeof(g_LineBuf), ce->service_name);
+            log_line(g_LineBuf);
+        } else {
+            s_copy(g_LineBuf, sizeof(g_LineBuf), "  ERROR: failed writing CDDB entry for ");
+            s_cat(g_LineBuf, sizeof(g_LineBuf), ce->cddb_key);
+            log_line(g_LineBuf);
+            ok = FALSE;
+        }
     }
 
     if (!register_safeboot_storage()) {
         ok = FALSE;
     }
 
-    log_line(ok ? "--- Boot-start prep complete: safe to shut down and boot on Radxa X2L ---"
+    log_line(ok ? "--- Boot-start prep complete: safe to shut down and boot on " BOARD_NAME " ---"
                 : "--- WARNING: one or more boot-start prep steps failed ---");
     return ok;
 }
@@ -719,7 +620,7 @@ static BOOL run_install(unsigned int groupMask, BOOL xhciTakeover, BOOL prepareB
     }
 
     set_status(prepareBoot ? "Staging boot-storage drivers..." : "Staging files...");
-    log_line(INSTALLER_BANNER);
+    log_line(BOARD_BANNER);
 #ifdef WINXP64
     log_line("Detected OS: Windows XP Professional x64 Edition (NT 5.2 AMD64)");
 #else
@@ -737,7 +638,7 @@ static BOOL run_install(unsigned int groupMask, BOOL xhciTakeover, BOOL prepareB
     for (i = 0; i < PAYLOAD_COUNT; i++) {
         const PAYLOAD_ENTRY *e = &g_PayloadEntries[i];
         if (e->dest_kind != DEST_INF || (e->group_mask & stageMask) == 0u) continue;
-        if (prepareBoot && !is_boot_storage_file(e->name)) continue;
+        if (prepareBoot && !(e->flags & PAYLOAD_FLAG_BOOT_STORAGE)) continue;
         s_join_path(g_TmpPath, sizeof(g_TmpPath), g_StageDir, e->name);
         if (SetupCopyOEMInfA(g_TmpPath, g_StageDir, SPOST_PATH, 0, NULL, 0, NULL, NULL)) {
             s_copy(g_LineBuf, sizeof(g_LineBuf), "Registered INF: ");
@@ -756,14 +657,14 @@ static BOOL run_install(unsigned int groupMask, BOOL xhciTakeover, BOOL prepareB
 
     if (prepareBoot) {
         prepare_boot_storage();
-        set_status("Boot prep complete. Shut down VM and boot on Radxa X2L.");
-        log_line("=== Boot-only prep complete (run installer again on Radxa X2L desktop) ===");
+        set_status("Boot prep complete. Shut down VM and boot on " BOARD_NAME ".");
+        log_line("=== Boot-only prep complete (run installer again on " BOARD_NAME " desktop) ===");
         return TRUE;
     } else if (g_bUsbBootMode) {
         register_safeboot_storage();
     }
 
-    /* Pass 1: Chipset & PCIe Root Port #7 (so secondary bus 01 RTL8168h enumerates) */
+    /* Pass 1: Chipset & PCIe Root Ports (so secondary PCI buses enumerate first) */
     if (groupMask & GRP_CHIPSET) {
         set_status("Installing chipset & PCIe bridges...");
         install_pass(GRP_CHIPSET, &needReboot);
@@ -811,7 +712,7 @@ static void sync_prepare_boot_ui(HWND hWnd, BOOL prep) {
         EnableWindow(chkT, !prep);
     }
     SetWindowTextA(GetDlgItem(hWnd, ID_BTN_INSTALL), prep ? "Prepare Boot" : "Install");
-    set_status(prep ? "Boot-only prep mode (NVMe/AHCI/eMMC/USB). Click Prepare Boot." : "Ready.");
+    set_status(prep ? BOARD_PREP_STATUS : "Ready.");
 }
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -827,7 +728,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         {
             CreateWindowA("BUTTON",
-                          "Enable xHCI USB 3.0 takeover (OFF by default; internal disk boot only)",
+                          BOARD_XHCI_LABEL,
                           WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                           16, y + 4, 540, 20, hWnd, (HMENU)(UINT_PTR)ID_CHK_XHCI_TAKEOVER,
                           NULL, NULL);
@@ -835,7 +736,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         {
             HWND chkP = CreateWindowA("BUTTON",
-                                      "Prepare boot-only storage drivers for Radxa X2L (run inside VM)",
+                                      BOARD_PREP_LABEL,
                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                       16, y + 2, 540, 20, hWnd, (HMENU)(UINT_PTR)ID_CHK_PREPARE_BOOT,
                                       NULL, NULL);
@@ -875,7 +776,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             BOOL take = (SendDlgItemMessageA(hWnd, ID_CHK_XHCI_TAKEOVER, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL prep = (SendDlgItemMessageA(hWnd, ID_CHK_PREPARE_BOOT, BM_GETCHECK, 0, 0) == BST_CHECKED);
             if (mask == 0 && !prep) {
-                MessageBoxA(hWnd, "Select at least one driver group.", INSTALLER_SHORT_NAME, MB_ICONWARNING);
+                MessageBoxA(hWnd, "Select at least one driver group.", BOARD_SHORT_NAME, MB_ICONWARNING);
                 return 0;
             }
             g_bBusy = TRUE;
@@ -940,12 +841,12 @@ static void parse_cmdline(const char *cmd) {
             s_copy(g_ExtractArg, sizeof(g_ExtractArg), tok + 9);
         } else if (s_cmp_ci(tok, "/?") == 0 || s_cmp_ci(tok, "/H") == 0) {
             MessageBoxA(NULL,
-                        INSTALLER_EXE_NAME " - " INSTALLER_TITLE "\n\n"
+                        BOARD_EXE_NAME " - " BOARD_TITLE "\n\n"
                         "/S, /SILENT      Unattended install\n"
                         "/NOREBOOT        Skip reboot prompt\n"
                         "/NOIGFX          Skip Display driver (igfx2k.sys + igfx2kd.dll)\n"
-                        "/XHCITAKEOVER    Enable xHCI USB 3.0 takeover (internal disk boot)\n"
-                        "/PREPAREBOOT     Stage boot-only NVMe/AHCI/eMMC/USB Start=0 drivers & CDDB (for VM->HW)\n"
+                        "/XHCITAKEOVER    " BOARD_XHCI_HELP "\n"
+                        "/PREPAREBOOT     " BOARD_PREP_HELP "\n"
                         "/EXTRACT:<dir>   Extract embedded drivers & INFs only",
                         "Usage", MB_ICONINFORMATION);
             ExitProcess(0);
@@ -965,8 +866,9 @@ void __stdcall WinMainCRTStartup(void) {
         !(osv.dwMajorVersion > 5 || (osv.dwMajorVersion == 5 && osv.dwMinorVersion >= 2))) {
         MessageBoxA(NULL,
                     "This installer is for Windows XP Professional x64 Edition (NT 5.2+ AMD64).\n"
-                    "On 32-bit Windows 2000/XP, run x2l2k.exe. On Windows 98/98SE, run x2l98.exe.",
-                    INSTALLER_SHORT_NAME, MB_ICONERROR);
+                    "On 32-bit Windows 2000/XP, run " BOARD_WIN2K_EXE_NAME ". "
+                    "On Windows 98/98SE, run " BOARD_WIN98_EXE_NAME ".",
+                    BOARD_SHORT_NAME, MB_ICONERROR);
         ExitProcess(1);
     }
     g_bIsWinXP = TRUE;
@@ -974,8 +876,8 @@ void __stdcall WinMainCRTStartup(void) {
     if (!GetVersionExA(&osv) || osv.dwPlatformId != VER_PLATFORM_WIN32_NT || osv.dwMajorVersion < 5) {
         MessageBoxA(NULL,
                     "This installer is for Windows 2000 SP4 / Windows XP (32-bit, NT 5.0+).\n"
-                    "On Windows 98 / 98SE, please run x2l98.exe instead.",
-                    INSTALLER_SHORT_NAME, MB_ICONERROR);
+                    "On Windows 98 / 98SE, please run " BOARD_WIN98_EXE_NAME " instead.",
+                    BOARD_SHORT_NAME, MB_ICONERROR);
         ExitProcess(1);
     }
     if (osv.dwMajorVersion > 5 || (osv.dwMajorVersion == 5 && osv.dwMinorVersion >= 1)) {
@@ -990,7 +892,7 @@ void __stdcall WinMainCRTStartup(void) {
     }
 
     GetWindowsDirectoryA(g_WinDir, sizeof(g_WinDir));
-    s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, INSTALLER_STAGE_DIR);
+    s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, BOARD_STAGE_DIR);
     ensure_dir(g_StageDir);
 
     if (g_ExtractArg[0]) {
@@ -1015,11 +917,11 @@ void __stdcall WinMainCRTStartup(void) {
     wc.hInstance = GetModuleHandleA(NULL);
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = INSTALLER_CLASS_NAME;
+    wc.lpszClassName = BOARD_CLASS_NAME;
     RegisterClassA(&wc);
 
-    g_hMainWnd = CreateWindowA(INSTALLER_CLASS_NAME,
-                               INSTALLER_TITLE,
+    g_hMainWnd = CreateWindowA(BOARD_CLASS_NAME,
+                               BOARD_TITLE,
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                CW_USEDEFAULT, CW_USEDEFAULT, 582, 460,
                                NULL, NULL, wc.hInstance, NULL);
