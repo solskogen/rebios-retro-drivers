@@ -204,13 +204,15 @@
         "",
         "Boot Storage: Intel SDHCI eMMC controller (emmcnt4.sys)",
         "",
-        "",
+        "Audio: Intel HD Audio + Realtek ALC269VC + HDMI (hdant4.sys + hdant4.dll)",
         "Display: Intel ADL-N VBE/GOP + WC MTRR (igfxnt4.sys + in-box framebuf.dll)",
         "Network: Realtek RTL8168h NDIS 4.0 (r8168nt4.sys + oemsetup.inf)",
         ""
       ],
       "payload": [
         ["emmcnt4.sys",  "EMMC",    "SYS_DRIVERS", true],
+        ["hdant4.sys",   "AUDIO",   "SYS_DRIVERS", false],
+        ["hdant4.dll",   "AUDIO",   "SYSTEM",      false],
         ["igfxnt4.inf",  "DISPLAY", "INF",         false],
         ["igfxnt4.sys",  "DISPLAY", "SYS_DRIVERS", false],
         ["oemsetup.inf", "NET",     "INF",         false],

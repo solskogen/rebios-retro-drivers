@@ -97,6 +97,16 @@ def build_entries() -> list[dict]:
             continue
         if rel == "drivers/usb_storage/usbstor98.c":
             add(rel, X86_WIN98_COMMON)
+        elif rel == "drivers/audio_hda/hdant4.c":
+            add(rel, X86_WIN98_COMMON + ["-DWIN2K", "-DWINNT4"])
+        elif rel == "drivers/audio_hda/hdant4_dll.c":
+            add(rel, [
+                "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
+                "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
+                "-D_X86_=1",
+                "-isystem", "/usr/i686-w64-mingw32/include",
+                f"-I{ROOT}/drivers/audio_hda",
+            ])
         elif rel == "drivers/display_igfx/vmhal9x.c":
             add(rel, [
                 "clang", "--target=i686-w64-mingw32", "-std=gnu23", "-O2", "-Wall", "-Wextra",
@@ -139,6 +149,9 @@ def build_entries() -> list[dict]:
     ])
     add("tests/host/test_rebios_mtrr.c", [
         "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/common",
+    ])
+    add("tests/host/test_hdant4_ring.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/drivers/audio_hda",
     ])
     add("tests/host/test_vmhal9x.c", [
         "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",

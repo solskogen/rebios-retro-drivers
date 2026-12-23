@@ -143,7 +143,7 @@ def check_fp_safety():
 
 
 def check_kernel_stack_frames():
-    dirs = ["build", "build2k", "buildxp64"]
+    dirs = ["build", "build2k", "buildxp64", "buildnt4"]
     re_fn = re.compile(r"^[0-9a-f]+ <([^>]+)>:")
     re_sub = re.compile(r"sub\s+\$0x([0-9a-f]+),%[re]sp")
     violations = []

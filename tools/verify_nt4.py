@@ -3,8 +3,8 @@
 verify_nt4.py - Strict Windows NT 4.0 (x86) Binary, TXTSETUP.OEM & INF Validator.
 
 Verifies:
-  - Every PE32 driver (*.sys) and native GDI display DLL (igfxnt4d.dll):
-      * i386 machine, PE32 format, NATIVE subsystem, OS/Subsys v4.0
+  - Every PE32 kernel driver (*.sys) and the user-mode WinMM audio DLL (hdant4.dll):
+      * i386 machine, PE32 format, NATIVE subsystem (GUI for hdant4.dll), OS/Subsys v4.0
       * Valid PE checksum, non-empty .reloc, non-zero entry point
       * Every imported DLL & symbol is in the strict Windows NT 4.0 whitelist
         (explicitly rejects Win2k+ APIs: MmGetPhysicalMemoryRanges, NdisMSleep,
@@ -15,7 +15,7 @@ Verifies:
       * Imports ONLY kernel32/user32/gdi32/advapi32 (no CRT, no Win2k setupapi/newdev)
   - Packaging files:
       * txtsetup.oem references every boot storage service & .sys file
-      * igfxnt4.inf references igfxnt4.sys + igfxnt4d.dll
+      * igfxnt4.inf references igfxnt4.sys + framebuf
       * oemsetup.inf references r8168nt4.sys
 """
 
@@ -31,18 +31,46 @@ NT4_KERNEL_WHITELIST = {
     "ntoskrnl.exe": {
         "ExAllocatePool",
         "ExFreePool",
+        "IoConnectInterrupt",
+        "IoCreateDevice",
+        "IoCreateSymbolicLink",
+        "IoDeleteDevice",
+        "IoDeleteSymbolicLink",
+        "IoDisconnectInterrupt",
+        "IofCompleteRequest",
+        "IoRegisterShutdownNotification",
+        "IoUnregisterShutdownNotification",
+        "KeCancelTimer",
+        "KeInitializeDpc",
+        "KeInitializeSpinLock",
+        "KeInitializeTimer",
+        "KeInsertQueueDpc",
+        "KeNumberProcessors",
+        "KeRemoveQueueDpc",
+        "KeSetTargetProcessorDpc",
+        "KeSetTimer",
+        "KeSynchronizeExecution",
+        "MmAllocateContiguousMemory",
+        "MmFreeContiguousMemory",
+        "MmGetPhysicalAddress",
         "MmMapIoSpace",
         "MmUnmapIoSpace",
-        "KeNumberProcessors",
-        "KeInitializeDpc",
-        "KeSetTargetProcessorDpc",
-        "KeInsertQueueDpc",
-        "KeRemoveQueueDpc",
+        "RtlInitUnicodeString",
+        "ZwClose",
+        "ZwCreateKey",
+        "ZwQueryValueKey",
+        "ZwSetValueKey",
     },
     "hal.dll": {
+        "HalGetBusDataByOffset",
+        "HalGetInterruptVector",
+        "HalSetBusDataByOffset",
+        "HalTranslateBusAddress",
         "KeStallExecutionProcessor",
-        "KfRaiseIrql",
+        "KfAcquireSpinLock",
         "KfLowerIrql",
+        "KfRaiseIrql",
+        "KfReleaseSpinLock",
     },
     "videoprt.sys": {
         "VideoPortGetDeviceBase",
@@ -56,32 +84,6 @@ NT4_KERNEL_WHITELIST = {
         "VideoPortUnmapMemory",
         "VideoPortWriteRegisterBufferUchar",
         "VideoPortZeroMemory",
-    },
-    "win32k.sys": {
-        "CLIPOBJ_bEnum",
-        "CLIPOBJ_cEnumStart",
-        "EngAllocMem",
-        "EngAssociateSurface",
-        "EngBitBlt",
-        "EngCopyBits",
-        "EngCreateBitmap",
-        "EngCreateDeviceSurface",
-        "EngCreatePalette",
-        "EngDeletePalette",
-        "EngDeleteSurface",
-        "EngDeviceIoControl",
-        "EngFillPath",
-        "EngFreeMem",
-        "EngLineTo",
-        "EngLockSurface",
-        "EngPaint",
-        "EngStretchBlt",
-        "EngStrokeAndFillPath",
-        "EngStrokePath",
-        "EngTextOut",
-        "EngUnlockSurface",
-        "PALOBJ_cGetColors",
-        "PATHOBJ_vGetBounds",
     },
     "scsiport.sys": {
         "ScsiPortCompleteRequest",
@@ -137,9 +139,15 @@ NT4_KERNEL_WHITELIST = {
 }
 
 NT4_GUI_DLLS = {"kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll"}
+NT4_WINMM_DLLS = {"kernel32.dll", "winmm.dll"}
+NT4_WINMM_EXPORTS = {"DriverProc", "wodMessage", "widMessage", "mxdMessage"}
 
 
-def verify_pe32_nt4(path: str, is_exe: bool = False, is_native_dll: bool = False) -> list[str]:
+def verify_pe32_nt4(
+    path: str,
+    is_exe: bool = False,
+    is_winmm_dll: bool = False,
+) -> list[str]:
     errs = []
     with open(path, "rb") as f:
         data = f.read()
@@ -157,9 +165,9 @@ def verify_pe32_nt4(path: str, is_exe: bool = False, is_native_dll: bool = False
         errs.append(f"{path}: machine 0x{machine:04x} != i386 (0x014c)")
     if not is_exe and (chars & 0x0001):
         errs.append(f"{path}: IMAGE_FILE_RELOCS_STRIPPED set")
-    if is_native_dll and not (chars & 0x2000):
-        errs.append(f"{path}: IMAGE_FILE_DLL missing on native DLL")
-    if not is_exe and not is_native_dll and (chars & 0x2000):
+    if is_winmm_dll and not (chars & 0x2000):
+        errs.append(f"{path}: IMAGE_FILE_DLL missing on DLL")
+    if not is_exe and not is_winmm_dll and (chars & 0x2000):
         errs.append(f"{path}: IMAGE_FILE_DLL unexpectedly set on .sys")
 
     opt_off = coff_off + 20
@@ -177,7 +185,7 @@ def verify_pe32_nt4(path: str, is_exe: bool = False, is_native_dll: bool = False
         errs.append(f"{path}: zero entry point")
     if (os_maj, os_min) != (4, 0) or (sub_maj, sub_min) != (4, 0):
         errs.append(f"{path}: expected OS/Subsys 4.0, got OS={os_maj}.{os_min} Subsys={sub_maj}.{sub_min}")
-    expected_subsys = 2 if is_exe else 1
+    expected_subsys = 2 if (is_exe or is_winmm_dll) else 1
     if subsys != expected_subsys:
         errs.append(f"{path}: expected subsystem {expected_subsys}, got {subsys}")
 
@@ -198,7 +206,7 @@ def verify_pe32_nt4(path: str, is_exe: bool = False, is_native_dll: bool = False
     if not is_exe and (reloc_rva == 0 or reloc_size == 0):
         errs.append(f"{path}: missing base relocation table (.reloc)")
 
-    if is_native_dll:
+    if is_winmm_dll:
         exports = set()
         if exp_rva and exp_size:
             exp_off = rva_to_off(exp_rva, sections)
@@ -211,8 +219,9 @@ def verify_pe32_nt4(path: str, is_exe: bool = False, is_native_dll: bool = False
                         noff = rva_to_off(nrva, sections)
                         if noff is not None:
                             exports.add(read_cstr(data, noff))
-        if "DrvEnableDriver" not in exports:
-            errs.append(f"{path}: NT 4.0 display DLL must export DrvEnableDriver by name (found: {sorted(exports)})")
+        if is_winmm_dll and not NT4_WINMM_EXPORTS.issubset(exports):
+            missing = sorted(NT4_WINMM_EXPORTS - exports)
+            errs.append(f"{path}: NT 4.0 WinMM DLL missing exports {missing} (found: {sorted(exports)})")
 
     imports: dict[str, list[str]] = {}
     if imp_rva and imp_size:
@@ -243,6 +252,10 @@ def verify_pe32_nt4(path: str, is_exe: bool = False, is_native_dll: bool = False
         for dll in imports:
             if dll not in NT4_GUI_DLLS:
                 errs.append(f"{path}: disallowed EXE import DLL '{dll}'")
+    elif is_winmm_dll:
+        for dll in imports:
+            if dll not in NT4_WINMM_DLLS:
+                errs.append(f"{path}: disallowed WinMM DLL import '{dll}'")
     else:
         for dll, syms in imports.items():
             if dll not in NT4_KERNEL_WHITELIST:
@@ -254,7 +267,7 @@ def verify_pe32_nt4(path: str, is_exe: bool = False, is_native_dll: bool = False
                     errs.append(f"{path}: disallowed NT 4.0 import {dll}!{s}")
 
     if not errs:
-        tag = "EXE32" if is_exe else "PE32 "
+        tag = "EXE32" if is_exe else ("WINMM" if is_winmm_dll else "PE32 ")
         imp_summary = ", ".join(f"{k}({len(v)})" for k, v in sorted(imports.items()))
         print(f"  [PASS {tag}] {os.path.basename(path):<18} {len(data):>7} B  csum=0x{csum:08x}  imports: {imp_summary}")
     return errs
@@ -292,9 +305,9 @@ def main() -> int:
             continue
         ext = os.path.splitext(fname)[1].lower()
         if ext == ".sys":
-            errs.extend(verify_pe32_nt4(full, is_exe=False, is_native_dll=False))
+            errs.extend(verify_pe32_nt4(full, is_exe=False))
         elif ext == ".dll":
-            errs.extend(verify_pe32_nt4(full, is_exe=False, is_native_dll=True))
+            errs.extend(verify_pe32_nt4(full, is_winmm_dll=True))
 
     exe_path = os.path.join(dist_dir, nt4["exe_name"])
     if not os.path.isfile(exe_path):

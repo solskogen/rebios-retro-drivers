@@ -22,7 +22,7 @@ Combined-source, per-board-target single-file retro driver packs for modern Inte
 | Intel USB 3.x xHCI | `8086:31A8` (GLK), `8086:54ED` (ADL-N) | `xhci98.sys` | `xhci2k.sys` (`Start=0` USB boot) |
 | USB Mass Storage (`08/06/50`) | `LPUSBSTOR\BOT` / `USB\Class_08&SubClass_06&Prot_50` | `usbsto98.sys` + `usbmsc98.pdr` | `usbsto2k.sys` (`Start=0` USB boot) |
 | USB Hubs, Billboard & HID | `05E3:0608`, `0BDA:5411/5412/5418`, `USB\Class_09` | `rebios_usb_periph.inf` + inbox `INPUT.INF` | `rebios_usb_periph2k.inf` + inbox `HidUsb` |
-| Intel HD Audio + Realtek ALC269VC + HDMI | `8086:3198` (GLK), `8086:54C8` (ADL-N) | `hda98.sys` | `hda2k.sys` (auto-detects GLK vs Gen12 HDMI audio) |
+| Intel HD Audio + Realtek ALC269VC + HDMI | `8086:3198` (GLK), `8086:54C8` (ADL-N) | `hda98.sys` | `hda2k.sys` (auto-detects GLK vs Gen12 HDMI audio); NT 4.0: `hdant4.sys` + `hdant4.dll` (see NT 4.0 section) |
 | Realtek RTL8111H / RTL8168h PCIe GbE | `PCI\VEN_10EC&DEV_8168` | `r8168_98.sys` | `r8168_2k.sys` |
 | Onboard RP2040 CDC-ACM Serial | `USB\VID_2E8A&PID_0005`, `PID_000A` | `rpcdc98.sys` (`COM5`) | `rpcdc2k.sys` (`COM5`) |
 | Intel LPSS I2C | `8086:31AC..31BA` (GLK), `8086:54E8` (ADL-N) | `i2cdw98.sys` (`\\.\I2CDW0..7`) | `i2cdw2k.sys` (`\\.\I2CDW0..7`) |
@@ -84,10 +84,20 @@ cpuid_limit = true
    ```
    *(or `lpiotant4.exe /PREPAREBOOT` for LattePanda Iota)*. This installs the board's boot-start (`Start=0`, `SCSI miniport`) storage drivers (`nvment4.sys`, `ahcint4.sys`, `emmcnt4.sys` on X2L; `emmcnt4.sys` on Iota) without touching VM video or network drivers.
 3. Shut down the VM, move/clone the disk to the target board, and boot under **stock ReBIOS** (`cpuid_limit = true`).
-4. On the NT 4.0 desktop, run `x2lnt4.exe` (or `lpiotant4.exe`) normally to install the ReBIOS VBE/GOP + WC MTRR display miniport (`igfxnt4.sys` paired with NT 4.0's in-box `framebuf.dll`) and stage the Realtek RTL8111/8168h NDIS 4.0 network driver (`r8168nt4.sys` + `oemsetup.inf`) into `%SystemRoot%\X2LNT4` (or `LPIOTANT4`).
+4. On the NT 4.0 desktop, run `x2lnt4.exe` (or `lpiotant4.exe`) normally to install the ReBIOS VBE/GOP + WC MTRR display miniport (`igfxnt4.sys` paired with NT 4.0's in-box `framebuf.dll`), the Intel HD Audio driver (see below), and stage the Realtek RTL8111/8168h NDIS 4.0 network driver (`r8168nt4.sys` + `oemsetup.inf`) into `%SystemRoot%\X2LNT4` (or `LPIOTANT4`).
 5. Click **Open Network CPL** → **Adapters** → **Add** → **Have Disk** → point to `%SystemRoot%\X2LNT4` (or `LPIOTANT4`) to bind TCP/IP to Realtek GbE, then reboot.
 
 - **CLI flags:** `/PREPAREBOOT`, `/SILENT`, `/UNPACK [dir]` (also includes `TXTSETUP.OEM` for F6 setup), `/HELP` (`/?`).
+
+### NT 4.0 Audio (`hdant4.sys` + `hdant4.dll`)
+
+NT 4.0 has no WDM/PortCls, so audio is the classic two-piece multimedia driver: a kernel driver (`hdant4.sys`, `Start=2`, built on the shared HDA core) plus a user-mode WinMM driver (`hdant4.dll`, registered under `Drivers32` as `wave` + `mixer`). The **Audio** checkbox in the installer sets both up; reboot to activate.
+
+- **Outputs:** Realtek ALC269VC analog and the Intel HDMI/DP codec play simultaneously. HDMI/DP display audio is initialised lazily on first playback, so ReBIOS VGA/VBE is never disturbed at boot.
+- **HDMI-safe formats:** NT 4.0 has no kernel mixer, and HDMI sinks drop 8-bit, mono or sub-32 kHz audio as silence. `44.1`/`48`/`96 kHz` 16-bit stereo plays bit-exact; every other PCM format (including the 11/22 kHz system sounds) is converted to 48 kHz 16-bit stereo by an integer-only resampler.
+- **Volume Control** (`sndvol32.exe` and the tray icon): master volume and mute for playback; volume and mute for recording.
+- **Microphone:** the hardware captures 48 kHz 16-bit stereo and the DLL converts to whatever format the application requests (for example Sound Recorder's 11025 Hz 8-bit mono). Best effort; not tested on hardware.
+- **Diagnostics:** `HKLM\SYSTEM\CurrentControlSet\Services\hdant4\Parameters` holds `DiagPciId`, `DiagCodec`, `DiagHdmi`, `DiagPipes`, `DiagIrq`, `DiagOutRate` and `DiagUnderruns`. Set `DisableHdmiAudio` (DWORD 1) to skip HDMI/DP.
 
 ## Building from Source
 

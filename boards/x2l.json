@@ -265,7 +265,7 @@
         "",
         "Boot Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvment4 / ahcint4 / emmcnt4)",
         "",
-        "",
+        "Audio: Intel HD Audio + Realtek ALC269VC + GLK HDMI (hdant4.sys + hdant4.dll)",
         "Display: Intel UHD 600 VBE/GOP + WC MTRR (igfxnt4.sys + in-box framebuf.dll)",
         "Network: Realtek RTL8111H / RTL8168h NDIS 4.0 (r8168nt4.sys + oemsetup.inf)",
         ""
@@ -274,6 +274,8 @@
         ["nvment4.sys",  "EMMC",    "SYS_DRIVERS", true],
         ["ahcint4.sys",  "EMMC",    "SYS_DRIVERS", true],
         ["emmcnt4.sys",  "EMMC",    "SYS_DRIVERS", true],
+        ["hdant4.sys",   "AUDIO",   "SYS_DRIVERS", false],
+        ["hdant4.dll",   "AUDIO",   "SYSTEM",      false],
         ["igfxnt4.inf",  "DISPLAY", "INF",         false],
         ["igfxnt4.sys",  "DISPLAY", "SYS_DRIVERS", false],
         ["oemsetup.inf", "NET",     "INF",         false],

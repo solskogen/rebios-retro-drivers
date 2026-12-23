@@ -87,6 +87,7 @@ static void s_u32(char *dst, size_t cap, DWORD v) {
 #define IDC_CHK_DISPLAY  102
 #define IDC_CHK_NET      103
 #define IDC_CHK_PREP     104
+#define IDC_CHK_AUDIO    105
 #define IDC_BTN_INSTALL  201
 #define IDC_BTN_NCPA     202
 #define IDC_BTN_CLOSE    203
@@ -97,6 +98,7 @@ static HWND    g_hWnd = NULL;
 static HWND    g_hLog = NULL;
 static HWND    g_hStat = NULL;
 static HWND    g_hChkStorage = NULL;
+static HWND    g_hChkAudio = NULL;
 static HWND    g_hChkDisplay = NULL;
 static HWND    g_hChkNet = NULL;
 static HWND    g_hChkPrep = NULL;
@@ -338,6 +340,112 @@ static BOOL install_display_driver(void) {
     return TRUE;
 }
 
+static BOOL reg_register_drivers32_slot(HKEY hKey, const char *prefix, const char *dllName) {
+    char valName[32];
+    char existing[128];
+    DWORD type = 0, cb = 0;
+    int i;
+    int firstFree = -1;
+
+    for (i = 0; i < 10; i++) {
+        s_copy(valName, sizeof(valName), prefix);
+        if (i > 0) {
+            char digit[2];
+            digit[0] = (char)('0' + i);
+            digit[1] = '\0';
+            s_cat(valName, sizeof(valName), digit);
+        }
+        cb = sizeof(existing);
+        if (RegQueryValueExA(hKey, valName, NULL, &type, (LPBYTE)existing, &cb) == ERROR_SUCCESS &&
+            type == REG_SZ && existing[0] != '\0') {
+            if (s_icmp(existing, dllName) == 0) {
+                return TRUE; /* Already registered in this slot */
+            }
+        } else if (firstFree < 0) {
+            firstFree = i;
+        }
+    }
+
+    if (firstFree < 0) {
+        return FALSE;
+    }
+
+    s_copy(valName, sizeof(valName), prefix);
+    if (firstFree > 0) {
+        char digit[2];
+        digit[0] = (char)('0' + firstFree);
+        digit[1] = '\0';
+        s_cat(valName, sizeof(valName), digit);
+    }
+    return reg_set_sz(hKey, valName, dllName);
+}
+
+static BOOL install_audio_driver(void) {
+    const PAYLOAD_ENTRY *pSys = find_payload("hdant4.sys");
+    const PAYLOAD_ENTRY *pDll = find_payload("hdant4.dll");
+    char dstSys[MAX_PATH];
+    char dstDll[MAX_PATH];
+    HKEY hSvc = NULL, hDrv32 = NULL, hDesc = NULL;
+    DWORD disp = 0;
+
+    log_append("--- Installing NT 4.0 Intel HD Audio Driver (hdant4.sys + hdant4.dll) ---");
+    if (!pSys || !pDll) {
+        log_append("  [ERROR] missing hdant4.sys or hdant4.dll payload.");
+        return FALSE;
+    }
+
+    s_copy(dstSys, sizeof(dstSys), g_DrvDir);
+    s_cat(dstSys, sizeof(dstSys), "\\hdant4.sys");
+    if (!write_file_blob(dstSys, pSys->data, pSys->size)) {
+        log_kv("  [ERROR] failed to write ", dstSys);
+        return FALSE;
+    }
+
+    s_copy(dstDll, sizeof(dstDll), g_SysDir);
+    s_cat(dstDll, sizeof(dstDll), "\\hdant4.dll");
+    if (!write_file_blob(dstDll, pDll->data, pDll->size)) {
+        log_kv("  [ERROR] failed to write ", dstDll);
+        return FALSE;
+    }
+
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                        "SYSTEM\\CurrentControlSet\\Services\\hdant4",
+                        0, NULL, 0, KEY_ALL_ACCESS, NULL, &hSvc, &disp) != ERROR_SUCCESS) {
+        log_append("  [ERROR] failed to create Services\\hdant4 key.");
+        return FALSE;
+    }
+    reg_set_dword(hSvc, "Type", 1u);         /* SERVICE_KERNEL_DRIVER */
+    reg_set_dword(hSvc, "Start", 2u);        /* SERVICE_AUTO_START */
+    reg_set_dword(hSvc, "ErrorControl", 0u); /* SERVICE_ERROR_IGNORE: no boot nag if no HDA present */
+    reg_set_sz(hSvc, "Group", "Extended Base");
+    reg_set_expand_sz(hSvc, "ImagePath", "System32\\Drivers\\hdant4.sys");
+    RegCloseKey(hSvc);
+
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32",
+                        0, NULL, 0, KEY_ALL_ACCESS, NULL, &hDrv32, &disp) != ERROR_SUCCESS) {
+        log_append("  [ERROR] failed to open Drivers32 registry key.");
+        return FALSE;
+    }
+    if (!reg_register_drivers32_slot(hDrv32, "wave", "hdant4.dll") ||
+        !reg_register_drivers32_slot(hDrv32, "mixer", "hdant4.dll")) {
+        RegCloseKey(hDrv32);
+        log_append("  [ERROR] failed to register wave/mixer entries in Drivers32.");
+        return FALSE;
+    }
+    RegCloseKey(hDrv32);
+
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Drivers.desc",
+                        0, NULL, 0, KEY_ALL_ACCESS, NULL, &hDesc, &disp) == ERROR_SUCCESS) {
+        reg_set_sz(hDesc, "hdant4.dll", "Intel HD Audio (ReBIOS NT4)");
+        RegCloseKey(hDesc);
+    }
+
+    log_append("  [OK] hdant4.sys (Start=2) + hdant4.dll (Drivers32 wave + mixer) installed.");
+    return TRUE;
+}
+
 static BOOL stage_all_files(const char *dir, unsigned int groupMask) {
     unsigned int i;
     BOOL allOk = TRUE;
@@ -357,16 +465,18 @@ static BOOL stage_all_files(const char *dir, unsigned int groupMask) {
     return allOk;
 }
 
-static void run_install(BOOL doStorage, BOOL doDisplay, BOOL doNet, BOOL prepOnly) {
+static void run_install(BOOL doStorage, BOOL doAudio, BOOL doDisplay, BOOL doNet, BOOL prepOnly) {
     BOOL ok = TRUE;
     unsigned int stageMask = 0u;
 
     if (prepOnly) {
         doStorage = TRUE;
+        doAudio = FALSE;
         doDisplay = FALSE;
         doNet = FALSE;
     }
     if (doStorage) stageMask |= GRP_EMMC;
+    if (doAudio)   stageMask |= GRP_AUDIO;
     if (doDisplay) stageMask |= GRP_DISPLAY;
     if (doNet)     stageMask |= GRP_NET;
 
@@ -380,6 +490,9 @@ static void run_install(BOOL doStorage, BOOL doDisplay, BOOL doNet, BOOL prepOnl
 
     if (doStorage) {
         if (!install_boot_storage_services()) ok = FALSE;
+    }
+    if (doAudio) {
+        if (!install_audio_driver()) ok = FALSE;
     }
     if (doDisplay) {
         if (!install_display_driver()) ok = FALSE;
@@ -457,16 +570,19 @@ static void parse_cmdline(const char *cmd) {
 static void sync_prep_checkboxes(void) {
     BOOL prep = (SendMessageA(g_hChkPrep, BM_GETCHECK, 0, 0) == BST_CHECKED);
     EnableWindow(g_hChkStorage, !prep);
+    EnableWindow(g_hChkAudio, !prep);
     EnableWindow(g_hChkDisplay, !prep);
     EnableWindow(g_hChkNet, !prep);
     if (prep) {
         SendMessageA(g_hChkStorage, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageA(g_hChkAudio, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageA(g_hChkDisplay, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageA(g_hChkNet, BM_SETCHECK, BST_UNCHECKED, 0);
         SetWindowTextA(g_hBtnInstall, "Prepare Boot");
         set_status(BOARD_PREP_STATUS);
     } else {
         SendMessageA(g_hChkStorage, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageA(g_hChkAudio, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(g_hChkDisplay, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(g_hChkNet, BM_SETCHECK, BST_CHECKED, 0);
         SetWindowTextA(g_hBtnInstall, "Install");
@@ -495,38 +611,43 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             26, 66, 548, 22, hWnd, (HMENU)IDC_CHK_STORAGE, NULL, NULL);
         SendMessageA(g_hChkStorage, WM_SETFONT, (WPARAM)hFont, TRUE);
 
+        g_hChkAudio = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_3,
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            26, 90, 548, 22, hWnd, (HMENU)IDC_CHK_AUDIO, NULL, NULL);
+        SendMessageA(g_hChkAudio, WM_SETFONT, (WPARAM)hFont, TRUE);
+
         g_hChkDisplay = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_4,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            26, 90, 548, 22, hWnd, (HMENU)IDC_CHK_DISPLAY, NULL, NULL);
+            26, 114, 548, 22, hWnd, (HMENU)IDC_CHK_DISPLAY, NULL, NULL);
         SendMessageA(g_hChkDisplay, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hChkNet = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_5,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            26, 114, 548, 22, hWnd, (HMENU)IDC_CHK_NET, NULL, NULL);
+            26, 138, 548, 22, hWnd, (HMENU)IDC_CHK_NET, NULL, NULL);
         SendMessageA(g_hChkNet, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hLog = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-            14, 144, 562, 180, hWnd, (HMENU)IDC_EDIT_LOG, NULL, NULL);
+            14, 168, 562, 180, hWnd, (HMENU)IDC_EDIT_LOG, NULL, NULL);
         SendMessageA(g_hLog, WM_SETFONT, (WPARAM)GetStockObject(ANSI_FIXED_FONT), TRUE);
 
         g_hStat = CreateWindowA("STATIC", "Ready.",
-            WS_CHILD | WS_VISIBLE, 14, 332, 562, 20, hWnd, (HMENU)IDC_STATIC_STAT, NULL, NULL);
+            WS_CHILD | WS_VISIBLE, 14, 356, 562, 20, hWnd, (HMENU)IDC_STATIC_STAT, NULL, NULL);
         SendMessageA(g_hStat, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hBtnInstall = CreateWindowA("BUTTON", "Install",
             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-            14, 360, 120, 28, hWnd, (HMENU)IDC_BTN_INSTALL, NULL, NULL);
+            14, 384, 120, 28, hWnd, (HMENU)IDC_BTN_INSTALL, NULL, NULL);
         SendMessageA(g_hBtnInstall, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hBtnNcpa = CreateWindowA("BUTTON", "Open Network CPL",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            146, 360, 140, 28, hWnd, (HMENU)IDC_BTN_NCPA, NULL, NULL);
+            146, 384, 140, 28, hWnd, (HMENU)IDC_BTN_NCPA, NULL, NULL);
         SendMessageA(g_hBtnNcpa, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hBtnClose = CreateWindowA("BUTTON", "Close",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            476, 360, 100, 28, hWnd, (HMENU)IDC_BTN_CLOSE, NULL, NULL);
+            476, 384, 100, 28, hWnd, (HMENU)IDC_BTN_CLOSE, NULL, NULL);
         SendMessageA(g_hBtnClose, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         if (g_PrepareBoot) {
@@ -543,10 +664,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_BTN_INSTALL: {
             BOOL prep = (SendMessageA(g_hChkPrep, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL doSto = (SendMessageA(g_hChkStorage, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            BOOL doAud = (SendMessageA(g_hChkAudio, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL doDsp = (SendMessageA(g_hChkDisplay, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL doNet = (SendMessageA(g_hChkNet, BM_GETCHECK, 0, 0) == BST_CHECKED);
             EnableWindow(g_hBtnInstall, FALSE);
-            run_install(doSto, doDsp, doNet, prep);
+            run_install(doSto, doAud, doDsp, doNet, prep);
             EnableWindow(g_hBtnInstall, TRUE);
             return 0;
         }
@@ -614,7 +736,7 @@ void WINAPI WinMainCRTStartup(void) {
     }
 
     if (g_Silent) {
-        run_install(TRUE, !g_PrepareBoot, !g_PrepareBoot, g_PrepareBoot);
+        run_install(TRUE, !g_PrepareBoot, !g_PrepareBoot, !g_PrepareBoot, g_PrepareBoot);
         ExitProcess(0);
     }
 
@@ -628,7 +750,7 @@ void WINAPI WinMainCRTStartup(void) {
 
     g_hWnd = CreateWindowExA(0, BOARD_CLASS_NAME, BOARD_TITLE,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 600, 430,
+        CW_USEDEFAULT, CW_USEDEFAULT, 600, 454,
         NULL, NULL, hInst, NULL);
     ShowWindow(g_hWnd, SW_SHOW);
     UpdateWindow(g_hWnd);
