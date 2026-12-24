@@ -397,6 +397,71 @@ static void test_capture_converter(void) {
           "capture rejects invalid client formats");
 }
 
+static void test_mixer_primitives(void) {
+    static uint8_t bufA[64], bufB[64];
+    uint8_t acc[32];
+    hdant4_fifo_t a, b;
+    int16_t src[8];
+    uint32_t i, got;
+    const int16_t *o = (const int16_t *)(const void *)acc;
+    hdant4_conv_t c;
+
+    /* FIFO write/read wraps around its end and stays frame aligned */
+    hdant4_fifo_init(&a, 64u);
+    for (i = 0; i < 8u; i++) src[i] = (int16_t)(1000 * (int)(i + 1u));
+    CHECK(hdant4_fifo_write(&a, bufA, (const uint8_t *)src, 7u) == 4u && a.count == 4u,
+          "fifo write truncates to whole frames");
+    for (i = 0; i < 15u; i++) hdant4_fifo_write(&a, bufA, (const uint8_t *)src, 16u);
+    CHECK(a.count == 64u && hdant4_fifo_free(&a) == 0u, "fifo fills exactly");
+    memset(acc, 0, sizeof(acc));
+    got = hdant4_fifo_mix_into(&a, bufA, acc, 32u);
+    CHECK(got == 32u && a.count == 32u && a.head == 32u, "fifo read advances head");
+    hdant4_fifo_write(&a, bufA, (const uint8_t *)src, 16u);   /* tail wraps to the start */
+    memset(acc, 0, sizeof(acc));
+    got = hdant4_fifo_mix_into(&a, bufA, acc, 32u);
+    CHECK(got == 32u && o[0] == 7000 && o[1] == 8000 && a.head == 0u, "fifo reads up to the end of storage");
+    memset(acc, 0, sizeof(acc));
+    got = hdant4_fifo_mix_into(&a, bufA, acc, 16u);
+    CHECK(got == 16u && o[0] == 1000 && o[7] == 8000 && a.head == 16u && a.count == 0u,
+          "fifo preserves order across the wrap");
+
+    /* Two clients sum with saturation; a short client does not disturb the other */
+    hdant4_fifo_init(&a, 64u);
+    hdant4_fifo_init(&b, 64u);
+    {
+        int16_t va[4] = { 20000, -20000, 100, 200 };
+        int16_t vb[2] = { 20000, -20000 };
+        hdant4_fifo_write(&a, bufA, (const uint8_t *)va, 8u);
+        hdant4_fifo_write(&b, bufB, (const uint8_t *)vb, 4u);
+        memset(acc, 0, sizeof(acc));
+        CHECK(hdant4_fifo_mix_into(&a, bufA, acc, 8u) == 8u, "client A pulled");
+        CHECK(hdant4_fifo_mix_into(&b, bufB, acc, 8u) == 4u, "short client B only gives what it has");
+        CHECK(o[0] == 32767 && o[1] == -32768, "saturating add clamps both directions");
+        CHECK(o[2] == 100 && o[3] == 200, "short client leaves later frames untouched");
+    }
+
+    /* Plan: fill up to the target, never beyond ring space, FIFO data or scratch */
+    CHECK(hdant4_mix_plan(0u, 32000u, 20000u, 4096u) == 4096u, "plan limited by scratch");
+    CHECK(hdant4_mix_plan(9000u, 32000u, 20000u, 4096u) == HDANT4_MIX_TARGET - 9000u, "plan stops at target");
+    CHECK(hdant4_mix_plan(HDANT4_MIX_TARGET, 32000u, 20000u, 4096u) == 0u, "plan idle when full enough");
+    CHECK(hdant4_mix_plan(0u, 100u, 20000u, 4096u) == 100u, "plan limited by ring space");
+    CHECK(hdant4_mix_plan(0u, 32000u, 6u, 4096u) == 4u, "plan limited by data, frame aligned");
+
+    CHECK(hdant4_client_played(5000u, 2000u) == 3000u && hdant4_client_played(1000u, 2000u) == 0u,
+          "client position excludes audio still queued in DMA");
+
+    /* Later streams follow the hardware rate chosen by the first */
+    CHECK(hdant4_conv_init_target(&c, 22050u, 1u, 16u, 96000u) == 0 && c.out_rate == 96000u && c.passthrough == 0u,
+          "22050 mono converts to a 96 kHz hardware stream");
+    CHECK(hdant4_conv_hw_bytes_to_client_frames(&c, (uint64_t)96000u * 4u * 10u) == 220500u,
+          "GETPOS 10 s on a 96 kHz hardware stream");
+    CHECK(hdant4_conv_init_target(&c, 44100u, 2u, 16u, 44100u) == 0 && c.passthrough == 1u,
+          "matching rate stays bit-exact");
+    CHECK(hdant4_conv_init_target(&c, 44100u, 2u, 16u, 48000u) == 0 && c.passthrough == 0u,
+          "44.1k stream is resampled when hardware runs at 48k");
+    CHECK(hdant4_conv_init_target(&c, 44100u, 2u, 16u, 32000u) != 0, "unsupported hardware rate rejected");
+}
+
 int main(void) {
     test_ring_out_wrap_and_silence();
     test_ring_out_underrun_and_lead_recovery();
@@ -406,6 +471,7 @@ int main(void) {
     test_hdmi_resampler_11k_8bit_mono_and_22k_16bit_mono();
     test_wodm_getpos_back_conversion();
     test_capture_converter();
+    test_mixer_primitives();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

@@ -117,6 +117,16 @@ __declspec(dllimport) ULONG NTAPI HalGetInterruptVector(
 #define HDA_REBIOS_ICA_SIG0         0x58464749u /* "IGFX" */
 #define HDA_REBIOS_ICA_SIG1         0x52494452u /* "RDIR" */
 
+typedef struct _HDANT4_OUT_CLIENT {
+    PFILE_OBJECT   Owner;        /* NULL = slot free */
+    BOOLEAN        Started;
+    BOOLEAN        Paused;
+    hdant4_fifo_t  Fifo;
+    PUCHAR         FifoBuf;
+    uint64_t       Pulled;       /* bytes handed to the mixer */
+    uint64_t       Written;      /* bytes accepted from the client */
+} HDANT4_OUT_CLIENT;
+
 typedef struct _HDANT4_EXT {
     PDEVICE_OBJECT   DeviceObject;
     ULONG            PciBus;
@@ -156,13 +166,17 @@ typedef struct _HDANT4_EXT {
     /* Output DMA & stream state */
     PUCHAR           OutDmaVa;
     uint64_t         OutDmaPhys;
-    hdant4_ring_t    OutRing;
-    PFILE_OBJECT     OutOwner;
-    BOOLEAN          OutOpen;
-    BOOLEAN          OutRunning;
-    BOOLEAN          OutPaused;
-    ULONG            OutSampleRate;
-    USHORT           OutHdaFmt;
+    hdant4_ring_t    OutRing;           /* shared DMA ring, always 16-bit stereo */
+    BOOLEAN          DmaRunning;
+    BOOLEAN          DmaNeedsSetup;
+    ULONG            HwRate;            /* hardware output rate; 0 = no output client open */
+    USHORT           HwHdaFmt;
+    HDANT4_OUT_CLIENT Out[HDANT4_MIX_MAX_CLIENTS];
+    uint8_t          MixScratch[HDANT4_MIX_SCRATCH];
+    ULONG            MixByWrite;        /* diagnostics */
+    ULONG            MixByTick;
+    ULONG            Starved;
+    KMUTEX           StateMutex;        /* serialises output stream lifecycle at PASSIVE_LEVEL */
 
     /* Input (Capture) DMA & stream state */
     PUCHAR           InDmaVa;
@@ -828,11 +842,84 @@ static VOID HdaNt4ArmBackupTimer(PHDANT4_EXT ext) {
     KeSetTimer(&ext->BackupTimer, due, &ext->TimerDpc);
 }
 
+static HDANT4_OUT_CLIENT *HdaNt4FindClient(PHDANT4_EXT ext, PFILE_OBJECT owner) {
+    ULONG i;
+    if (!owner) return NULL;
+    for (i = 0; i < HDANT4_MIX_MAX_CLIENTS; i++) {
+        if (ext->Out[i].Owner == owner) return &ext->Out[i];
+    }
+    return NULL;
+}
+
+static ULONG HdaNt4CountClients(PHDANT4_EXT ext) {
+    ULONG i, n = 0;
+    for (i = 0; i < HDANT4_MIX_MAX_CLIENTS; i++) {
+        if (ext->Out[i].Owner) n++;
+    }
+    return n;
+}
+
+/* RingLock held. */
+static BOOLEAN HdaNt4AnyActiveLocked(PHDANT4_EXT ext) {
+    ULONG i;
+    for (i = 0; i < HDANT4_MIX_MAX_CLIENTS; i++) {
+        if (ext->Out[i].Owner && ext->Out[i].Started && !ext->Out[i].Paused) return TRUE;
+    }
+    return FALSE;
+}
+
+/* RingLock held: bytes the client has handed over that the hardware has already played. */
+static uint64_t HdaNt4ClientPlayedLocked(PHDANT4_EXT ext, const HDANT4_OUT_CLIENT *c) {
+    uint32_t q = ext->OutRing.buffered;
+    q -= (ext->OutRing.skip_hw_bytes < q) ? ext->OutRing.skip_hw_bytes : q;
+    return hdant4_client_played(c->Pulled, q);
+}
+
+/*
+ * RingLock held. Sum every started client's FIFO into the DMA ring, keeping the
+ * ring about HDANT4_MIX_TARGET bytes ahead of the hardware.
+ */
+static VOID HdaNt4MixLocked(PHDANT4_EXT ext, BOOLEAN fromTick) {
+    uint32_t avail = 0u, n;
+    ULONG i;
+    int32_t gl = 32768, gr = 32768;
+    uint8_t mute = 0u;
+
+    if (!ext->OutDmaVa || ext->DmaNeedsSetup)
+        return;
+    for (i = 0; i < HDANT4_MIX_MAX_CLIENTS; i++) {
+        const HDANT4_OUT_CLIENT *c = &ext->Out[i];
+        if (c->Owner && c->Started && !c->Paused && c->Fifo.count > avail) avail = c->Fifo.count;
+    }
+    n = hdant4_mix_plan(ext->OutRing.buffered, hdant4_ring_out_free(&ext->OutRing),
+                        avail, (uint32_t)sizeof(ext->MixScratch));
+    if (n == 0u)
+        return;
+
+    if (fromTick) ext->MixByTick++; else ext->MixByWrite++;
+    RtlZeroMemory(ext->MixScratch, n);
+    for (i = 0; i < HDANT4_MIX_MAX_CLIENTS; i++) {
+        HDANT4_OUT_CLIENT *c = &ext->Out[i];
+        if (c->Owner && c->Started && !c->Paused) {
+            c->Pulled += hdant4_fifo_mix_into(&c->Fifo, c->FifoBuf, ext->MixScratch, n);
+        }
+    }
+    if (ext->SoftVolActive) {
+        gl   = (int32_t)ext->SoftGainL;
+        gr   = (int32_t)ext->SoftGainR;
+        mute = (ext->SoftMute != 0) ? 1u : 0u;
+    }
+    hdant4_ring_out_write(&ext->OutRing, ext->OutDmaVa, ext->MixScratch, n,
+                          ext->DmaRunning ? 1u : 0u, gl, gr, mute);
+}
+
 static VOID HdaNt4AdvanceStreamsLocked(PHDANT4_EXT ext) {
-    if (ext->OutRunning && !ext->OutPaused && ext->OutDmaVa) {
+    if (ext->DmaRunning && ext->OutDmaVa) {
         uint32_t lpib = hda_stream_get_lpib(&ext->Core, &ext->Core.out_stream);
         hdant4_ring_out_advance(&ext->OutRing, ext->OutDmaVa, lpib);
+        if (ext->OutRing.buffered == 0u && HdaNt4AnyActiveLocked(ext)) ext->Starved++;
     }
+    HdaNt4MixLocked(ext, TRUE);
     if (ext->InRunning && ext->InDmaVa) {
         uint32_t lpib = hda_stream_get_lpib(&ext->Core, &ext->Core.in_stream);
         hdant4_ring_in_advance(&ext->InRing, lpib);
@@ -877,7 +964,7 @@ static VOID NTAPI HdaNt4TimerDpc(
     if (!ext->Stopping && ext->MmioBase) {
         KeAcquireSpinLock(&ext->RingLock, &oldIrql);
         HdaNt4AdvanceStreamsLocked(ext);
-        keepRunning = ((ext->OutRunning && !ext->OutPaused) || ext->InRunning) ? TRUE : FALSE;
+        keepRunning = (ext->DmaRunning || ext->InRunning) ? TRUE : FALSE;
         KeReleaseSpinLock(&ext->RingLock, oldIrql);
         if (keepRunning && !ext->Stopping) {
             HdaNt4ArmBackupTimer(ext);
@@ -989,26 +1076,98 @@ static BOOLEAN NTAPI HdaNt4Isr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
 /* =========================================================================
  * Stream Lifecycle Helpers (PASSIVE_LEVEL)
  * ========================================================================= */
-static VOID HdaNt4CloseOutStream(PHDANT4_EXT ext) {
-    KIRQL oldIrql;
-    if (!ext) return;
+static VOID HdaNt4StateLock(PHDANT4_EXT ext) {
+    KeWaitForSingleObject(&ext->StateMutex, Executive, KernelMode, FALSE, NULL);
+}
 
-    HdaNt4SyncStreamStop(ext, &ext->Core.out_stream);
-    KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-    if (ext->OutRing.underruns != 0u) {
-        ULONG n = ext->OutRing.underruns;
-        KeReleaseSpinLock(&ext->RingLock, oldIrql);
-        HdaNt4WriteDiagDword(L"DiagUnderruns", n);
-        KeAcquireSpinLock(&ext->RingLock, &oldIrql);
+static VOID HdaNt4StateUnlock(PHDANT4_EXT ext) {
+    KeReleaseMutex(&ext->StateMutex, FALSE);
+}
+
+/*
+ * StateMutex held. Start or stop the shared DMA stream so that it runs exactly
+ * while at least one client is started and not paused. `purge` discards queued
+ * audio when nothing is left to play (reset / close).
+ */
+static NTSTATUS HdaNt4SyncDma(PHDANT4_EXT ext, BOOLEAN purge) {
+    KIRQL irql;
+    BOOLEAN want, running;
+
+    KeAcquireSpinLock(&ext->RingLock, &irql);
+    want = HdaNt4AnyActiveLocked(ext);
+    running = ext->DmaRunning;
+    KeReleaseSpinLock(&ext->RingLock, irql);
+
+    if (want && !running) {
+        if (ext->DmaNeedsSetup) {
+            int rc;
+            KeAcquireSpinLock(&ext->RingLock, &irql);
+            hdant4_ring_init(&ext->OutRing, ext->OutDmaVa, HDANT4_DMA_BUF_SIZE, 16u, 2u);
+            KeReleaseSpinLock(&ext->RingLock, irql);
+
+            KeAcquireSpinLock(&ext->VerbLock, &irql);
+            if ((*(volatile LONG *)&ext->GpuIgfxInitState) == 2) {
+                HdaNt4IgfxSetAudioRate(ext, ext->HwRate);
+            }
+            rc = hda_stream_setup(&ext->Core, &ext->Core.out_stream,
+                                  ext->OutDmaPhys, HDANT4_DMA_BUF_SIZE,
+                                  HDANT4_BDL_FRAGS, ext->HwHdaFmt);
+            KeReleaseSpinLock(&ext->VerbLock, irql);
+            if (rc != 0)
+                return STATUS_IO_DEVICE_ERROR;
+            ext->DmaNeedsSetup = FALSE;
+        }
+        KeAcquireSpinLock(&ext->RingLock, &irql);
+        HdaNt4MixLocked(ext, FALSE);              /* prefill before the hardware starts */
+        ext->DmaRunning = TRUE;
+        KeReleaseSpinLock(&ext->RingLock, irql);
+        HdaNt4SyncStreamStart(ext, &ext->Core.out_stream);
+        HdaNt4ArmBackupTimer(ext);
+    } else if (!want && running) {
+        HdaNt4SyncStreamStop(ext, &ext->Core.out_stream);
+        KeAcquireSpinLock(&ext->RingLock, &irql);
+        hdant4_ring_out_advance(&ext->OutRing, ext->OutDmaVa,
+                                hda_stream_get_lpib(&ext->Core, &ext->Core.out_stream));
+        ext->DmaRunning = FALSE;
+        KeReleaseSpinLock(&ext->RingLock, irql);
     }
-    ext->OutRunning = FALSE;
-    ext->OutPaused  = FALSE;
-    ext->OutOpen    = FALSE;
-    ext->OutOwner   = NULL;
-    if (ext->OutDmaVa) {
-        hdant4_ring_init(&ext->OutRing, ext->OutDmaVa, HDANT4_DMA_BUF_SIZE, 16u, 2u);
+    if (!want && purge) {
+        ext->DmaNeedsSetup = TRUE;                /* ring and stream restart clean next time */
     }
-    KeReleaseSpinLock(&ext->RingLock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+/* StateMutex held. */
+static VOID HdaNt4CloseOutClient(PHDANT4_EXT ext, PFILE_OBJECT owner) {
+    HDANT4_OUT_CLIENT *c = HdaNt4FindClient(ext, owner);
+    KIRQL irql;
+    PUCHAR fifo;
+    ULONG underruns, starved, byTick, byWrite;
+
+    if (!c) return;
+    KeAcquireSpinLock(&ext->RingLock, &irql);
+    fifo = c->FifoBuf;
+    underruns = ext->OutRing.underruns;
+    starved   = ext->Starved;
+    byTick    = ext->MixByTick;
+    byWrite   = ext->MixByWrite;
+    c->Owner = NULL;
+    c->Started = FALSE;
+    c->Paused = FALSE;
+    c->FifoBuf = NULL;
+    KeReleaseSpinLock(&ext->RingLock, irql);
+
+    if (HdaNt4CountClients(ext) == 0u) {
+        ext->HwRate = 0u;
+    }
+    HdaNt4SyncDma(ext, TRUE);
+    W98Free(fifo);
+    if (underruns != 0u) {
+        HdaNt4WriteDiagDword(L"DiagUnderruns", underruns);
+    }
+    HdaNt4WriteDiagDword(L"DiagMixStarved", starved);
+    HdaNt4WriteDiagDword(L"DiagMixByTick", byTick);
+    HdaNt4WriteDiagDword(L"DiagMixByWrite", byWrite);
 }
 
 static VOID HdaNt4CloseInStream(PHDANT4_EXT ext) {
@@ -1026,55 +1185,53 @@ static VOID HdaNt4CloseInStream(PHDANT4_EXT ext) {
     KeReleaseSpinLock(&ext->RingLock, oldIrql);
 }
 
-static NTSTATUS HdaNt4OpenOutStream(
-    PHDANT4_EXT ext, PFILE_OBJECT Owner, const hdant4_stream_fmt_t *fmt)
+/* StateMutex held. The first client picks the hardware rate; later ones follow it. */
+static NTSTATUS HdaNt4OpenOutClient(
+    PHDANT4_EXT ext, PFILE_OBJECT owner, const hdant4_stream_fmt_t *fmt, ULONG *hwRate)
 {
-    uint16_t hdaFmt;
-    KIRQL oldIrql;
-    int rc;
+    ULONG i, slot = HDANT4_MIX_MAX_CLIENTS;
+    PUCHAR fifo;
+    KIRQL irql;
 
-    if (!ext || !fmt || !ext->OutDmaVa)
+    if (!ext->OutDmaVa)
         return STATUS_INVALID_DEVICE_STATE;
-    if (ext->OutOpen && ext->OutOwner != Owner)
+    if (HdaNt4FindClient(ext, owner))
+        return STATUS_DEVICE_BUSY;
+    if (fmt->channels != 2u || fmt->bits_per_sample != 16u)
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < HDANT4_MIX_MAX_CLIENTS; i++) {
+        if (!ext->Out[i].Owner) { slot = i; break; }
+    }
+    if (slot == HDANT4_MIX_MAX_CLIENTS)
         return STATUS_DEVICE_BUSY;
 
-    hdaFmt = hda_encode_format(fmt->sample_rate, fmt->bits_per_sample, fmt->channels);
-    if (hdaFmt == 0u)
-        return STATUS_INVALID_PARAMETER;
-
-    HdaNt4SyncStreamStop(ext, &ext->Core.out_stream);
-
-    if (ext->HdmiEnabled && (*(volatile LONG *)&ext->GpuIgfxInitState) == 0) {
-        HdaNt4EnsureIgfxReady(ext);
+    if (HdaNt4CountClients(ext) == 0u) {
+        ULONG rate = (fmt->sample_rate == 44100u || fmt->sample_rate == 96000u)
+                     ? fmt->sample_rate : 48000u;
+        uint16_t hf = hda_encode_format(rate, 16u, 2u);
+        if (hf == 0u)
+            return STATUS_INVALID_PARAMETER;
+        if (ext->HdmiEnabled && (*(volatile LONG *)&ext->GpuIgfxInitState) == 0) {
+            HdaNt4EnsureIgfxReady(ext);
+        }
+        ext->HwRate        = rate;
+        ext->HwHdaFmt      = hf;
+        ext->DmaNeedsSetup = TRUE;
+        HdaNt4WriteDiagDword(L"DiagOutRate", rate);
     }
 
-    KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-    hdant4_ring_init(&ext->OutRing, ext->OutDmaVa, HDANT4_DMA_BUF_SIZE,
-                     fmt->bits_per_sample, fmt->channels);
-    ext->OutRunning    = FALSE;
-    ext->OutPaused     = FALSE;
-    ext->OutSampleRate = fmt->sample_rate;
-    ext->OutHdaFmt     = hdaFmt;
-    KeReleaseSpinLock(&ext->RingLock, oldIrql);
+    fifo = (PUCHAR)W98AllocNonPaged(HDANT4_CLIENT_FIFO_SIZE);
+    if (!fifo)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
-    KeAcquireSpinLock(&ext->VerbLock, &oldIrql);
-    if ((*(volatile LONG *)&ext->GpuIgfxInitState) == 2) {
-        HdaNt4IgfxSetAudioRate(ext, fmt->sample_rate);
-    }
-    rc = hda_stream_setup(&ext->Core, &ext->Core.out_stream,
-                          ext->OutDmaPhys, HDANT4_DMA_BUF_SIZE,
-                          HDANT4_BDL_FRAGS, hdaFmt);
-    KeReleaseSpinLock(&ext->VerbLock, oldIrql);
+    KeAcquireSpinLock(&ext->RingLock, &irql);
+    RtlZeroMemory(&ext->Out[slot], sizeof(ext->Out[slot]));
+    ext->Out[slot].FifoBuf = fifo;
+    hdant4_fifo_init(&ext->Out[slot].Fifo, HDANT4_CLIENT_FIFO_SIZE);
+    ext->Out[slot].Owner = owner;
+    KeReleaseSpinLock(&ext->RingLock, irql);
 
-    if (rc != 0)
-        return STATUS_IO_DEVICE_ERROR;
-
-    KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-    ext->OutOpen  = TRUE;
-    ext->OutOwner = Owner;
-    KeReleaseSpinLock(&ext->RingLock, oldIrql);
-
-    HdaNt4WriteDiagDword(L"DiagOutRate", fmt->sample_rate);
+    *hwRate = ext->HwRate;
     return STATUS_SUCCESS;
 }
 
@@ -1132,12 +1289,12 @@ static NTSTATUS NTAPI HdaNt4Cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PHDANT4_EXT ext = (PHDANT4_EXT)DeviceObject->DeviceExtension;
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     if (ext && sp && sp->FileObject) {
-        if (ext->OutOpen && ext->OutOwner == sp->FileObject) {
-            HdaNt4CloseOutStream(ext);
-        }
+        HdaNt4StateLock(ext);
+        HdaNt4CloseOutClient(ext, sp->FileObject);
         if (ext->InOpen && ext->InOwner == sp->FileObject) {
             HdaNt4CloseInStream(ext);
         }
+        HdaNt4StateUnlock(ext);
     }
     return W98CompleteIrp(Irp, STATUS_SUCCESS, 0);
 }
@@ -1221,86 +1378,96 @@ static NTSTATUS NTAPI HdaNt4DeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         break;
     }
 
+    case IOCTL_HDANT4_DIAG: {
+        static const PCWSTR diagNames[8] = {
+            L"DiagMidiMsgs", L"DiagMidiMaxBurst", L"DiagMidiResyncs", L"DiagMidiFifoFull",
+            L"DiagMidiLowQueue", L"DiagMidiSteals", L"DiagMidiPeakVoices", L"DiagMidiDropped"
+        };
+        ULONG di;
+        if (inLen < sizeof(hdant4_diag_t) || !buf) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        for (di = 0; di < 8u; di++) {
+            HdaNt4WriteDiagDword(diagNames[di], ((const hdant4_diag_t *)buf)->v[di]);
+        }
+        break;
+    }
+
     case IOCTL_HDANT4_OUT_OPEN: {
+        ULONG hwRate = 0u;
         if (inLen < sizeof(hdant4_stream_fmt_t) || !buf) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
-        status = HdaNt4OpenOutStream(ext, sp->FileObject, (const hdant4_stream_fmt_t *)buf);
+        HdaNt4StateLock(ext);
+        status = HdaNt4OpenOutClient(ext, sp->FileObject, (const hdant4_stream_fmt_t *)buf, &hwRate);
+        HdaNt4StateUnlock(ext);
+        if (NT_SUCCESS(status) && outLen >= sizeof(hdant4_open_reply_t)) {
+            ((hdant4_open_reply_t *)buf)->hw_rate = hwRate;
+            info = sizeof(hdant4_open_reply_t);
+        }
         break;
     }
 
     case IOCTL_HDANT4_OUT_CLOSE: {
-        HdaNt4CloseOutStream(ext);
+        HdaNt4StateLock(ext);
+        HdaNt4CloseOutClient(ext, sp->FileObject);
+        HdaNt4StateUnlock(ext);
         break;
     }
 
-    case IOCTL_HDANT4_OUT_START: {
-        if (!ext->OutOpen) {
-            status = STATUS_INVALID_DEVICE_STATE;
-            break;
-        }
-        KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-        if (!ext->OutRunning || ext->OutPaused) {
-            ext->OutRunning = TRUE;
-            ext->OutPaused  = FALSE;
-            KeReleaseSpinLock(&ext->RingLock, oldIrql);
-            HdaNt4SyncStreamStart(ext, &ext->Core.out_stream);
-            HdaNt4ArmBackupTimer(ext);
-        } else {
-            KeReleaseSpinLock(&ext->RingLock, oldIrql);
-        }
-        break;
-    }
-
+    case IOCTL_HDANT4_OUT_START:
     case IOCTL_HDANT4_OUT_STOP:
     case IOCTL_HDANT4_OUT_PAUSE: {
-        if (!ext->OutOpen) {
+        HDANT4_OUT_CLIENT *c = HdaNt4FindClient(ext, sp->FileObject);
+        if (!c) {
             status = STATUS_INVALID_DEVICE_STATE;
             break;
         }
-        HdaNt4SyncStreamStop(ext, &ext->Core.out_stream);
+        HdaNt4StateLock(ext);
         KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-        if (ext->OutRunning && !ext->OutPaused && ext->OutDmaVa) {
-            uint32_t lpib = hda_stream_get_lpib(&ext->Core, &ext->Core.out_stream);
-            hdant4_ring_out_advance(&ext->OutRing, ext->OutDmaVa, lpib);
+        if (code == IOCTL_HDANT4_OUT_START) {
+            c->Started = TRUE;
+            c->Paused  = FALSE;
+        } else if (code == IOCTL_HDANT4_OUT_PAUSE) {
+            c->Paused = TRUE;
+        } else {
+            c->Started = FALSE;
+            c->Paused  = FALSE;
         }
-        ext->OutPaused = (code == IOCTL_HDANT4_OUT_PAUSE) ? TRUE : FALSE;
-        ext->OutRunning = FALSE;
         KeReleaseSpinLock(&ext->RingLock, oldIrql);
+        status = HdaNt4SyncDma(ext, FALSE);
+        HdaNt4StateUnlock(ext);
         break;
     }
 
     case IOCTL_HDANT4_OUT_RESET: {
-        int rc;
-        if (!ext->OutOpen) {
+        HDANT4_OUT_CLIENT *c = HdaNt4FindClient(ext, sp->FileObject);
+        if (!c) {
             status = STATUS_INVALID_DEVICE_STATE;
             break;
         }
-        HdaNt4SyncStreamStop(ext, &ext->Core.out_stream);
+        HdaNt4StateLock(ext);
         KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-        ext->OutRunning = FALSE;
-        ext->OutPaused  = FALSE;
-        hdant4_ring_init(&ext->OutRing, ext->OutDmaVa, HDANT4_DMA_BUF_SIZE,
-                         ext->OutRing.bits, ext->OutRing.channels);
+        hdant4_fifo_init(&c->Fifo, HDANT4_CLIENT_FIFO_SIZE);
+        c->Pulled  = 0u;
+        c->Written = 0u;
+        c->Started = FALSE;
+        c->Paused  = FALSE;
         KeReleaseSpinLock(&ext->RingLock, oldIrql);
-
-        KeAcquireSpinLock(&ext->VerbLock, &oldIrql);
-        rc = hda_stream_setup(&ext->Core, &ext->Core.out_stream,
-                              ext->OutDmaPhys, HDANT4_DMA_BUF_SIZE,
-                              HDANT4_BDL_FRAGS, ext->OutHdaFmt);
-        KeReleaseSpinLock(&ext->VerbLock, oldIrql);
-        if (rc != 0) status = STATUS_IO_DEVICE_ERROR;
+        status = HdaNt4SyncDma(ext, TRUE);
+        HdaNt4StateUnlock(ext);
         break;
     }
 
     case IOCTL_HDANT4_OUT_WRITE: {
+        HDANT4_OUT_CLIENT *c = HdaNt4FindClient(ext, sp->FileObject);
         hdant4_write_reply_t reply;
         uint32_t written;
-        int32_t gl, gr;
-        uint8_t mute;
+        uint64_t played;
 
-        if (!ext->OutOpen || !ext->OutDmaVa) {
+        if (!c || !c->FifoBuf) {
             status = STATUS_INVALID_DEVICE_STATE;
             break;
         }
@@ -1312,30 +1479,22 @@ static NTSTATUS NTAPI HdaNt4DeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             inLen = HDANT4_MAX_IO_CHUNK;
         }
 
-        if (ext->SoftVolActive) {
-            gl   = (int32_t)ext->SoftGainL;
-            gr   = (int32_t)ext->SoftGainR;
-            mute = (ext->SoftMute != 0) ? 1u : 0u;
-        } else {
-            gl   = 32768;
-            gr   = 32768;
-            mute = 0u;
-        }
-
         KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-        if (ext->OutRunning && !ext->OutPaused) {
-            uint32_t lpib = hda_stream_get_lpib(&ext->Core, &ext->Core.out_stream);
-            hdant4_ring_out_advance(&ext->OutRing, ext->OutDmaVa, lpib);
+        if (ext->DmaRunning) {
+            hdant4_ring_out_advance(&ext->OutRing, ext->OutDmaVa,
+                                    hda_stream_get_lpib(&ext->Core, &ext->Core.out_stream));
         }
-        written = hdant4_ring_out_write(&ext->OutRing, ext->OutDmaVa,
-                                        (const uint8_t *)buf, inLen,
-                                        (ext->OutRunning && !ext->OutPaused) ? 1u : 0u,
-                                        gl, gr, mute);
+        written = hdant4_fifo_write(&c->Fifo, c->FifoBuf, (const uint8_t *)buf, inLen);
+        c->Written += written;
+        if (written != 0u && ext->DmaRunning) {
+            HdaNt4MixLocked(ext, FALSE);          /* low latency: do not wait for the next tick */
+        }
+        played = HdaNt4ClientPlayedLocked(ext, c);
         reply.written        = written;
-        reply.free_bytes     = hdant4_ring_out_free(&ext->OutRing);
-        reply.buffered_bytes = ext->OutRing.buffered;
-        reply.played_lo      = (uint32_t)(ext->OutRing.total_hw_bytes & 0xFFFFFFFFu);
-        reply.played_hi      = (uint32_t)(ext->OutRing.total_hw_bytes >> 32);
+        reply.free_bytes     = hdant4_fifo_free(&c->Fifo);
+        reply.buffered_bytes = c->Fifo.count;
+        reply.played_lo      = (uint32_t)(played & 0xFFFFFFFFu);
+        reply.played_hi      = (uint32_t)(played >> 32);
         KeReleaseSpinLock(&ext->RingLock, oldIrql);
 
         RtlCopyMemory(buf, &reply, sizeof(reply));
@@ -1344,26 +1503,34 @@ static NTSTATUS NTAPI HdaNt4DeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
 
     case IOCTL_HDANT4_OUT_GET_STATUS: {
+        HDANT4_OUT_CLIENT *c = HdaNt4FindClient(ext, sp->FileObject);
         hdant4_status_t *st = (hdant4_status_t *)buf;
+        uint64_t played;
+
+        if (!c) {
+            status = STATUS_INVALID_DEVICE_STATE;
+            break;
+        }
         if (outLen < sizeof(*st) || !st) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
         RtlZeroMemory(st, sizeof(*st));
         KeAcquireSpinLock(&ext->RingLock, &oldIrql);
-        if (ext->OutRunning && !ext->OutPaused && ext->OutDmaVa) {
-            uint32_t lpib = hda_stream_get_lpib(&ext->Core, &ext->Core.out_stream);
-            hdant4_ring_out_advance(&ext->OutRing, ext->OutDmaVa, lpib);
+        if (ext->DmaRunning) {
+            hdant4_ring_out_advance(&ext->OutRing, ext->OutDmaVa,
+                                    hda_stream_get_lpib(&ext->Core, &ext->Core.out_stream));
         }
-        st->running        = ext->OutRunning ? 1u : 0u;
-        st->paused         = ext->OutPaused ? 1u : 0u;
+        played = HdaNt4ClientPlayedLocked(ext, c);
+        st->running        = (c->Started && !c->Paused && ext->DmaRunning) ? 1u : 0u;
+        st->paused         = c->Paused ? 1u : 0u;
         st->lpib           = ext->OutRing.last_lpib;
-        st->buffered_bytes = ext->OutRing.buffered;
-        st->free_bytes     = hdant4_ring_out_free(&ext->OutRing);
-        st->played_lo      = (uint32_t)(ext->OutRing.total_hw_bytes & 0xFFFFFFFFu);
-        st->played_hi      = (uint32_t)(ext->OutRing.total_hw_bytes >> 32);
-        st->written_lo     = (uint32_t)(ext->OutRing.total_sw_bytes & 0xFFFFFFFFu);
-        st->written_hi     = (uint32_t)(ext->OutRing.total_sw_bytes >> 32);
+        st->buffered_bytes = c->Fifo.count;
+        st->free_bytes     = hdant4_fifo_free(&c->Fifo);
+        st->played_lo      = (uint32_t)(played & 0xFFFFFFFFu);
+        st->played_hi      = (uint32_t)(played >> 32);
+        st->written_lo     = (uint32_t)(c->Written & 0xFFFFFFFFu);
+        st->written_hi     = (uint32_t)(c->Written >> 32);
         st->underruns      = ext->OutRing.underruns;
         KeReleaseSpinLock(&ext->RingLock, oldIrql);
         info = sizeof(*st);
@@ -1565,6 +1732,14 @@ static VOID NTAPI HdaNt4Unload(PDRIVER_OBJECT DriverObject) {
 
         if (ext) {
             HdaNt4ShutdownHardware(ext);
+            {
+                ULONG ci;
+                for (ci = 0; ci < HDANT4_MIX_MAX_CLIENTS; ci++) {
+                    W98Free(ext->Out[ci].FifoBuf);
+                    ext->Out[ci].FifoBuf = NULL;
+                    ext->Out[ci].Owner = NULL;
+                }
+            }
             if (ext->OutDmaVa) {
                 osal_dma_free(ext->OutDmaVa, HDANT4_DMA_BUF_SIZE);
                 ext->OutDmaVa = NULL;
@@ -1626,6 +1801,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
 
     KeInitializeSpinLock(&ext->VerbLock);
     KeInitializeSpinLock(&ext->RingLock);
+    KeInitializeMutex(&ext->StateMutex, 0u);
     KeInitializeDpc(&ext->StreamDpc, HdaNt4StreamDpc, ext);
     KeInitializeDpc(&ext->TimerDpc,  HdaNt4TimerDpc,  ext);
     KeInitializeDpc(&ext->UnsolDpc,  HdaNt4UnsolDpc,  ext);

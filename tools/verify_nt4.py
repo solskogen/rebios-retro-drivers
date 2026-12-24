@@ -42,14 +42,17 @@ NT4_KERNEL_WHITELIST = {
         "IoUnregisterShutdownNotification",
         "KeCancelTimer",
         "KeInitializeDpc",
+        "KeInitializeMutex",
         "KeInitializeSpinLock",
         "KeInitializeTimer",
         "KeInsertQueueDpc",
         "KeNumberProcessors",
+        "KeReleaseMutex",
         "KeRemoveQueueDpc",
         "KeSetTargetProcessorDpc",
         "KeSetTimer",
         "KeSynchronizeExecution",
+        "KeWaitForSingleObject",
         "MmAllocateContiguousMemory",
         "MmFreeContiguousMemory",
         "MmGetPhysicalAddress",
@@ -140,7 +143,7 @@ NT4_KERNEL_WHITELIST = {
 
 NT4_GUI_DLLS = {"kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll"}
 NT4_WINMM_DLLS = {"kernel32.dll", "winmm.dll"}
-NT4_WINMM_EXPORTS = {"DriverProc", "wodMessage", "widMessage", "mxdMessage"}
+NT4_WINMM_EXPORTS = {"DriverProc", "wodMessage", "widMessage", "mxdMessage", "modMessage"}
 
 
 def verify_pe32_nt4(

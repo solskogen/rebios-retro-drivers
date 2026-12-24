@@ -150,6 +150,9 @@ def build_entries() -> list[dict]:
     add("tests/host/test_rebios_mtrr.c", [
         "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/common",
     ])
+    add("tests/host/test_hdant4_synth.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/drivers/audio_hda",
+    ])
     add("tests/host/test_hdant4_ring.c", [
         "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/drivers/audio_hda",
     ])

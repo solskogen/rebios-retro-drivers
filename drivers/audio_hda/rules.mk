@@ -37,7 +37,7 @@ $(DISTNT4)/hdant4.sys: drivers/audio_hda/hdant4.c drivers/audio_hda/hdant4_ioctl
 	$(CC) $(LDFLAGS_SYSNT4) $(BUILDNT4)/hdant4.o $(HDA_CORE_OBJNT4) $(OSAL_NT4) $(CRT_OBJ) -lntoskrnl -lhal -o $@
 	$(PYTHON) tools/pe_fixup.py $@
 
-$(DISTNT4)/hdant4.dll: drivers/audio_hda/hdant4_dll.c drivers/audio_hda/hdant4_ioctl.h drivers/audio_hda/hdant4.def $(CRT_OBJ) tools/pe_fixup.py | dirsnt4
+$(DISTNT4)/hdant4.dll: drivers/audio_hda/hdant4_dll.c drivers/audio_hda/hdant4_ioctl.h drivers/audio_hda/hdant4_synth.h drivers/audio_hda/hdant4.def $(CRT_OBJ) tools/pe_fixup.py | dirsnt4
 	$(CC) $(CFLAGS_APP) -c $< -o $(BUILDNT4)/hdant4_dll.o
 	$(CC) -nostdlib -shared -Wl,--subsystem,windows:4.0 -Wl,--entry,_DllMain@12 \
 		-Wl,--kill-at -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \

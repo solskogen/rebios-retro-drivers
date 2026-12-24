@@ -415,7 +415,7 @@ static BOOL install_audio_driver(void) {
         return FALSE;
     }
     reg_set_dword(hSvc, "Type", 1u);         /* SERVICE_KERNEL_DRIVER */
-    reg_set_dword(hSvc, "Start", 2u);        /* SERVICE_AUTO_START */
+    reg_set_dword(hSvc, "Start", 1u);        /* SERVICE_SYSTEM_START */
     reg_set_dword(hSvc, "ErrorControl", 0u); /* SERVICE_ERROR_IGNORE: no boot nag if no HDA present */
     reg_set_sz(hSvc, "Group", "Extended Base");
     reg_set_expand_sz(hSvc, "ImagePath", "System32\\Drivers\\hdant4.sys");
@@ -428,9 +428,10 @@ static BOOL install_audio_driver(void) {
         return FALSE;
     }
     if (!reg_register_drivers32_slot(hDrv32, "wave", "hdant4.dll") ||
-        !reg_register_drivers32_slot(hDrv32, "mixer", "hdant4.dll")) {
+        !reg_register_drivers32_slot(hDrv32, "mixer", "hdant4.dll") ||
+        !reg_register_drivers32_slot(hDrv32, "midi", "hdant4.dll")) {
         RegCloseKey(hDrv32);
-        log_append("  [ERROR] failed to register wave/mixer entries in Drivers32.");
+        log_append("  [ERROR] failed to register wave/mixer/midi entries in Drivers32.");
         return FALSE;
     }
     RegCloseKey(hDrv32);
@@ -442,7 +443,7 @@ static BOOL install_audio_driver(void) {
         RegCloseKey(hDesc);
     }
 
-    log_append("  [OK] hdant4.sys (Start=2) + hdant4.dll (Drivers32 wave + mixer) installed.");
+    log_append("  [OK] hdant4.sys (Start=1, System) + hdant4.dll (Drivers32 wave + mixer + midi) installed.");
     return TRUE;
 }
 

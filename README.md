@@ -91,11 +91,14 @@ cpuid_limit = true
 
 ### NT 4.0 Audio (`hdant4.sys` + `hdant4.dll`)
 
-NT 4.0 has no WDM/PortCls, so audio is the classic two-piece multimedia driver: a kernel driver (`hdant4.sys`, `Start=2`, built on the shared HDA core) plus a user-mode WinMM driver (`hdant4.dll`, registered under `Drivers32` as `wave` + `mixer`). The **Audio** checkbox in the installer sets both up; reboot to activate.
+NT 4.0 has no WDM/PortCls, so audio is the classic two-piece multimedia driver: a kernel driver (`hdant4.sys`, startup type System (`Start=1`), built on the shared HDA core) plus a user-mode WinMM driver (`hdant4.dll`, registered under `Drivers32` as `wave` + `mixer` + `midi`). The **Audio** checkbox in the installer sets both up; reboot to activate.
 
 - **Outputs:** Realtek ALC269VC analog and the Intel HDMI/DP codec play simultaneously. HDMI/DP display audio is initialised lazily on first playback, so ReBIOS VGA/VBE is never disturbed at boot.
 - **HDMI-safe formats:** NT 4.0 has no kernel mixer, and HDMI sinks drop 8-bit, mono or sub-32 kHz audio as silence. `44.1`/`48`/`96 kHz` 16-bit stereo plays bit-exact; every other PCM format (including the 11/22 kHz system sounds) is converted to 48 kHz 16-bit stereo by an integer-only resampler.
 - **Volume Control** (`sndvol32.exe` and the tray icon): master volume and mute for playback; volume and mute for recording.
+- **MIDI:** NT 4.0 has no software synthesizer, so `hdant4.dll` includes one: a 64-voice General MIDI style FM synth (16 channels, GM drum kit on channel 10, pitch bend, sustain, GM reset) exposed as the MIDI-out device "Intel HD Audio Synth (ReBIOS)" (`midi` in `Drivers32`). It sounds like a classic FM sound card, not sampled instruments. Select it in **Control Panel → Multimedia → MIDI** if it is not the default.
+- **MIDI timing:** every message is time-stamped when it arrives and applied at its exact sample position, and the renderer is paced by a 1 ms timer, so note spacing stays even. The MIDI counters (`DiagMidiMsgs`, `DiagMidiMaxBurst`, `DiagMidiResyncs`, `DiagMidiFifoFull`, `DiagMidiLowQueue`, `DiagMidiSteals`, `DiagMidiPeakVoices`, `DiagMidiDropped`) and the mixer counters (`DiagMixStarved`, `DiagMixByTick`, `DiagMixByWrite`) are written under `Services\hdant4\Parameters` when the MIDI device closes.
+- **Mixing:** the driver mixes up to 4 output streams, so MIDI, wave audio and system sounds can play together, from different programs. The first stream sets the hardware rate (44.1/48/96 kHz); later streams are resampled to it.
 - **Microphone:** the hardware captures 48 kHz 16-bit stereo and the DLL converts to whatever format the application requests (for example Sound Recorder's 11025 Hz 8-bit mono). Best effort; not tested on hardware.
 - **Diagnostics:** `HKLM\SYSTEM\CurrentControlSet\Services\hdant4\Parameters` holds `DiagPciId`, `DiagCodec`, `DiagHdmi`, `DiagPipes`, `DiagIrq`, `DiagOutRate` and `DiagUnderruns`. Set `DisableHdmiAudio` (DWORD 1) to skip HDMI/DP.
 

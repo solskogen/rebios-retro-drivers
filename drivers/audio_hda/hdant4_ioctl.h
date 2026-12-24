@@ -47,6 +47,7 @@
 
 #define IOCTL_HDANT4_GET_MIXER      HDANT4_CTL_CODE(0x820u)
 #define IOCTL_HDANT4_SET_MIXER      HDANT4_CTL_CODE(0x821u)
+#define IOCTL_HDANT4_DIAG           HDANT4_CTL_CODE(0x830u)
 
 #define HDANT4_ABI_VERSION          1u
 
@@ -76,6 +77,16 @@ typedef struct hdant4_write_reply {
     uint32_t played_lo;
     uint32_t played_hi;
 } hdant4_write_reply_t;
+
+/* IOCTL_HDANT4_DIAG: the user-mode MIDI driver publishes its counters (DiagMidi*). */
+typedef struct hdant4_diag {
+    uint32_t v[8];
+} hdant4_diag_t;
+
+/* IOCTL_HDANT4_OUT_OPEN reply: the hardware rate every mixed stream runs at. */
+typedef struct hdant4_open_reply {
+    uint32_t hw_rate;
+} hdant4_open_reply_t;
 
 typedef struct hdant4_status {
     uint32_t running;
@@ -485,24 +496,28 @@ static inline void hdant4_conv_reset(hdant4_conv_t *c) {
     c->cur_r       = 0;
 }
 
-static inline int hdant4_conv_init(
-    hdant4_conv_t *c, uint32_t in_rate, uint16_t in_channels, uint16_t in_bits)
+/* Convert to an explicit hardware rate (when other streams already fixed it). */
+static inline int hdant4_conv_init_target(
+    hdant4_conv_t *c, uint32_t in_rate, uint16_t in_channels, uint16_t in_bits, uint32_t out_rate)
 {
-    if (!c || !hdant4_format_is_valid_pcm(in_rate, in_channels, in_bits))
+    if (!c || !hdant4_format_is_valid_pcm(in_rate, in_channels, in_bits) ||
+        (out_rate != 44100u && out_rate != 48000u && out_rate != 96000u))
         return -1;
     c->in_rate        = in_rate;
     c->in_channels    = in_channels;
     c->in_bits        = in_bits;
     c->in_frame_bytes = (uint16_t)(in_channels * (in_bits >> 3));
-    if (hdant4_format_is_native_hdmi(in_rate, in_channels, in_bits)) {
-        c->passthrough = 1u;
-        c->out_rate    = in_rate;
-    } else {
-        c->passthrough = 0u;
-        c->out_rate    = 48000u;
-    }
+    c->out_rate       = out_rate;
+    c->passthrough    = (in_rate == out_rate && in_channels == 2u && in_bits == 16u) ? 1u : 0u;
     hdant4_conv_reset(c);
     return 0;
+}
+
+static inline int hdant4_conv_init(
+    hdant4_conv_t *c, uint32_t in_rate, uint16_t in_channels, uint16_t in_bits)
+{
+    uint32_t out = hdant4_format_is_native_hdmi(in_rate, in_channels, in_bits) ? in_rate : 48000u;
+    return hdant4_conv_init_target(c, in_rate, in_channels, in_bits, out);
 }
 
 static inline void hdant4_conv_decode_frame(
@@ -612,26 +627,37 @@ static inline uint32_t hdant4_conv_process(
     return out_idx << 2;
 }
 
+/* floor(a * b / c) without a 64-bit libcall (shift-subtract division). */
+static inline uint32_t hdant4_muldiv_u32(uint32_t a, uint32_t b, uint32_t c) {
+    uint64_t n = (uint64_t)a * (uint64_t)b;
+    uint64_t q = 0u, r = 0u;
+    int i;
+    if (c == 0u)
+        return 0u;
+    for (i = 63; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1u);
+        if (r >= c) {
+            r -= c;
+            q |= (uint64_t)1u << i;
+        }
+    }
+    return (uint32_t)q;
+}
+
 /*
  * Convert hardware-played bytes (16-bit stereo @ out_rate) back to client-domain
- * frame count without 64-bit division. Works accurately for up to ~24.8 hours.
+ * frames: hw_frames * in_rate / out_rate, exact and overflow-free for any rate pair.
  */
 static inline uint32_t hdant4_conv_hw_bytes_to_client_frames(
     const hdant4_conv_t *c, uint64_t hw_bytes)
 {
-    uint32_t hw_frames, whole_sec, rem_frames, q, r;
+    uint32_t hw_frames;
     if (!c || c->out_rate == 0u)
         return 0u;
-    hw_frames = (uint32_t)(hw_bytes >> 2); /* hardware is always 16-bit stereo (4 B/frame) */
+    hw_frames = (uint32_t)(hw_bytes >> 2);          /* hardware is always 16-bit stereo */
     if (c->passthrough || c->in_rate == c->out_rate)
         return hw_frames;
-
-    whole_sec  = hw_frames / c->out_rate;
-    rem_frames = hw_frames % c->out_rate;
-    q = c->in_rate / c->out_rate;
-    r = c->in_rate % c->out_rate;
-    /* rem_frames < 48000 and r < 48000 => rem_frames * r < 2.31e9 < 2^32 */
-    return whole_sec * c->in_rate + rem_frames * q + (rem_frames * r) / c->out_rate;
+    return hdant4_muldiv_u32(hw_frames, c->in_rate, c->out_rate);
 }
 
 /* =========================================================================
@@ -814,6 +840,96 @@ static inline uint32_t hdant4_capconv_process(
 
     if (in_consumed) *in_consumed = in_idx << 2;
     return out_idx * (uint32_t)c->out_frame_bytes;
+}
+
+/* =========================================================================
+ * Multi-client output mixing (kernel side)
+ *
+ * Each open output handle owns a private FIFO. The mixer pulls from every
+ * started client, sums with saturation, and tops up the shared DMA ring to
+ * HDANT4_MIX_TARGET bytes ahead of the hardware so latency stays low.
+ * ========================================================================= */
+#define HDANT4_MIX_MAX_CLIENTS  4u
+#define HDANT4_CLIENT_FIFO_SIZE 32768u
+#define HDANT4_MIX_TARGET       10240u   /* ~53 ms at 48 kHz 16-bit stereo */
+#define HDANT4_MIX_SCRATCH      4096u
+
+typedef struct hdant4_fifo {
+    uint32_t size;
+    uint32_t head;   /* read index */
+    uint32_t tail;   /* write index */
+    uint32_t count;
+} hdant4_fifo_t;
+
+static inline void hdant4_fifo_init(hdant4_fifo_t *f, uint32_t size) {
+    f->size = size;
+    f->head = 0u;
+    f->tail = 0u;
+    f->count = 0u;
+}
+
+static inline uint32_t hdant4_fifo_free(const hdant4_fifo_t *f) {
+    return ((f->size - f->count) / 4u) * 4u;
+}
+
+static inline uint32_t hdant4_fifo_write(
+    hdant4_fifo_t *f, uint8_t *buf, const uint8_t *src, uint32_t bytes)
+{
+    uint32_t n = (bytes < hdant4_fifo_free(f)) ? bytes : hdant4_fifo_free(f);
+    uint32_t i;
+    n &= ~3u;
+    for (i = 0; i < n; i++) {
+        buf[f->tail] = src[i];
+        f->tail++;
+        if (f->tail == f->size) f->tail = 0u;
+    }
+    f->count += n;
+    return n;
+}
+
+static inline int16_t hdant4_sat_add16(int16_t a, int16_t b) {
+    int32_t s = (int32_t)a + (int32_t)b;
+    if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
+    return (int16_t)s;
+}
+
+/* Consume up to `bytes` (frame aligned) from the FIFO, saturating-adding into acc. */
+static inline uint32_t hdant4_fifo_mix_into(
+    hdant4_fifo_t *f, const uint8_t *buf, uint8_t *acc, uint32_t bytes)
+{
+    uint32_t n = (bytes < f->count) ? bytes : f->count;
+    uint32_t i;
+    n &= ~3u;
+    for (i = 0; i < n; i += 2u) {
+        int16_t s = (int16_t)((uint16_t)buf[f->head] | ((uint16_t)buf[(f->head + 1u == f->size) ? 0u : f->head + 1u] << 8));
+        int16_t a = (int16_t)((uint16_t)acc[i] | ((uint16_t)acc[i + 1u] << 8));
+        int16_t r = hdant4_sat_add16(a, s);
+        acc[i]      = (uint8_t)((uint16_t)r & 0xFFu);
+        acc[i + 1u] = (uint8_t)(((uint16_t)r >> 8) & 0xFFu);
+        f->head += 2u;
+        if (f->head >= f->size) f->head -= f->size;
+    }
+    f->count -= n;
+    return n;
+}
+
+/* How many bytes the mixer should produce this step. */
+static inline uint32_t hdant4_mix_plan(
+    uint32_t ring_buffered, uint32_t ring_free, uint32_t avail_max, uint32_t scratch_cap)
+{
+    uint32_t n;
+    if (ring_buffered >= HDANT4_MIX_TARGET)
+        return 0u;
+    n = HDANT4_MIX_TARGET - ring_buffered;
+    if (n > ring_free)   n = ring_free;
+    if (n > avail_max)   n = avail_max;
+    if (n > scratch_cap) n = scratch_cap;
+    return n & ~3u;
+}
+
+/* Client's played bytes: what it handed to the mixer minus what is still queued in DMA. */
+static inline uint64_t hdant4_client_played(uint64_t pulled, uint32_t ring_queued) {
+    return (pulled > (uint64_t)ring_queued) ? (pulled - (uint64_t)ring_queued) : 0u;
 }
 
 #endif /* HDANT4_IOCTL_H */

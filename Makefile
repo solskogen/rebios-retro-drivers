@@ -339,6 +339,8 @@ host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
 	$(BUILD)/host_tests/test_rebios_mtrr
 	$(HOST_CC) $(HOST_CFLAGS) -Idrivers/audio_hda tests/host/test_hdant4_ring.c -o $(BUILD)/host_tests/test_hdant4_ring
 	$(BUILD)/host_tests/test_hdant4_ring
+	$(HOST_CC) $(HOST_CFLAGS) -Idrivers/audio_hda tests/host/test_hdant4_synth.c -o $(BUILD)/host_tests/test_hdant4_synth
+	$(BUILD)/host_tests/test_hdant4_synth
 	$(HOST_CC) $(HOST_VMHAL_CFLAGS) tests/host/test_vmhal9x.c drivers/display_igfx/vmhal9x.c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILD)/host_tests/test_vmhal9x
 	$(BUILD)/host_tests/test_vmhal9x
 	$(PYTHON) tools/verify_abi.py

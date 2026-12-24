@@ -10,6 +10,7 @@
  *   - DriverProc (installable multimedia driver lifecycle)
  *   - wodMessage (Waveform Output with HDMI-safe integer-only PCM resampler)
  *   - widMessage (Waveform Input / Microphone capture)
+ *   - modMessage (MIDI output: software FM synthesizer rendered through the wave output path)
  *   - mxdMessage (Audio Mixer for sndvol32.exe & taskbar speaker icon)
  */
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +21,7 @@
 #include <stddef.h>
 
 #include "hdant4_ioctl.h"
+#include "hdant4_synth.h"
 
 void *memcpy(void *dst, const void *src, size_t n);
 void *memset(void *dst, int c, size_t n);
@@ -359,10 +361,22 @@ static DWORD wod_open(DWORD_PTR dwUser, LPWAVEOPENDESC pDesc, DWORD dwFlags) {
     hwFmt.sample_rate     = conv.out_rate;
     hwFmt.channels        = 2u;
     hwFmt.bits_per_sample = 16u;
-    if (!dev_ioctl(hDev, IOCTL_HDANT4_OUT_OPEN, &hwFmt, sizeof(hwFmt), NULL, 0, NULL)) {
-        DWORD err = GetLastError();
-        CloseHandle(hDev);
-        return (err == ERROR_BUSY) ? MMSYSERR_ALLOCATED : WAVERR_BADFORMAT;
+    {
+        hdant4_open_reply_t orep;
+        DWORD oret = 0u;
+        if (!dev_ioctl(hDev, IOCTL_HDANT4_OUT_OPEN, &hwFmt, sizeof(hwFmt), &orep, sizeof(orep), &oret)) {
+            DWORD err = GetLastError();
+            CloseHandle(hDev);
+            return (err == ERROR_BUSY) ? MMSYSERR_ALLOCATED : WAVERR_BADFORMAT;
+        }
+        /* Another stream may already have fixed the hardware rate: convert to it. */
+        if (oret >= sizeof(orep) && orep.hw_rate != conv.out_rate &&
+            hdant4_conv_init_target(&conv, wfx->nSamplesPerSec, wfx->nChannels,
+                                    wfx->wBitsPerSample, orep.hw_rate) != 0) {
+            dev_ioctl(hDev, IOCTL_HDANT4_OUT_CLOSE, NULL, 0, NULL, 0, NULL);
+            CloseHandle(hDev);
+            return WAVERR_BADFORMAT;
+        }
     }
 
     st = (OUT_STREAM *)h_alloc(sizeof(OUT_STREAM));
@@ -1422,6 +1436,446 @@ DWORD APIENTRY mxdMessage(
 }
 
 /* =========================================================================
+ * MIDI Output (modMessage) - software FM synthesizer
+ *
+ * One synthesizer and one kernel output stream per process, shared by every
+ * open MIDI handle. A worker renders 10 ms blocks only while voices are
+ * sounding, converts them to the hardware rate and feeds the kernel mixer, so
+ * MIDI plays alongside wave audio from any process.
+ * ========================================================================= */
+#define HDANT4_MAX_MIDI_CLIENTS  8u
+#define HDANT4_MIDI_BLOCK_FRAMES 240u            /* 5 ms at 48 kHz */
+#define HDANT4_MIDI_LAG_FRAMES   480u            /* render this long after an event's stamp */
+#define HDANT4_MIDI_DEPTH_MS     40u             /* audio kept queued ahead of the hardware */
+#define HDANT4_MIDI_STALL_FRAMES 4800u           /* resync if the renderer falls 100 ms behind */
+
+typedef struct _MIDI_CLIENT {
+    BOOL      used;
+    HMIDI     hMidi;
+    DWORD_PTR dwCallback;
+    DWORD_PTR dwInstance;
+    DWORD     dwFlags;
+} MIDI_CLIENT;
+
+typedef struct _MIDI_STATE {
+    MIDI_CLIENT   clients[HDANT4_MAX_MIDI_CLIENTS];
+    DWORD         nClients;
+    DWORD         vol16;
+    syn_t        *syn;
+    syn_evq_t    *evq;
+    HANDLE        hDev;
+    HANDLE        wakeEvent;
+    HANDLE        thread;
+    volatile LONG closing;
+    hdant4_conv_t conv;                      /* 48 kHz synth output -> hardware rate */
+    ULONG         hwRate;
+    LARGE_INTEGER qpc0;
+    double        frames_per_count;
+    uint32_t      pos;                       /* timeline position of the next block */
+    BOOL          running;
+    uint64_t      sentBytes;                 /* bytes written to the kernel (hardware domain) */
+    uint64_t      playedBytes;               /* bytes the hardware has played */
+    uint32_t      burstStart, burstCount;
+    uint32_t      diag[8];                   /* see IOCTL_HDANT4_DIAG */
+    int16_t       render[HDANT4_MIDI_BLOCK_FRAMES * 2u];
+    uint8_t       out[4096];
+    uint8_t       silence[16384];            /* zeros: 40 ms at 96 kHz fits */
+} MIDI_STATE;
+
+static CRITICAL_SECTION g_MidiLock;
+static BOOL             g_MidiLockInit = FALSE;
+static MIDI_STATE      *g_Midi = NULL;
+
+static void midi_notify(const MIDI_CLIENT *c, DWORD msg, DWORD_PTR p1, DWORD_PTR p2) {
+    if (c->dwCallback != 0) {
+        DriverCallback(c->dwCallback, HIWORD(c->dwFlags), (HDRVR)c->hMidi, msg, c->dwInstance, p1, p2);
+    }
+}
+
+/* Free-running clock in 48 kHz frames since the device was opened (wraps harmlessly). */
+static uint32_t midi_now(const MIDI_STATE *m) {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return (uint32_t)(int64_t)((double)(q.QuadPart - m->qpc0.QuadPart) * m->frames_per_count);
+}
+
+/* Write all bytes to the kernel mixer, retrying briefly if its FIFO is full. */
+static BOOL midi_write(MIDI_STATE *m, const uint8_t *data, uint32_t bytes) {
+    uint32_t off = 0u, tries = 0u;
+    while (off < bytes && !m->closing) {
+        hdant4_write_reply_t rep;
+        DWORD ret = 0u;
+        if (!dev_ioctl(m->hDev, IOCTL_HDANT4_OUT_WRITE, data + off, bytes - off,
+                       &rep, sizeof(rep), &ret) || ret < sizeof(rep)) {
+            return FALSE;
+        }
+        off += rep.written;
+        m->sentBytes  += rep.written;
+        m->playedBytes = ((uint64_t)rep.played_hi << 32) | (uint64_t)rep.played_lo;
+        if (off < bytes) {
+            m->diag[3]++;
+            if (++tries > 50u) return FALSE;
+            Sleep(1);
+        }
+    }
+    return TRUE;
+}
+
+static uint32_t midi_depth_bytes(const MIDI_STATE *m) {
+    return (m->hwRate * HDANT4_MIDI_DEPTH_MS / 1000u) * 4u;
+}
+
+static uint64_t midi_queued_bytes(const MIDI_STATE *m) {
+    return (m->sentBytes > m->playedBytes) ? (m->sentBytes - m->playedBytes) : 0u;
+}
+
+/* After an idle period queue a little silence so later blocks have jitter headroom. */
+static void midi_preroll(MIDI_STATE *m) {
+    hdant4_status_t st;
+    DWORD ret = 0u;
+    uint32_t want = midi_depth_bytes(m);
+    if (dev_ioctl(m->hDev, IOCTL_HDANT4_OUT_GET_STATUS, NULL, 0, &st, sizeof(st), &ret) &&
+        ret >= sizeof(st)) {
+        m->sentBytes   = ((uint64_t)st.written_hi << 32) | (uint64_t)st.written_lo;
+        m->playedBytes = ((uint64_t)st.played_hi << 32) | (uint64_t)st.played_lo;
+    }
+    if (midi_queued_bytes(m) < want) {
+        midi_write(m, m->silence, want - (uint32_t)midi_queued_bytes(m));
+    }
+}
+
+static DWORD WINAPI MidiWorkerThread(LPVOID lpParam) {
+    MIDI_STATE *m = (MIDI_STATE *)lpParam;
+
+    while (!m->closing) {
+        BOOL idle, resume = FALSE;
+        uint32_t now, due, produced, consumed = 0u;
+
+        EnterCriticalSection(&g_MidiLock);
+        idle = (!syn_busy(m->syn) && syn_evq_count(m->evq) == 0u);
+        if (idle) {
+            m->running = FALSE;
+        } else if (!m->running) {
+            m->pos = syn_evq_count(m->evq) ? m->evq->e[m->evq->head % SYN_EVQ_SIZE].when
+                                           : midi_now(m);
+            m->running = TRUE;
+            resume = TRUE;
+        }
+        LeaveCriticalSection(&g_MidiLock);
+
+        if (idle) {
+            WaitForSingleObject(m->wakeEvent, INFINITE);
+            continue;
+        }
+        if (resume) midi_preroll(m);
+
+        /* Produce each 5 ms block LAG after its start, so every event stamped inside it has arrived. */
+        now = midi_now(m);
+        due = m->pos + HDANT4_MIDI_BLOCK_FRAMES + HDANT4_MIDI_LAG_FRAMES;
+        if ((int32_t)(now - due) < 0) {
+            uint32_t ms = (due - now) / 48u;
+            if (ms < 1u) ms = 1u;
+            if (ms > 10u) ms = 10u;
+            WaitForSingleObject(m->wakeEvent, ms);
+            continue;
+        }
+        if ((int32_t)(now - due) > (int32_t)HDANT4_MIDI_STALL_FRAMES) {
+            m->pos = now - HDANT4_MIDI_BLOCK_FRAMES - HDANT4_MIDI_LAG_FRAMES;   /* stalled: resync */
+            m->diag[2]++;
+        }
+
+        EnterCriticalSection(&g_MidiLock);
+        syn_render_timed(m->syn, m->evq, m->pos, m->render, HDANT4_MIDI_BLOCK_FRAMES);
+        LeaveCriticalSection(&g_MidiLock);
+        m->pos += HDANT4_MIDI_BLOCK_FRAMES;
+
+        produced = hdant4_conv_process(&m->conv, (const uint8_t *)m->render,
+                                       sizeof(m->render), m->out, sizeof(m->out), &consumed);
+        if (!midi_write(m, m->out, produced)) {
+            Sleep(1);
+            continue;
+        }
+
+        /* Keep the queued depth steady: refill silence if it ran low (clock drift or a stall). */
+        if (midi_queued_bytes(m) < midi_depth_bytes(m) / 2u) {
+            midi_write(m, m->silence, midi_depth_bytes(m) - (uint32_t)midi_queued_bytes(m));
+            m->diag[4]++;
+        }
+    }
+    return 0;
+}
+
+/* g_MidiLock held. */
+static DWORD midi_start_device(void) {
+    MIDI_STATE *m;
+    hdant4_stream_fmt_t fmt;
+    hdant4_open_reply_t orep;
+    LARGE_INTEGER freq;
+    DWORD oret = 0u, tid = 0u;
+
+    m = (MIDI_STATE *)h_alloc(sizeof(MIDI_STATE));
+    if (!m) return MMSYSERR_NOMEM;
+    m->syn  = (syn_t *)h_alloc(sizeof(syn_t));
+    m->evq  = (syn_evq_t *)h_alloc(sizeof(syn_evq_t));
+    if (!m->syn || !m->evq) {
+        h_free(m->syn); h_free(m->evq); h_free(m);
+        return MMSYSERR_NOMEM;
+    }
+    syn_init(m->syn);
+    m->vol16 = 0xFFFFu;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) {
+        h_free(m->syn); h_free(m->evq); h_free(m);
+        return MMSYSERR_ERROR;
+    }
+    QueryPerformanceCounter(&m->qpc0);
+    m->frames_per_count = (double)SYN_RATE / (double)freq.QuadPart;
+
+    m->hDev = open_kernel_dev();
+    if (m->hDev == INVALID_HANDLE_VALUE) {
+        h_free(m->syn); h_free(m->evq); h_free(m);
+        return MMSYSERR_NODRIVER;
+    }
+    fmt.sample_rate = SYN_RATE; fmt.channels = 2u; fmt.bits_per_sample = 16u;
+    orep.hw_rate = SYN_RATE;
+    if (!dev_ioctl(m->hDev, IOCTL_HDANT4_OUT_OPEN, &fmt, sizeof(fmt), &orep, sizeof(orep), &oret) ||
+        oret < sizeof(orep) ||
+        hdant4_conv_init_target(&m->conv, SYN_RATE, 2u, 16u, orep.hw_rate) != 0) {
+        DWORD err = GetLastError();
+        CloseHandle(m->hDev);
+        h_free(m->syn); h_free(m->evq); h_free(m);
+        return (err == ERROR_BUSY) ? MMSYSERR_ALLOCATED : MMSYSERR_ERROR;
+    }
+    m->hwRate = orep.hw_rate;
+    dev_ioctl(m->hDev, IOCTL_HDANT4_OUT_START, NULL, 0, NULL, 0, NULL);
+
+    timeBeginPeriod(1u);                      /* 1 ms timer resolution for accurate pacing */
+    m->wakeEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+    m->thread = m->wakeEvent ? CreateThread(NULL, 0, MidiWorkerThread, m, 0, &tid) : NULL;
+    if (!m->thread) {
+        timeEndPeriod(1u);
+        dev_ioctl(m->hDev, IOCTL_HDANT4_OUT_CLOSE, NULL, 0, NULL, 0, NULL);
+        CloseHandle(m->hDev);
+        if (m->wakeEvent) CloseHandle(m->wakeEvent);
+        h_free(m->syn); h_free(m->evq); h_free(m);
+        return MMSYSERR_NOMEM;
+    }
+    SetThreadPriority(m->thread, THREAD_PRIORITY_TIME_CRITICAL);
+    g_Midi = m;
+    return MMSYSERR_NOERROR;
+}
+
+/* g_MidiLock NOT held (joins the worker, which takes it). */
+static void midi_stop_device(MIDI_STATE *m) {
+    hdant4_diag_t d;
+    m->closing = 1;
+    SetEvent(m->wakeEvent);
+    WaitForSingleObject(m->thread, 5000u);
+    CloseHandle(m->thread);
+    CloseHandle(m->wakeEvent);
+    timeEndPeriod(1u);
+
+    memcpy(d.v, m->diag, sizeof(d.v));
+    d.v[5] = m->syn->steals;
+    d.v[6] = m->syn->peak;
+    d.v[7] = m->evq->dropped;
+    dev_ioctl(m->hDev, IOCTL_HDANT4_DIAG, &d, sizeof(d), NULL, 0, NULL);
+
+    dev_ioctl(m->hDev, IOCTL_HDANT4_OUT_CLOSE, NULL, 0, NULL, 0, NULL);
+    CloseHandle(m->hDev);
+    h_free(m->syn);
+    h_free(m->evq);
+    h_free(m);
+}
+
+static DWORD mod_open(DWORD_PTR dwUser, LPMIDIOPENDESC pDesc, DWORD dwFlags) {
+    DWORD i, rc = MMSYSERR_NOERROR;
+    MIDI_CLIENT snapshot;
+
+    if (!pDesc) return MMSYSERR_INVALPARAM;
+    if (dwFlags & MIDI_IO_COOKED)
+        return MMSYSERR_NOTSUPPORTED;          /* winmm falls back to its own midiStream emulation */
+
+    EnterCriticalSection(&g_MidiLock);
+    if (!g_Midi) {
+        rc = midi_start_device();
+    }
+    if (rc == MMSYSERR_NOERROR) {
+        rc = MMSYSERR_ALLOCATED;
+        for (i = 0; i < HDANT4_MAX_MIDI_CLIENTS; i++) {
+            MIDI_CLIENT *c = &g_Midi->clients[i];
+            if (!c->used) {
+                c->used       = TRUE;
+                c->hMidi      = pDesc->hMidi;
+                c->dwCallback = pDesc->dwCallback;
+                c->dwInstance = pDesc->dwInstance;
+                c->dwFlags    = dwFlags;
+                g_Midi->nClients++;
+                *(DWORD_PTR *)dwUser = (DWORD_PTR)(i + 1u);
+                snapshot = *c;
+                rc = MMSYSERR_NOERROR;
+                break;
+            }
+        }
+        if (rc != MMSYSERR_NOERROR && g_Midi->nClients == 0u) {
+            MIDI_STATE *m = g_Midi;
+            g_Midi = NULL;
+            LeaveCriticalSection(&g_MidiLock);
+            midi_stop_device(m);
+            return rc;
+        }
+    }
+    LeaveCriticalSection(&g_MidiLock);
+    if (rc == MMSYSERR_NOERROR) midi_notify(&snapshot, MOM_OPEN, 0, 0);
+    return rc;
+}
+
+static DWORD mod_close(DWORD_PTR dwUser) {
+    DWORD idx = (DWORD)dwUser;
+    MIDI_CLIENT snapshot;
+    MIDI_STATE *toStop = NULL;
+
+    EnterCriticalSection(&g_MidiLock);
+    if (!g_Midi || idx < 1u || idx > HDANT4_MAX_MIDI_CLIENTS || !g_Midi->clients[idx - 1u].used) {
+        LeaveCriticalSection(&g_MidiLock);
+        return MMSYSERR_INVALHANDLE;
+    }
+    snapshot = g_Midi->clients[idx - 1u];
+    g_Midi->clients[idx - 1u].used = FALSE;
+    if (--g_Midi->nClients == 0u) {
+        toStop = g_Midi;
+        g_Midi = NULL;
+    }
+    LeaveCriticalSection(&g_MidiLock);
+
+    if (toStop) midi_stop_device(toStop);
+    midi_notify(&snapshot, MOM_CLOSE, 0, 0);
+    return MMSYSERR_NOERROR;
+}
+
+/* g_MidiLock held: stamp a message with its arrival time and queue it for the renderer. */
+static void midi_push(MIDI_STATE *m, uint32_t msg, const uint8_t *sx, uint32_t sxlen) {
+    uint32_t t = midi_now(m);
+    if (!syn_evq_push(m->evq, t, msg, sx, sxlen)) return;
+    m->diag[0]++;
+    if ((int32_t)(t - m->burstStart) < 480) {
+        if (++m->burstCount > m->diag[1]) m->diag[1] = m->burstCount;
+    } else {
+        m->burstStart = t;
+        m->burstCount = 1u;
+    }
+}
+
+static DWORD mod_with_synth(DWORD_PTR dwUser, UINT uMsg, DWORD_PTR p1) {
+    DWORD idx = (DWORD)dwUser;
+    DWORD rc = MMSYSERR_NOERROR;
+    MIDI_CLIENT snapshot;
+    LPMIDIHDR hdr = NULL;
+    uint32_t i;
+
+    EnterCriticalSection(&g_MidiLock);
+    if (!g_Midi || idx < 1u || idx > HDANT4_MAX_MIDI_CLIENTS || !g_Midi->clients[idx - 1u].used) {
+        LeaveCriticalSection(&g_MidiLock);
+        return MMSYSERR_INVALHANDLE;
+    }
+    snapshot = g_Midi->clients[idx - 1u];
+
+    switch (uMsg) {
+    case MODM_DATA:
+        midi_push(g_Midi, (uint32_t)p1, NULL, 0u);
+        break;
+    case MODM_LONGDATA:
+        hdr = (LPMIDIHDR)p1;
+        if (!hdr || !(hdr->dwFlags & MHDR_PREPARED)) {
+            rc = hdr ? MIDIERR_UNPREPARED : MMSYSERR_INVALPARAM;
+            hdr = NULL;
+        } else if (hdr->lpData && hdr->dwBufferLength <= 8u) {
+            midi_push(g_Midi, 0u, (const uint8_t *)hdr->lpData, hdr->dwBufferLength);
+        }
+        break;
+    case MODM_RESET:
+        for (i = 0; i < SYN_CHANNELS; i++) {
+            midi_push(g_Midi, (uint32_t)(0xB0u | i) | (64u << 8), NULL, 0u);
+            midi_push(g_Midi, (uint32_t)(0xB0u | i) | (123u << 8), NULL, 0u);
+        }
+        break;
+    case MODM_SETVOLUME:
+        g_Midi->vol16 = (DWORD)(p1 & 0xFFFFu);
+        g_Midi->syn->master = (int32_t)(((uint32_t)g_Midi->vol16 * (uint32_t)SYN_DEFAULT_MASTER) / 65535u);
+        break;
+    default:
+        break;
+    }
+    SetEvent(g_Midi->wakeEvent);
+    LeaveCriticalSection(&g_MidiLock);
+
+    if (hdr) {
+        hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
+        midi_notify(&snapshot, MOM_DONE, (DWORD_PTR)hdr, 0);
+    }
+    return rc;
+}
+
+DWORD APIENTRY modMessage(
+    UINT uDeviceID, UINT uMsg, DWORD_PTR dwUser, DWORD_PTR dwParam1, DWORD_PTR dwParam2)
+{
+    switch (uMsg) {
+    case MODM_GETNUMDEVS: {
+        hdant4_caps_t caps;
+        return (query_hw_caps(&caps) && (caps.flags & HDANT4_CAP_PLAYBACK)) ? 1u : 0u;
+    }
+    case MODM_GETDEVCAPS: {
+        MIDIOUTCAPSW caps;
+        DWORD sz;
+        if (uDeviceID != 0u) return MMSYSERR_BADDEVICEID;
+        if (!dwParam1 || dwParam2 == 0) return MMSYSERR_INVALPARAM;
+        memset(&caps, 0, sizeof(caps));
+        caps.wMid           = HDANT4_MID;
+        caps.wPid           = HDANT4_PID;
+        caps.vDriverVersion = HDANT4_DRIVER_VER;
+        w_copy(caps.szPname, MAXPNAMELEN, L"Intel HD Audio Synth (ReBIOS)");
+        caps.wTechnology    = MOD_SWSYNTH;
+        caps.wVoices        = (WORD)SYN_VOICES;
+        caps.wNotes         = (WORD)SYN_VOICES;
+        caps.wChannelMask   = 0xFFFFu;
+        caps.dwSupport      = MIDICAPS_VOLUME;
+        sz = (dwParam2 < sizeof(caps)) ? (DWORD)dwParam2 : (DWORD)sizeof(caps);
+        memcpy((void *)dwParam1, &caps, sz);
+        return MMSYSERR_NOERROR;
+    }
+    case MODM_OPEN:
+        if (uDeviceID != 0u) return MMSYSERR_BADDEVICEID;
+        return mod_open(dwUser, (LPMIDIOPENDESC)dwParam1, (DWORD)dwParam2);
+    case MODM_CLOSE:
+        return mod_close(dwUser);
+    case MODM_DATA:
+    case MODM_LONGDATA:
+    case MODM_RESET:
+        return mod_with_synth(dwUser, uMsg, dwParam1);
+    case MODM_SETVOLUME:
+        if (dwUser != 0u) return mod_with_synth(dwUser, uMsg, dwParam1);
+        return MMSYSERR_NOTSUPPORTED;
+    case MODM_GETVOLUME: {
+        DWORD v = 0xFFFFu;
+        if (!dwParam1) return MMSYSERR_INVALPARAM;
+        EnterCriticalSection(&g_MidiLock);
+        if (g_Midi) v = g_Midi->vol16;
+        LeaveCriticalSection(&g_MidiLock);
+        *(DWORD *)dwParam1 = (v << 16) | v;
+        return MMSYSERR_NOERROR;
+    }
+    case DRVM_INIT:
+    case DRVM_EXIT:
+    case DRVM_ENABLE:
+    case DRVM_DISABLE:
+        return MMSYSERR_NOERROR;
+    case MODM_PREPARE:
+    case MODM_UNPREPARE:
+    default:
+        return MMSYSERR_NOTSUPPORTED;      /* winmm handles prepare/unprepare */
+    }
+}
+
+/* =========================================================================
  * Installable Driver Lifecycle (DriverProc & DllMain)
  * ========================================================================= */
 LRESULT CALLBACK DriverProc(
@@ -1450,11 +1904,17 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved) {
         DisableThreadLibraryCalls(hInst);
         InitializeCriticalSection(&g_MixerLock);
         g_MixerLockInit = TRUE;
+        InitializeCriticalSection(&g_MidiLock);
+        g_MidiLockInit = TRUE;
         memset(g_MixerClients, 0, sizeof(g_MixerClients));
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (g_MixerLockInit) {
             DeleteCriticalSection(&g_MixerLock);
             g_MixerLockInit = FALSE;
+        }
+        if (g_MidiLockInit) {
+            DeleteCriticalSection(&g_MidiLock);
+            g_MidiLockInit = FALSE;
         }
     }
     return TRUE;
