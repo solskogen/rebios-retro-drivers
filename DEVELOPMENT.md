@@ -1,6 +1,8 @@
-# Development & Technical Reference (Radxa X2L)
+# Development & Technical Reference
 
-Architecture, Gemini Lake hardware adaptation details, and automated test coverage for the Radxa X2L driver packs (`dist/win98/x2l98.exe`, `dist/win2k/x2l2k.exe`, `dist/winxp64/x2lxp64.exe`).
+Architecture, hardware adaptation details, how to add a new board, and automated test coverage for the ReBIOS Retro Drivers packs (Radxa X2L and LattePanda Iota; Windows NT 4.0, 98 SE, 2000 SP4 / XP, XP x64). The Gemini Lake notes below were written for the Radxa X2L; the Windows NT 4.0 packs and the latest audio work are described in [README.md](README.md).
+
+Contents: [Architecture](#architecture--shared-hardware-cores) · [Gemini Lake notes](#gemini-lake-specific-adaptations-vs-alder-lake-n) · [Adding Support for a New Board](#adding-support-for-a-new-board) · [Verification Suite](#verification-suite)
 
 ## Architecture & Shared Hardware Cores
 
@@ -40,6 +42,114 @@ All three OS targets share portable, freestanding, zero-OS-header hardware cores
    - ReBIOS builds a valid Microsoft `$PIR` table (`F0000–FFFFF`) where every PCI pin uses `link = isa_irq + 1` and `bitmap = (1 << isa_irq)` with router `00:00.0` (`8086:31F0`, `compatible_router = 0`) and virtual ELCR at `0x4D0/0x4D1`.
    - `x2lirq98.pci` is a zero-import PE32 native DLL exporting `DriverEntry` (`__stdcall`) and the 7 `__cdecl` `PCIMP_IRQ*` entry points (`PCIMP_IRQInitialize`, `PCIMP_IRQExit`, `PCIMP_SetIRQ`, `PCIMP_GetIRQ`, `PCIMP_SetTrigger`, `PCIMP_GetTrigger`, `PCIMP_ValidateTable`), verified against Win98 SE `PCI.VXD` and `PCIMP.PCI`.
    - `x2l98.exe` deploys `x2lirq98.pci` to `%WINDIR%\SYSTEM\` and registers `HKLM\System\CurrentControlSet\Services\VxD\PCI\IRQMiniports\31F08086` (`Path="X2LIRQ98.PCI"`, `Instance=00 00 00 00`) plus `Options` (`bit 1` enabled, `bit 8` cleared) so Win98 `PCI.VXD` enables **IRQ Holder for PCI Steering** in non-ACPI mode without disabling any devices.
+
+## Adding Support for a New Board
+
+A board is a data file (`boards/<id>.json`) plus device IDs added to the shared drivers and INFs. Almost all driver code is shared: the hardware cores in `common/hwcore/` talk to standard controllers (NVMe, AHCI, SDHCI, xHCI, HD Audio, i801, DesignWare/LPSS), so a new board mostly needs **device IDs, a few platform facts, and verification on hardware**. Only a board with a genuinely new controller needs new driver code.
+
+### Prerequisites
+
+1. **ReBIOS must already boot the board** (stock `rebios.efi`) and run a simple OS (FreeDOS, or Windows 98 SE with safe defaults). The drivers target ReBIOS's virtual BIOS, ACPI and PCI view, not the bare firmware.
+2. The board has an **Intel SoC the cores already support** (the HDA core, display setup and HDMI audio code know Gemini Lake and Alder Lake-N; newer Intel generations need checks, see *New SoC generation* below).
+
+### Step 1: Collect data from a recent Linux
+
+Boot a recent distribution (kernel 6.x, a live USB is fine) on the board through its normal UEFI firmware and run, as root:
+
+```bash
+sudo ./tools/collect_board_data.sh        # writes board-data-<host>-<date>/ and a .tar.gz
+```
+
+The script is best effort (a missing tool only skips that file). Install `pciutils usbutils dmidecode acpica-tools msr-tools intel-gpu-tools alsa-utils nvme-cli ethtool gpiod hdparm` first for the fullest result. Also write down the UEFI settings by hand (HPET on/off, Above-4G decoding, VT-x, Secure Boot) and note the board's firmware version. Why each item matters:
+
+| Data | Source (in the output directory) | Used for |
+|---|---|---|
+| Every PCI device: vendor/device/subsystem IDs, class code, BAR layout, IRQ, bridges | `pci/lspci-nnvvv.txt`, `pci/lspci-tree.txt`, `pci/sysfs-devices.txt` | `required_hwids`, INF hardware IDs, `pci_bridge_hwids`, driver ID tables, BAR size and 64-bit BAR handling |
+| Raw PCI config space of key devices (hostbridge `00:00.0`, GPU `00:02.0`, HDA, SDHCI, xHCI) | `pci/lspci-config-full.txt` | TOLUD / graphics aperture, HDA `TCSEL`/`DEVC`/clock-gating bits, SDHCI quirks, MSI/INTx capability |
+| ACPI tables (DSDT/SSDT, MADT, HPET, DMAR, MCFG) and ACPI device list (`INT33A1`, `INT3453`, `PNP0C0C`, ...) | `acpi/*.dsl`, `acpi/acpi-devices.txt` | ACPI stub INFs (`rebios_acpi*.inf`), GPIO/I2C/UART instance counts, `_CRS` resources, anything that interacts with ReBIOS's synthetic ACPI (see the HPET note in section 7 above) |
+| Physical memory map, I/O ports, IRQs | `system/iomem.txt`, `system/ioports.txt`, `system/interrupts.txt` | Above-4G BAR placement, MMIO windows for MTRR write-combining, which interrupts devices really use |
+| CPU model and family, MTRR layout, selected MSRs (`0x2ff` default type, `0x200..0x20f` variable MTRRs, `0x277` PAT, `0xfe`, `0x770..0x774` HWP, `0xce`) | `cpu/*.txt` | `common/rebios_mtrr.h` WC solver (variable MTRR count, physical address bits), HWP driver, `cpuid_limit` needs |
+| Display: GPU PCI ID, connectors, modes, EDID, aperture, i915 display / power-domain info | `gpu/*`, `pci/lspci-nnvvv.txt` | `igfx98` / `igfx2k` / `igfxnt4` ID lists, native GOP mode, framebuffer BAR and size, HDMI audio pipe and port numbering |
+| Display-engine audio registers (power well `0x45404`, DC state `0x45504`, audio pin / frequency / per-pipe config `0x65xxx`, transcoder `0x60xxx`) | `gpu/intel_reg.txt`, `gpu/intel_audio_dump.txt` | `hda98.c` / `hdant4.c` HDMI audio bring-up (power well index, bit positions, pipe count per generation) |
+| HD Audio: codec widget graph, vendor IDs, pin default config, ELD | `audio/proc-asound.txt` (`codec#*`, `eld#*`), `audio/alsa-info.txt` | `hda_core.c` codec parsing (analog path, jack auto-mute, EAPD, mic bias) and the HDMI codec vendor ID |
+| Storage controllers: NVMe identify, MDTS; SATA/AHCI details; eMMC/SD capabilities and speed mode | `storage/*` | quirk flags, transfer limits, boot-storage `critical_db` entries |
+| USB topology, hubs and onboard devices (RP2040, billboard, hubs) | `usb/lsusb-*.txt` | USB INFs, `rebios_usb_periph*.inf`, onboard CDC device IDs |
+| Ethernet: NIC ID, revision, `ethtool -d` register dump | `net/ethtool.txt` | `r8168` driver IDs and revision quirks (or a new NIC driver) |
+| LPSS I2C/UART/SPI, GPIO, SMBus, MEI, PMT/VSEC, SPI flash | `platform/*`, `pci/*`, `acpi/acpi-devices.txt` | per-instance device names (`\\.\I2CDW0..n`), `ACPI\INT34xx` GPIO IDs, which platform drivers apply |
+| Kernel log | `system/dmesg.txt` | quirks Linux applies for the board, firmware warnings, which devices are disabled |
+
+### Step 2: ReBIOS-side data (cannot come from Linux)
+
+These describe what Windows actually sees under ReBIOS, so capture them with ReBIOS booting a simple OS:
+
+- **The `$PIR` PCI IRQ routing table** (physical `F0000-FFFFF`) and the router device ID. Windows 98's PCI IRQ steering needs a board-specific miniport (`drivers/chipset/x2lirq98.c`, registered as `...\IRQMiniports\<router-id>`), or none if the router is handled by the generic path (LattePanda Iota uses `"irq_miniport": null`).
+- **What ReBIOS exposes**: its ACPI tables, MP table, the VBE modes it offers, and the framebuffer address it reports. Compare with the Linux ACPI dump to see what ReBIOS synthesises.
+- **Serial / debug log of the ReBIOS boot**, and the `rebios.ini` you used. Record any setting a driver depends on (the NT 4.0 packs need `cpuid_limit = true`).
+
+### Step 3: Decide which shared drivers apply
+
+| Device | Applies if... | What to change for the new board |
+|---|---|---|
+| Storage (`nvme*`, `ahci*`, `emmc*`) | The board has an NVMe / SATA AHCI / Intel SDHCI controller | NVMe and AHCI bind through the INF (including the generic `PCI\\CC_010802` / `CC_010601` class entries), so usually only the INF needs the new ID. SDHCI also filters IDs in C (`drivers/emmc_sdhci/emmc98.c`, plus per-ID quirks in `sdhci_core.c`). Add the controller to `critical_db` / `boot_services` in the manifest so `/PREPAREBOOT` works |
+| USB (`xhci*`, `usbsto*`) | Intel xHCI | Add IDs to `xhci*.inf` (the driver itself is ID-agnostic); add the xHCI to `critical_db` |
+| Display (`igfx*`) | Intel iGPU under ReBIOS GOP/VBE | Add the GPU ID to the display INFs (the drivers use the mode ReBIOS provides and are ID-agnostic). The audio drivers do probe the GPU (`hda98.c`, `hdant4.c`: family check on `00:02.0`), so a new GPU generation must be added there |
+| Audio (`hda*`, `hdant4`) | Intel HDA + a codec the core parses | Add the controller ID to `hda98.inf` / `hda2k.inf` and to the preferred-ID list in `hdant4.c` (any Intel HDA is accepted by class code, but the known IDs are tried first); confirm the codec graph parses (see QEMU tests); check the display-engine register layout for the GPU generation |
+| Network (`r8168*`) | Realtek RTL8111/8168 | Add the device/revision to the INF and driver ID table; a different NIC needs a new driver |
+| Platform (`i2cdw`, `uartdw`, `spi*`, `gpio`, `i801smb`, `mei`, `hwp`, `ipmt`) | The SoC has the same LPSS/PCH blocks | Add IDs; instance names and counts come from ACPI / PCI enumeration |
+| Chipset / bridges / ACPI stubs | Always | Add root-port and bridge IDs to `rebios_chipset*.inf` (`pci_bridge_hwids` for Win98) and any new ACPI IDs to `rebios_acpi*.inf` |
+
+A quick way to find every place an ID matters is to search for the closest existing sibling, e.g. `grep -rniE "31CC|54C4|3198|54C8" drivers common boards`.
+
+### Step 4: Create the manifest
+
+Copy the closest board and edit it:
+
+```bash
+cp boards/lpiota.json boards/<id>.json
+```
+
+Top level: `id` (short, lowercase, used in file and directory names), `name`, `soc`. Under `os.win98`, `os.win2k`, `os.winxp64` and `os.nt4`:
+
+- `exe_name`, `stage_dir`, `class_name`, `title`, `short_name`, `banner`, `intro`: installer branding and the staging directory. `exe_name` must be unique, e.g. `<id>98.exe`, `<id>2k.exe`, `<id>xp64.exe`, `<id>nt4.exe`.
+- `group_labels`: exactly **7** entries, in the fixed order *Chipset, Storage (EMMC group), USB, Audio, Display, Network, Platform*. Use an empty string for a group the pack does not ship (the NT 4.0 packs leave several empty).
+- `payload`: `[file, group, dest, boot_storage?]` rows. `group` is one of `CHIPSET EMMC USB AUDIO DISPLAY NET PLATFORM`. `dest` is `INF`, `SYS_DRIVERS`, `SYSTEM` or `IOSUBSYS`. The fourth field marks drivers installed by `/PREPAREBOOT` (boot storage). Only list files this board needs.
+- `required_hwids` (Win98 and Win2k sections; the XP x64 verifier reuses the Win2k list): every hardware ID the INFs **must** cover. `verify_win98.py` / `verify_win2k.py` / `verify_winxp64.py` fail if one is missing from the INFs, which is the guard against forgetting an ID.
+- Win98 only: `pci_bridge_hwids` (root ports to bind to the no-driver entry), `irq_miniport` (`{key, file, name}` or `null`).
+- Win2k / NT 4.0: `boot_services` (service, sys file, load group, kind) and `critical_db` (`CriticalDeviceDatabase` keys such as `pci#ven_8086&dev_xxxx`) for every storage or USB controller the OS may boot from.
+
+### Step 5: Wire it into the build
+
+1. `Makefile`: add the board to `BOARDS := ...` and define `EXE98_<id>`, `EXE2K_<id>`, `EXEXP64_<id>`, `EXENT4_<id>` (these must equal the manifest `exe_name` values).
+2. Add the new IDs to the INFs and C tables chosen in Step 3.
+3. Update the board and hardware tables in `README.md`.
+4. `tools/gen_compile_commands.py` analyses the installers against the `x2l` generated headers, so it needs no per-board change.
+
+Then build and run the whole gate:
+
+```bash
+make <id>                                   # build and verify one board
+make clean && make -j$(nproc) all           # all boards, must be warning-free
+make host-tests && make qemu-tests && make analyze
+```
+
+`tools/verify_manifests.py` checks that the Makefile and manifests agree, payload files and source INFs exist, every `boot_services` file is marked as boot storage, and every `critical_db` ID is claimed by a boot-storage INF. `verify_win98.py`, `verify_win2k.py`, `verify_winxp64.py` and `verify_nt4.py` check that the manifest's `required_hwids` are covered by the INFs and that binaries only import what each OS provides.
+
+### Step 6: Test on hardware (suggested order)
+
+1. **Boot storage first.** Install the OS in a VM, run `<id>nt4.exe /PREPAREBOOT` (NT 4.0) or `<id>2k.exe /PREPAREBOOT` (Win2k / XP) and clone the disk to the board. For Win98, install from the board itself as described in the README. Then boot under ReBIOS. This proves storage, IRQ routing and the ReBIOS setup.
+2. Chipset/bridges, then display (check `DiagStage` / `DiagMtrr*` under the display service key), network, USB, audio, platform buses.
+3. Use the diagnostic registry values (`Services\<driver>\Diag*` and `Services\hdant4\Parameters`) when something misbehaves, and compare against the Linux data from Step 1.
+
+### New SoC generation (not Gemini Lake / Alder Lake-N)
+
+Expect real work in these areas, driven by the data from Step 1:
+
+- **Display-engine audio registers** (`hda98.c`, `hdant4.c`): power-well request/state bits, transcoder and port numbering, `AUD_CONFIG` layout change between generations. Verify with `gpu/intel_reg.txt`.
+- **MTRR / PAT**: variable MTRR count and physical address bits (`cpu/msr.txt`, `cpu/proc-mtrr.txt`) feed `common/rebios_mtrr.h`.
+- **HWP / PMT drivers**: MSR and PMT telemetry layouts differ per CPU.
+- **Quirks in the cores**: SDHCI, HDA clock gating (`MISCBDCGE`), and 64-bit BAR placement.
+
+Add or extend a QEMU or host test for each new core behaviour so the next board does not regress it.
 
 ## Verification Suite
 
