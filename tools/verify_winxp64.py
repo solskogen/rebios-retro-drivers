@@ -32,6 +32,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from verify_win98 import compute_pe_checksum, rva_to_off, read_cstr
+from verify_win2k import WIN2K_OGL_DLLS, WIN2K_OGL_EXPORTS, verify_pe_win2k
 
 XP64_KERNEL_WHITELIST = {
     "ntoskrnl.exe": {
@@ -287,7 +288,12 @@ ACPI_INBOX_OMIT = {
 }
 
 
-def verify_pe_xp64(path: str, is_exe: bool = False, is_dll: bool = False) -> list[str]:
+def verify_pe_xp64(
+    path: str,
+    is_exe: bool = False,
+    is_dll: bool = False,
+    is_ogl_dll: bool = False,
+) -> list[str]:
     errs = []
     with open(path, "rb") as f:
         data = f.read()
@@ -327,7 +333,7 @@ def verify_pe_xp64(path: str, is_exe: bool = False, is_dll: bool = False) -> lis
         errs.append(f"{path}: zero entry point")
     if (os_maj, os_min) != (5, 2) or (sub_maj, sub_min) != (5, 2):
         errs.append(f"{path}: expected OS/Subsys 5.2, got {os_maj}.{os_min}/{sub_maj}.{sub_min}")
-    expected_subsys = 2 if is_exe else 1
+    expected_subsys = 2 if (is_exe or is_ogl_dll) else 1
     if subsys != expected_subsys:
         errs.append(f"{path}: expected subsystem {expected_subsys}, got {subsys}")
 
@@ -340,18 +346,38 @@ def verify_pe_xp64(path: str, is_exe: bool = False, is_dll: bool = False) -> lis
     for i in range(nsec):
         s_off = sec_off + i * 40
         vsize, va, rsize, roff = struct.unpack_from("<IIII", data, s_off + 8)
-        sections.append((va, vsize, roff, rsize))
+        sections.append((va, max(vsize, rsize), roff, rsize))
 
     # PE32+ DataDirectory starts at opt_off + 112 (NumberOfRvaAndSizes at +108)
     num_rva = struct.unpack_from("<I", data, opt_off + 108)[0]
+    exp_rva, exp_size = (0, 0)
     imp_rva, imp_size = (0, 0)
     rel_rva, rel_size = (0, 0)
+    if num_rva > 0:
+        exp_rva, exp_size = struct.unpack_from("<II", data, opt_off + 112)
     if num_rva > 1:
         imp_rva, imp_size = struct.unpack_from("<II", data, opt_off + 112 + 8)
     if num_rva > 5:
         rel_rva, rel_size = struct.unpack_from("<II", data, opt_off + 112 + 40)
     if not is_exe and rel_size == 0:
         errs.append(f"{path}: missing .reloc section")
+
+    if is_ogl_dll:
+        exports = set()
+        if exp_rva and exp_size:
+            exp_off = rva_to_off(exp_rva, sections)
+            if exp_off is not None and exp_off + 40 <= len(data):
+                num_names, _, names_rva = struct.unpack_from("<III", data, exp_off + 24)
+                names_off = rva_to_off(names_rva, sections)
+                for ni in range(num_names):
+                    if names_off is not None and names_off + ni * 4 + 4 <= len(data):
+                        nrva = struct.unpack_from("<I", data, names_off + ni * 4)[0]
+                        noff = rva_to_off(nrva, sections)
+                        if noff is not None:
+                            exports.add(read_cstr(data, noff))
+        if not WIN2K_OGL_EXPORTS.issubset(exports):
+            missing = sorted(WIN2K_OGL_EXPORTS - exports)
+            errs.append(f"{path}: XP x64 OpenGL ICD missing exports {missing}")
 
     imports_summary = []
     if imp_rva and imp_size:
@@ -372,9 +398,9 @@ def verify_pe_xp64(path: str, is_exe: bool = False, is_dll: bool = False) -> lis
                 if (val & (1 << 63)) == 0:
                     ibn_off = rva_to_off(int(val & 0x7FFFFFFF), sections)
                     sym = read_cstr(data, ibn_off + 2) if ibn_off is not None else "<bad>"
-                    if not is_exe:
-                        if sym in VISTA_PLUS_FORBIDDEN:
-                            errs.append(f"{path}: forbidden API on XP x64: {dll_name}!{sym}")
+                    if sym in VISTA_PLUS_FORBIDDEN:
+                        errs.append(f"{path}: forbidden API on XP x64: {dll_name}!{sym}")
+                    if not is_exe and not is_ogl_dll:
                         allowed = XP64_KERNEL_WHITELIST.get(dll_name)
                         if allowed is None:
                             errs.append(f"{path}: disallowed kernel DLL {dll_name}")
@@ -384,11 +410,13 @@ def verify_pe_xp64(path: str, is_exe: bool = False, is_dll: bool = False) -> lis
                 toff += 8
             if is_exe and dll_name not in XP64_EXE_DLLS:
                 errs.append(f"{path}: disallowed EXE DLL {dll_name}")
+            elif is_ogl_dll and dll_name not in WIN2K_OGL_DLLS:
+                errs.append(f"{path}: disallowed OpenGL ICD DLL {dll_name}")
             imports_summary.append(f"{dll_name}({count})")
             ioff += 20
 
     if not errs:
-        tag = "EXE64" if is_exe else "PE64"
+        tag = "EXE64" if is_exe else ("ICD64" if is_ogl_dll else "PE64")
         print(f"  [PASS {tag:5s}] {os.path.basename(path):18s} {len(data):7d} B  csum=0x{stored_csum:08x}  imports: {', '.join(sorted(imports_summary))}")
     return errs
 
@@ -499,7 +527,13 @@ def main() -> int:
         all_errs.extend(verify_pe_xp64(sys_path, is_exe=False, is_dll=False))
 
     for dll_path in sorted(glob.glob(os.path.join(dist_dir, "*.dll"))):
-        all_errs.extend(verify_pe_xp64(dll_path, is_exe=False, is_dll=True))
+        bname = os.path.basename(dll_path).lower()
+        if bname == "igfxgl32.dll":
+            all_errs.extend(verify_pe_win2k(dll_path, is_ogl_dll=True))
+        elif bname == "igfxgl2k.dll":
+            all_errs.extend(verify_pe_xp64(dll_path, is_exe=False, is_dll=True, is_ogl_dll=True))
+        else:
+            all_errs.extend(verify_pe_xp64(dll_path, is_exe=False, is_dll=True))
 
     exe_path = os.path.join(dist_dir, exe_name)
     if os.path.isfile(exe_path):

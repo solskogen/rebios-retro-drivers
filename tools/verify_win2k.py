@@ -228,6 +228,33 @@ WIN2K_EXE_DLLS = {
     "newdev.dll",
 }
 
+WIN2K_OGL_DLLS = {
+    "kernel32.dll",
+    "gdi32.dll",
+    "user32.dll",
+}
+
+WIN2K_OGL_EXPORTS = {
+    "DrvCopyContext",
+    "DrvCreateContext",
+    "DrvCreateLayerContext",
+    "DrvDeleteContext",
+    "DrvDescribeLayerPlane",
+    "DrvDescribePixelFormat",
+    "DrvGetLayerPaletteEntries",
+    "DrvGetProcAddress",
+    "DrvRealizeLayerPalette",
+    "DrvReleaseContext",
+    "DrvSetCallbackProcs",
+    "DrvSetContext",
+    "DrvSetLayerPaletteEntries",
+    "DrvSetPixelFormat",
+    "DrvShareLists",
+    "DrvSwapBuffers",
+    "DrvSwapLayerBuffers",
+    "DrvValidateVersion",
+}
+
 XP_ONLY_FORBIDDEN = {
     "ExFreePoolWithTag",
     "KeFlushQueuedDpcs",
@@ -279,7 +306,12 @@ REQUIRED_HWIDS_2K = {
 }
 
 
-def verify_pe_win2k(path: str, is_exe: bool = False) -> list[str]:
+def verify_pe_win2k(
+    path: str,
+    is_exe: bool = False,
+    is_native_dll: bool = False,
+    is_ogl_dll: bool = False,
+) -> list[str]:
     errs = []
     with open(path, "rb") as f:
         data = f.read()
@@ -294,6 +326,11 @@ def verify_pe_win2k(path: str, is_exe: bool = False) -> list[str]:
     machine, nsec, _, _, _, opt_size, chars = struct.unpack_from("<HHIIIHH", data, coff_off)
     if machine != 0x014C:
         errs.append(f"{path}: expected i386 (0x014c), got 0x{machine:04x}")
+    is_any_dll = is_native_dll or is_ogl_dll
+    if is_any_dll and not (chars & 0x2000):
+        errs.append(f"{path}: expected IMAGE_FILE_DLL on .dll")
+    if not is_any_dll and (chars & 0x2000):
+        errs.append(f"{path}: unexpected IMAGE_FILE_DLL on non-.dll")
     if not is_exe and (chars & 0x0001):
         errs.append(f"{path}: relocations stripped")
 
@@ -313,7 +350,7 @@ def verify_pe_win2k(path: str, is_exe: bool = False) -> list[str]:
         errs.append(f"{path}: zero entry point")
     if (os_maj, os_min) != (5, 0) or (sub_maj, sub_min) != (5, 0):
         errs.append(f"{path}: expected OS/Subsys 5.0, got {os_maj}.{os_min}/{sub_maj}.{sub_min}")
-    expected_subsys = 2 if is_exe else 1
+    expected_subsys = 2 if (is_exe or is_ogl_dll) else 1
     if subsys != expected_subsys:
         errs.append(f"{path}: expected subsystem {expected_subsys}, got {subsys}")
 
@@ -326,17 +363,37 @@ def verify_pe_win2k(path: str, is_exe: bool = False) -> list[str]:
     for i in range(nsec):
         s_off = sec_off + i * 40
         vsize, va, rsize, roff = struct.unpack_from("<IIII", data, s_off + 8)
-        sections.append((va, vsize, roff, rsize))
+        sections.append((va, max(vsize, rsize), roff, rsize))
 
     num_rva = struct.unpack_from("<I", data, opt_off + 92)[0]
+    exp_rva, exp_size = (0, 0)
     imp_rva, imp_size = (0, 0)
     rel_rva, rel_size = (0, 0)
+    if num_rva > 0:
+        exp_rva, exp_size = struct.unpack_from("<II", data, opt_off + 96)
     if num_rva > 1:
         imp_rva, imp_size = struct.unpack_from("<II", data, opt_off + 96 + 8)
     if num_rva > 5:
         rel_rva, rel_size = struct.unpack_from("<II", data, opt_off + 96 + 40)
     if not is_exe and rel_size == 0:
         errs.append(f"{path}: missing .reloc section")
+
+    if is_ogl_dll:
+        exports = set()
+        if exp_rva and exp_size:
+            exp_off = rva_to_off(exp_rva, sections)
+            if exp_off is not None and exp_off + 40 <= len(data):
+                num_names, _, names_rva = struct.unpack_from("<III", data, exp_off + 24)
+                names_off = rva_to_off(names_rva, sections)
+                for ni in range(num_names):
+                    if names_off is not None and names_off + ni * 4 + 4 <= len(data):
+                        nrva = struct.unpack_from("<I", data, names_off + ni * 4)[0]
+                        noff = rva_to_off(nrva, sections)
+                        if noff is not None:
+                            exports.add(read_cstr(data, noff))
+        if not WIN2K_OGL_EXPORTS.issubset(exports):
+            missing = sorted(WIN2K_OGL_EXPORTS - exports)
+            errs.append(f"{path}: OpenGL ICD missing exports {missing}")
 
     imports_summary = []
     if imp_rva and imp_size:
@@ -359,7 +416,7 @@ def verify_pe_win2k(path: str, is_exe: bool = False) -> list[str]:
                     sym = read_cstr(data, ibn_off + 2) if ibn_off is not None else "<bad>"
                     if sym in XP_ONLY_FORBIDDEN:
                         errs.append(f"{path}: forbidden XP-only import {dll_name}!{sym}")
-                    if not is_exe:
+                    if not is_exe and not is_ogl_dll:
                         allowed = WIN2K_KERNEL_WHITELIST.get(dll_name)
                         if allowed is None:
                             errs.append(f"{path}: disallowed kernel DLL {dll_name}")
@@ -369,11 +426,13 @@ def verify_pe_win2k(path: str, is_exe: bool = False) -> list[str]:
                 toff += 4
             if is_exe and dll_name not in WIN2K_EXE_DLLS:
                 errs.append(f"{path}: disallowed EXE DLL {dll_name}")
+            elif is_ogl_dll and dll_name not in WIN2K_OGL_DLLS:
+                errs.append(f"{path}: disallowed OpenGL ICD DLL {dll_name}")
             imports_summary.append(f"{dll_name}({count})")
             ioff += 20
 
     if not errs:
-        tag = "EXE32" if is_exe else "PE32"
+        tag = "EXE32" if is_exe else ("ICD32" if is_ogl_dll else "PE32")
         print(f"  [PASS {tag:5s}] {os.path.basename(path):18s} {len(data):7d} B  csum=0x{stored_csum:08x}  imports: {', '.join(sorted(imports_summary))}")
     return errs
 
@@ -473,7 +532,8 @@ def main() -> int:
         all_errs.extend(verify_pe_win2k(sys_path, is_exe=False))
 
     for dll_path in sorted(glob.glob(os.path.join(dist_dir, "*.dll"))):
-        all_errs.extend(verify_pe_win2k(dll_path, is_exe=False))
+        is_ogl = os.path.basename(dll_path).lower() == "igfxgl2k.dll"
+        all_errs.extend(verify_pe_win2k(dll_path, is_native_dll=not is_ogl, is_ogl_dll=is_ogl))
 
     exe_path = os.path.join(dist_dir, exe_name)
     if os.path.isfile(exe_path):

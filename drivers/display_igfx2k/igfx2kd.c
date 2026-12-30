@@ -76,6 +76,32 @@
 #define IOCTL_IGFX_RECORD_SHADOW     0x00232004UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define IOCTL_IGFX_RECORD_SYNC       0x00232008UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define IOCTL_IGFX_QUERY_NATIVE_MODE 0x0023200CUL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IOCTL_IGFX_QUERY_NT4_CONFIG  0x00232014UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+
+#ifndef QUERYESCSUPPORT
+#define QUERYESCSUPPORT           8UL
+#endif
+#ifndef OPENGL_GETINFO
+#define OPENGL_GETINFO            4353UL
+#endif
+#ifndef OPENGL_GETINFO_DRVNAME
+#define OPENGL_GETINFO_DRVNAME    0UL
+#endif
+#define IGFX_ESC_QUERY_PROF       0x49474650UL /* 'IGFP' */
+#define IGFX_PROF_CAP_MAGIC       0x50524F46UL /* 'PROF' */
+
+typedef struct _IGFX_GL_CONFIG {
+    ULONG ShadowMode;
+    ULONG EnableOpenGLICD;
+    ULONG EnableSse2;
+    ULONG EnableProfile;
+} IGFX_GL_CONFIG;
+
+typedef struct _IGFX_GLDRVNAMERET {
+    ULONG ulVersion;
+    ULONG ulDriverVersion;
+    WCHAR awch[MAX_PATH + 1];
+} IGFX_GLDRVNAMERET;
 
 typedef struct _IGFX_NATIVE_MODE_INFO {
     ULONG Width;
@@ -203,6 +229,8 @@ typedef struct _IGFX_PDEV {
     ULONG    cDirty;
     ULONG    flSyncSeen;
     BOOLEAN  bBatchReady;
+    BOOLEAN  bEnableOpenGLICD;
+    BOOLEAN  bEnableProfile;
 
     PFN_D3DPARSEUNKNOWNCOMMAND pfnParseUnknownCommand;
     IGFX_D3D_SURF_ENTRY       *d3dSurfs;
@@ -1418,6 +1446,24 @@ static DHPDEV APIENTRY Igfx2kdEnablePDEV(
         return NULL;
     }
     ppdev->hDriver = hDriver;
+    ppdev->bEnableOpenGLICD = TRUE;
+    ppdev->bEnableProfile = FALSE;
+    {
+        IGFX_GL_CONFIG glCfg;
+        DWORD cfgRet = 0;
+        igfx_zero(&glCfg, sizeof(glCfg));
+        if (EngDeviceIoControl(hDriver,
+                               IOCTL_IGFX_QUERY_NT4_CONFIG,
+                               NULL, 0,
+                               &glCfg, sizeof(glCfg),
+                               &cfgRet) == 0 &&
+            cfgRet >= 2UL * (ULONG)sizeof(ULONG)) {
+            ppdev->bEnableOpenGLICD = (glCfg.EnableOpenGLICD != 0UL) ? TRUE : FALSE;
+            if (cfgRet >= (ULONG)sizeof(IGFX_GL_CONFIG)) {
+                ppdev->bEnableProfile = (glCfg.EnableProfile != 0UL) ? TRUE : FALSE;
+            }
+        }
+    }
 
     count = igfx_query_modes(hDriver, &modes, &stride);
     if (count == 0UL || !modes) {
@@ -2170,6 +2216,30 @@ static BOOLEAN igfx_fast_copy32(
             dst -= dstStride;
             src -= srcStride;
         }
+    } else if (!ppdev->bVirtualMode && ppdev->pjScreen && ppdev->lDeltaScreen > 0 &&
+               psoSrc->pvScan0 != psoDest->pvScan0 &&
+               (ULONG)r.right * 4u <= (ULONG)ppdev->lDeltaScreen) {
+        ULONG vramStride = (ULONG)ppdev->lDeltaScreen;
+        BYTE *dstVram;
+        if (ppdev->cDirty > 0u) {
+            igfx_flush_pending(ppdev, psoDest);
+        }
+        dst = (BYTE *)psoDest->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)dstStride +
+              (SIZE_T)(ULONG)r.left * 4u;
+        dstVram = ppdev->pjScreen + ppdev->virtPrimaryOff +
+                  (SIZE_T)(ULONG)r.top * (SIZE_T)vramStride +
+                  (SIZE_T)(ULONG)r.left * 4u;
+        src = (const BYTE *)psoSrc->pvScan0 + (SIZE_T)(ULONG)srcY * (SIZE_T)srcStride +
+              (SIZE_T)(ULONG)srcX * 4u;
+        for (y = 0; y < h; y++) {
+            igfx_ram_copy_dwords(dst, src, (ULONG)w);
+            igfx_copy_wc_row(dstVram, src, (ULONG)w);
+            dst += dstStride;
+            dstVram += vramStride;
+            src += srcStride;
+        }
+        igfx_sfence();
+        return TRUE;
     } else {
         dst = (BYTE *)psoDest->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)dstStride +
               (SIZE_T)(ULONG)r.left * 4u;
@@ -4842,6 +4912,135 @@ static VOID APIENTRY Igfx2kdDisableDirectDraw(DHPDEV dhpdev) {
     (void)dhpdev;
 }
 
+/* ---- OpenGL 1.1+ Installable Client Driver (igfxgl2k) DDI Hooks --------- */
+
+static ULONG APIENTRY Igfx2kdEscape(
+    SURFOBJ *pso,
+    ULONG iEsc,
+    ULONG cjIn,
+    PVOID pvIn,
+    ULONG cjOut,
+    PVOID pvOut)
+{
+    IGFX_PDEV *ppdev = (pso && pso->dhpdev) ? (IGFX_PDEV *)pso->dhpdev : g_IgfxActivePdev;
+    BOOLEAN oglOk = (ppdev && ppdev->bEnableOpenGLICD && ppdev->ulBitCount == 32u) ? TRUE : FALSE;
+
+    if (!ppdev) {
+        return 0UL;
+    }
+
+    if (iEsc == QUERYESCSUPPORT) {
+        if (cjIn >= sizeof(ULONG) && pvIn) {
+            ULONG query = *(const ULONG *)pvIn;
+            if (query == OPENGL_GETINFO && oglOk) {
+                return 1UL;
+            }
+            if (query == IGFX_ESC_QUERY_PROF && oglOk && ppdev->bEnableProfile) {
+                return 1UL;
+            }
+        }
+        return 0UL;
+    }
+
+    if (iEsc == IGFX_ESC_QUERY_PROF) {
+        if (oglOk && ppdev->bEnableProfile && pvOut && cjOut >= sizeof(ULONG)) {
+            *(ULONG *)pvOut = IGFX_PROF_CAP_MAGIC;
+            return 1UL;
+        }
+        return 0UL;
+    }
+
+    if (iEsc == OPENGL_GETINFO) {
+        if (!oglOk) {
+            return 0UL;
+        }
+        if (cjIn >= sizeof(ULONG) && pvIn &&
+            *(const ULONG *)pvIn == OPENGL_GETINFO_DRVNAME &&
+            pvOut && cjOut >= (2UL * sizeof(ULONG) + 10UL * sizeof(WCHAR))) {
+            IGFX_GLDRVNAMERET *ret = (IGFX_GLDRVNAMERET *)pvOut;
+            ULONG clearBytes = (cjOut < (ULONG)sizeof(IGFX_GLDRVNAMERET))
+                               ? cjOut : (ULONG)sizeof(IGFX_GLDRVNAMERET);
+            ULONG maxChars = (cjOut - 2UL * sizeof(ULONG)) / (ULONG)sizeof(WCHAR);
+            if (maxChars > (ULONG)(MAX_PATH + 1)) {
+                maxChars = (ULONG)(MAX_PATH + 1);
+            }
+            igfx_zero(ret, clearBytes);
+            ret->ulVersion = 2UL;
+            ret->ulDriverVersion = 1UL;
+            igfx_copy_wstr(ret->awch, maxChars, L"igfxgl2k");
+            return 1UL;
+        }
+        return 0UL;
+    }
+
+    return 0UL;
+}
+
+static LONG APIENTRY Igfx2kdDescribePixelFormat(
+    DHPDEV dhpdev,
+    LONG iPixelFormat,
+    ULONG cjpfd,
+    PIXELFORMATDESCRIPTOR *ppfd)
+{
+    IGFX_PDEV *ppdev = (IGFX_PDEV *)dhpdev;
+    if (!ppdev || !ppdev->bEnableOpenGLICD || ppdev->ulBitCount != 32u) {
+        return 0L;
+    }
+    if (!ppfd || cjpfd == 0UL) {
+        return 2L;
+    }
+    if (cjpfd < (ULONG)sizeof(PIXELFORMATDESCRIPTOR) ||
+        iPixelFormat < 1L || iPixelFormat > 2L) {
+        return 0L;
+    }
+    igfx_zero(ppfd, sizeof(*ppfd));
+    ppfd->nSize = (WORD)sizeof(PIXELFORMATDESCRIPTOR);
+    ppfd->nVersion = 1u;
+    ppfd->dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL |
+                    ((iPixelFormat == 1L) ? PFD_DOUBLEBUFFER : 0UL);
+    ppfd->iPixelType = PFD_TYPE_RGBA;
+    ppfd->cColorBits = 32;
+    ppfd->cRedBits = 8;   ppfd->cRedShift = 16;
+    ppfd->cGreenBits = 8; ppfd->cGreenShift = 8;
+    ppfd->cBlueBits = 8;  ppfd->cBlueShift = 0;
+    ppfd->cAlphaBits = 8; ppfd->cAlphaShift = 24;
+    ppfd->cDepthBits = 24;
+    ppfd->cStencilBits = 8;
+    ppfd->iLayerType = PFD_MAIN_PLANE;
+    return 2L;
+}
+
+static BOOL APIENTRY Igfx2kdSetPixelFormat(
+    SURFOBJ *pso,
+    LONG iPixelFormat,
+    HWND hwnd)
+{
+    IGFX_PDEV *ppdev = (pso && pso->dhpdev) ? (IGFX_PDEV *)pso->dhpdev : g_IgfxActivePdev;
+    (void)hwnd;
+    return (ppdev && ppdev->bEnableOpenGLICD && ppdev->ulBitCount == 32u &&
+            iPixelFormat >= 1L && iPixelFormat <= 2L) ? TRUE : FALSE;
+}
+
+static BOOL APIENTRY Igfx2kdSwapBuffers(
+    SURFOBJ *pso,
+    WNDOBJ *pwo)
+{
+    IGFX_PDEV *ppdev = (pso && pso->dhpdev) ? (IGFX_PDEV *)pso->dhpdev : g_IgfxActivePdev;
+    (void)pwo;
+    if (ppdev && ppdev->bShadowActive && ppdev->cDirty > 0u) {
+        if (pso && pso->hsurf == ppdev->hsurfEng && pso->pvScan0) {
+            igfx_flush_pending(ppdev, pso);
+        } else if (ppdev->hsurfEng) {
+            SURFOBJ *psoLock = EngLockSurface(ppdev->hsurfEng);
+            if (psoLock) {
+                igfx_flush_pending(ppdev, psoLock);
+                EngUnlockSurface(psoLock);
+            }
+        }
+    }
+    return TRUE;
+}
+
 /* ---- Dispatch Table & Driver Entry Point -------------------------------- */
 
 static DRVFN g_DrvFn[] = {
@@ -4874,6 +5073,10 @@ static DRVFN g_DrvFn[] = {
     { INDEX_DrvGetDirectDrawInfo,  (PFN)(ULONG_PTR)Igfx2kdGetDirectDrawInfo  },
     { INDEX_DrvEnableDirectDraw,   (PFN)(ULONG_PTR)Igfx2kdEnableDirectDraw   },
     { INDEX_DrvDisableDirectDraw,  (PFN)(ULONG_PTR)Igfx2kdDisableDirectDraw  },
+    { INDEX_DrvEscape,             (PFN)(ULONG_PTR)Igfx2kdEscape             },
+    { INDEX_DrvDescribePixelFormat,(PFN)(ULONG_PTR)Igfx2kdDescribePixelFormat},
+    { INDEX_DrvSetPixelFormat,     (PFN)(ULONG_PTR)Igfx2kdSetPixelFormat     },
+    { INDEX_DrvSwapBuffers,        (PFN)(ULONG_PTR)Igfx2kdSwapBuffers        },
 };
 
 BOOL APIENTRY DrvEnableDriver(ULONG iEngineVersion, ULONG cj, DRVENABLEDATA *pded) {

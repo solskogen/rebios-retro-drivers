@@ -142,7 +142,7 @@
         "Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvme2k / ahci2k / emmc2k)",
         "Intel xHCI USB 3.0 (xhci2k.sys + usbsto2k.sys boot BOT)",
         "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda2k.sys)",
-        "Intel UHD 600 Display Miniport (igfx2k.sys + shadow igfx2kd.dll)",
+        "Intel UHD 600 Display (igfx2k.sys + shadow igfx2kd.dll + OpenGL ICD)",
         "Networking: Realtek RTL8111H / RTL8168h PCIe GbE (r8168_2k.sys)",
         "Platform buses, HWP && RP2040 (I2C, UART, SPI, SMBus, TXE, HWP, GPIO)"
       ],
@@ -165,6 +165,7 @@
         ["igfx2k.inf",              "DISPLAY",  "INF",         false],
         ["igfx2k.sys",              "DISPLAY",  "SYS_DRIVERS", false],
         ["igfx2kd.dll",             "DISPLAY",  "SYSTEM",      false],
+        ["igfxgl2k.dll",            "DISPLAY",  "SYSTEM",      false],
         ["r8168_2k.inf",            "NET",      "INF",         false],
         ["r8168_2k.sys",            "NET",      "SYS_DRIVERS", false],
         ["rp2040cdc2k.inf",         "PLATFORM", "INF",         false],
@@ -266,7 +267,7 @@
         "Boot Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvment4 / ahcint4 / emmcnt4)",
         "",
         "Audio: Intel HD Audio + Realtek ALC269VC + GLK HDMI (hdant4.sys + hdant4.dll)",
-        "Display: Intel UHD 600 VBE/GOP + WC MTRR (igfxnt4.sys + in-box framebuf.dll)",
+        "Display: Intel UHD 600 (igfxnt4.sys + igfxnt4d.dll + igfxglnt4.dll, 2D Shadow + OpenGL ICD)",
         "Network: Realtek RTL8111H / RTL8168h NDIS 4.0 (r8168nt4.sys + oemsetup.inf)",
         ""
       ],
@@ -276,8 +277,10 @@
         ["emmcnt4.sys",  "EMMC",    "SYS_DRIVERS", true],
         ["hdant4.sys",   "AUDIO",   "SYS_DRIVERS", false],
         ["hdant4.dll",   "AUDIO",   "SYSTEM",      false],
-        ["igfxnt4.inf",  "DISPLAY", "INF",         false],
-        ["igfxnt4.sys",  "DISPLAY", "SYS_DRIVERS", false],
+        ["igfxnt4.inf",   "DISPLAY", "INF",         false],
+        ["igfxnt4.sys",   "DISPLAY", "SYS_DRIVERS", false],
+        ["igfxnt4d.dll",  "DISPLAY", "SYSTEM",      false],
+        ["igfxglnt4.dll", "DISPLAY", "SYSTEM",      false],
         ["oemsetup.inf", "NET",     "INF",         false],
         ["r8168nt4.sys", "NET",     "SYS_DRIVERS", false]
       ],

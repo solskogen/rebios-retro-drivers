@@ -141,15 +141,69 @@ NT4_KERNEL_WHITELIST = {
     },
 }
 
+NT4_KERNEL_WHITELIST["win32k.sys"] = {
+    "CLIPOBJ_bEnum",
+    "CLIPOBJ_cEnumStart",
+    "EngAllocMem",
+    "EngBitBlt",
+    "EngCopyBits",
+    "EngCreateBitmap",
+    "EngCreateDeviceSurface",
+    "EngCreatePalette",
+    "EngDeletePalette",
+    "EngDeleteSurface",
+    "EngDeviceIoControl",
+    "EngFillPath",
+    "EngFreeMem",
+    "EngLineTo",
+    "EngLockSurface",
+    "EngPaint",
+    "EngStrokeAndFillPath",
+    "EngStrokePath",
+    "EngStretchBlt",
+    "EngTextOut",
+    "EngUnlockSurface",
+    "EngAssociateSurface",
+    "PALOBJ_cGetColors",
+    "PATHOBJ_bEnum",
+    "PATHOBJ_vEnumStart",
+    "PATHOBJ_vGetBounds",
+    "STROBJ_bEnum",
+    "STROBJ_vEnumStart",
+}
+
 NT4_GUI_DLLS = {"kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll"}
 NT4_WINMM_DLLS = {"kernel32.dll", "winmm.dll"}
 NT4_WINMM_EXPORTS = {"DriverProc", "wodMessage", "widMessage", "mxdMessage", "modMessage"}
+NT4_OGL_DLLS = {"kernel32.dll", "gdi32.dll", "user32.dll"}
+NT4_OGL_EXPORTS = {
+    "DrvCopyContext",
+    "DrvCreateContext",
+    "DrvCreateLayerContext",
+    "DrvDeleteContext",
+    "DrvDescribeLayerPlane",
+    "DrvDescribePixelFormat",
+    "DrvGetLayerPaletteEntries",
+    "DrvGetProcAddress",
+    "DrvRealizeLayerPalette",
+    "DrvReleaseContext",
+    "DrvSetCallbackProcs",
+    "DrvSetContext",
+    "DrvSetLayerPaletteEntries",
+    "DrvSetPixelFormat",
+    "DrvShareLists",
+    "DrvSwapBuffers",
+    "DrvSwapLayerBuffers",
+    "DrvValidateVersion",
+}
 
 
 def verify_pe32_nt4(
     path: str,
     is_exe: bool = False,
     is_winmm_dll: bool = False,
+    is_native_dll: bool = False,
+    is_ogl_dll: bool = False,
 ) -> list[str]:
     errs = []
     with open(path, "rb") as f:
@@ -166,11 +220,12 @@ def verify_pe32_nt4(
     machine, num_sec, _, _, _, opt_size, chars = struct.unpack_from("<HHIIIHH", data, coff_off)
     if machine != 0x014C:
         errs.append(f"{path}: machine 0x{machine:04x} != i386 (0x014c)")
+    is_any_dll = is_winmm_dll or is_native_dll or is_ogl_dll
     if not is_exe and (chars & 0x0001):
         errs.append(f"{path}: IMAGE_FILE_RELOCS_STRIPPED set")
-    if is_winmm_dll and not (chars & 0x2000):
+    if is_any_dll and not (chars & 0x2000):
         errs.append(f"{path}: IMAGE_FILE_DLL missing on DLL")
-    if not is_exe and not is_winmm_dll and (chars & 0x2000):
+    if not is_exe and not is_any_dll and (chars & 0x2000):
         errs.append(f"{path}: IMAGE_FILE_DLL unexpectedly set on .sys")
 
     opt_off = coff_off + 20
@@ -188,7 +243,7 @@ def verify_pe32_nt4(
         errs.append(f"{path}: zero entry point")
     if (os_maj, os_min) != (4, 0) or (sub_maj, sub_min) != (4, 0):
         errs.append(f"{path}: expected OS/Subsys 4.0, got OS={os_maj}.{os_min} Subsys={sub_maj}.{sub_min}")
-    expected_subsys = 2 if (is_exe or is_winmm_dll) else 1
+    expected_subsys = 2 if (is_exe or is_winmm_dll or is_ogl_dll) else 1
     if subsys != expected_subsys:
         errs.append(f"{path}: expected subsystem {expected_subsys}, got {subsys}")
 
@@ -209,7 +264,7 @@ def verify_pe32_nt4(
     if not is_exe and (reloc_rva == 0 or reloc_size == 0):
         errs.append(f"{path}: missing base relocation table (.reloc)")
 
-    if is_winmm_dll:
+    if is_any_dll:
         exports = set()
         if exp_rva and exp_size:
             exp_off = rva_to_off(exp_rva, sections)
@@ -225,6 +280,11 @@ def verify_pe32_nt4(
         if is_winmm_dll and not NT4_WINMM_EXPORTS.issubset(exports):
             missing = sorted(NT4_WINMM_EXPORTS - exports)
             errs.append(f"{path}: NT 4.0 WinMM DLL missing exports {missing} (found: {sorted(exports)})")
+        if is_native_dll and "DrvEnableDriver" not in exports:
+            errs.append(f"{path}: NT 4.0 display DLL missing DrvEnableDriver export (found: {sorted(exports)})")
+        if is_ogl_dll and not NT4_OGL_EXPORTS.issubset(exports):
+            missing = sorted(NT4_OGL_EXPORTS - exports)
+            errs.append(f"{path}: NT 4.0 OpenGL ICD missing exports {missing} (found: {sorted(exports)})")
 
     imports: dict[str, list[str]] = {}
     if imp_rva and imp_size:
@@ -259,6 +319,10 @@ def verify_pe32_nt4(
         for dll in imports:
             if dll not in NT4_WINMM_DLLS:
                 errs.append(f"{path}: disallowed WinMM DLL import '{dll}'")
+    elif is_ogl_dll:
+        for dll in imports:
+            if dll not in NT4_OGL_DLLS:
+                errs.append(f"{path}: disallowed OpenGL ICD import DLL '{dll}'")
     else:
         for dll, syms in imports.items():
             if dll not in NT4_KERNEL_WHITELIST:
@@ -270,9 +334,18 @@ def verify_pe32_nt4(
                     errs.append(f"{path}: disallowed NT 4.0 import {dll}!{s}")
 
     if not errs:
-        tag = "EXE32" if is_exe else ("WINMM" if is_winmm_dll else "PE32 ")
+        if is_exe:
+            tag = "EXE32"
+        elif is_winmm_dll:
+            tag = "WINMM"
+        elif is_ogl_dll:
+            tag = "OGLICD"
+        elif is_native_dll:
+            tag = "GDI32"
+        else:
+            tag = "PE32 "
         imp_summary = ", ".join(f"{k}({len(v)})" for k, v in sorted(imports.items()))
-        print(f"  [PASS {tag}] {os.path.basename(path):<18} {len(data):>7} B  csum=0x{csum:08x}  imports: {imp_summary}")
+        print(f"  [PASS {tag:<6}] {os.path.basename(path):<18} {len(data):>7} B  csum=0x{csum:08x}  imports: {imp_summary}")
     return errs
 
 
@@ -310,7 +383,13 @@ def main() -> int:
         if ext == ".sys":
             errs.extend(verify_pe32_nt4(full, is_exe=False))
         elif ext == ".dll":
-            errs.extend(verify_pe32_nt4(full, is_winmm_dll=True))
+            low = fname.lower()
+            if low == "igfxnt4d.dll":
+                errs.extend(verify_pe32_nt4(full, is_native_dll=True))
+            elif low == "igfxglnt4.dll":
+                errs.extend(verify_pe32_nt4(full, is_ogl_dll=True))
+            else:
+                errs.extend(verify_pe32_nt4(full, is_winmm_dll=True))
 
     exe_path = os.path.join(dist_dir, nt4["exe_name"])
     if not os.path.isfile(exe_path):
@@ -333,7 +412,7 @@ def main() -> int:
         errs.append(f"Missing {igfx_inf}")
     else:
         txt = open(igfx_inf, "r", encoding="utf-8", errors="replace").read()
-        for needle in ("igfxnt4.sys", "framebuf", "InstalledDisplayDrivers"):
+        for needle in ("igfxnt4.sys", "igfxnt4d", "igfxglnt4.dll", "InstalledDisplayDrivers"):
             if needle not in txt:
                 errs.append(f"igfxnt4.inf missing '{needle}'")
 

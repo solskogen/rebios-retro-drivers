@@ -7,7 +7,7 @@ INF_SRCS2K += drivers/display_igfx2k/igfx2k.inf
 TARGETSXP64  += $(DISTXP64)/igfx2k.sys $(DISTXP64)/igfx2kd.dll
 INF_SRCSXP64 += drivers/display_igfx2k/igfx2k.inf
 
-TARGETSNT4  += $(DISTNT4)/igfxnt4.sys
+TARGETSNT4  += $(DISTNT4)/igfxnt4.sys $(DISTNT4)/igfxnt4d.dll
 INF_SRCSNT4 += drivers/display_igfx2k/igfxnt4.inf
 
 CFLAGS_DDK2K_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
@@ -68,3 +68,26 @@ $(DISTNT4)/igfxnt4.sys: drivers/display_igfx2k/igfx2k.c common/rebios_mtrr.h $(C
 	$(CC) $(CFLAGS_DRVNT4) -c $< -o $(BUILDNT4)/igfxnt4.o
 	$(CC) $(LDFLAGS_SYSNT4) $(BUILDNT4)/igfxnt4.o $(CRT_OBJ) -lvideoprt -lntoskrnl -lhal -o $@
 	$(PYTHON) tools/pe_fixup.py $@
+
+WINDRES ?= i686-w64-mingw32-windres
+
+CFLAGS_DDKNT4_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
+                     -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
+                     -fno-asynchronous-unwind-tables \
+                     -mpreferred-stack-boundary=2 -march=i586 -mno-mmx -mno-80387 \
+                     -D_X86_=1 -DWINNT4 -Idrivers/display_igfx2k/inc
+
+LDFLAGS_GDINT4 := -nostdlib -shared -Wl,--subsystem,native:4.0 \
+                  -Wl,--entry,_DrvEnableDriver@12 -Wl,--image-base,0x5ff40000 \
+                  -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \
+                  -Wl,--strip-debug
+
+$(DISTNT4)/igfxnt4d.dll: drivers/display_igfx2k/igfxnt4d.c \
+                         drivers/display_igfx2k/igfxnt4d.def \
+                         drivers/display_igfx2k/igfxnt4d.rc \
+                         drivers/display_igfx2k/igfxnt4_clip.h \
+                         $(CRT_OBJ) tools/pe_fixup.py | dirsnt4
+	$(CC) $(CFLAGS_DDKNT4_DLL) -c drivers/display_igfx2k/igfxnt4d.c -o $(BUILDNT4)/igfxnt4d.o
+	$(WINDRES) -O coff -i drivers/display_igfx2k/igfxnt4d.rc -o $(BUILDNT4)/igfxnt4d.res
+	$(CC) $(LDFLAGS_GDINT4) drivers/display_igfx2k/igfxnt4d.def $(BUILDNT4)/igfxnt4d.o $(BUILDNT4)/igfxnt4d.res $(CRT_OBJ) -lwin32k -o $@
+	$(PYTHON) tools/pe_fixup.py --native-dll $@

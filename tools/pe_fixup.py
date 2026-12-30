@@ -126,6 +126,21 @@ def fixup_pe(
                 s_chars |= 0x10000000  # IMAGE_SCN_MEM_SHARED
                 struct.pack_into("<I", buf, sh + 36, s_chars)
 
+    # NT 4.0 native display driver DLL: match framebuf.dll ImageVersion 4.0 and
+    # mark .text/.rdata/.data IMAGE_SCN_MEM_NOT_PAGED (0x08000000).
+    if native_dll and not win2k and not winxp64:
+        struct.pack_into("<HH", buf, opt_off + 44, 4, 0)
+        sec_off = opt_off + opt_size
+        for si in range(num_sections):
+            sh = sec_off + si * 40
+            if sh + 40 > len(buf):
+                raise ValueError(f"{path}: Truncated section header #{si}")
+            s_name = buf[sh : sh + 8].rstrip(b"\x00").decode("latin1")
+            if s_name in (".text", ".rdata", ".data"):
+                s_chars = struct.unpack_from("<I", buf, sh + 36)[0]
+                s_chars |= 0x08000000  # IMAGE_SCN_MEM_NOT_PAGED
+                struct.pack_into("<I", buf, sh + 36, s_chars)
+
     # Recompute PE checksum (+64 in Optional Header)
     csum_off = opt_off + 64
     struct.pack_into("<I", buf, csum_off, 0)

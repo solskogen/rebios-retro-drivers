@@ -1,13 +1,13 @@
 ; igfx2k.inf - Windows 2000 SP4 / XP / XP x64 Video Miniport Driver for Intel Integrated Graphics
 ; Devices: PCI\VEN_8086&DEV_3185 (Gemini Lake UHD 600), PCI\VEN_8086&DEV_46D4 (Alder Lake-N)
-; Pairs igfx2k.sys (videoprt.sys) with shadow-buffered igfx2kd.dll display driver.
+; Pairs igfx2k.sys (videoprt.sys) with shadow-buffered igfx2kd.dll + 4-core SSE2 OpenGL ICD (igfxgl2k.dll).
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=Display
 ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/22/2026,5.2026.0.7
+DriverVer=12/30/2026,5.2026.0.8
 
 [DestinationDirs]
 DefaultDestDir=12
@@ -20,6 +20,7 @@ Igfx2k.CopyDll=11
 [SourceDisksFiles]
 igfx2k.sys=1
 igfx2kd.dll=1
+igfxgl2k.dll=1
 
 [Manufacturer]
 %Mfg%=IntelGfx
@@ -30,12 +31,21 @@ igfx2kd.dll=1
 
 [Igfx2k.Install]
 CopyFiles=Igfx2k.Copy,Igfx2k.CopyDll
+AddReg=Igfx2k.OpenGLReg
 
 [Igfx2k.Copy]
 igfx2k.sys,,,0x00000004
 
 [Igfx2k.CopyDll]
 igfx2kd.dll,,,0x00000004
+igfxgl2k.dll,,,0x00000004
+
+[Igfx2k.OpenGLReg]
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers","igfxgl2k",%REG_SZ%,"igfxgl2k.dll"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxgl2k","Dll",%REG_SZ%,"igfxgl2k"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxgl2k","Version",%REG_DWORD%,2
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxgl2k","DriverVersion",%REG_DWORD%,1
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxgl2k","Flags",%REG_DWORD%,1
 
 [Igfx2k.Install.SoftwareSettings]
 AddReg=Igfx2k.SoftwareSettings
@@ -43,6 +53,8 @@ AddReg=Igfx2k.SoftwareSettings
 [Igfx2k.SoftwareSettings]
 HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,igfx2kd
 HKR,,VgaCompatible,%REG_DWORD%,0
+HKR,,EnableOpenGLICD,%REG_DWORD%,1
+HKR,,EnableProfile,%REG_DWORD%,0
 HKR,,DefaultSettings.BitsPerPel,%REG_DWORD%,32
 HKR,,DefaultSettings.XResolution,%REG_DWORD%,1920
 HKR,,DefaultSettings.YResolution,%REG_DWORD%,1080
@@ -62,5 +74,6 @@ Mfg="ReBIOS Retro Drivers (Intel Graphics)"
 DiskName="ReBIOS Retro Windows 2000/XP Driver Disk"
 Igfx2k.GLK.DeviceDesc="Intel UHD Graphics 600 / Gemini Lake VBE/GOP Display Adapter (Win2k/XP)"
 Igfx2k.ADLN.DeviceDesc="Intel Alder Lake-N VBE/GOP Display Adapter (Win2k/XP)"
+REG_SZ=0x00000000
 REG_MULTI_SZ=0x00010000
 REG_DWORD=0x00010001

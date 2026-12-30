@@ -1,6 +1,7 @@
 build/
 build2k/
 buildxp64/
+buildnt4/
 dist/
 tests/qemu/build/
 third_party/

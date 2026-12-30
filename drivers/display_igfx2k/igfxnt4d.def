@@ -1,0 +1,3 @@
+LIBRARY igfxnt4d.dll
+EXPORTS
+    DrvEnableDriver = DrvEnableDriver@12

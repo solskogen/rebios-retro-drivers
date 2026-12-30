@@ -115,6 +115,29 @@ def build_entries() -> list[dict]:
                 f"-I{ROOT}/drivers/display_igfx",
                 f"-I{ROOT}/drivers/display_igfx2k",
             ])
+        elif rel == "drivers/display_igfx2k/igfxnt4d.c":
+            add(rel, [
+                "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
+                "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding",
+                "-march=i586", "-mno-mmx", "-mno-80387",
+                "-D_X86_=1", "-DWINNT4",
+                "-isystem", "/usr/i686-w64-mingw32/include",
+                f"-I{ROOT}/drivers/display_igfx2k/inc",
+                f"-I{ROOT}/drivers/display_igfx2k",
+            ])
+        elif rel.startswith("drivers/opengl_nt4/"):
+            flags = [
+                "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
+                "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
+                "-D_X86_=1", "-DWINNT4",
+                "-isystem", "/usr/i686-w64-mingw32/include",
+                f"-I{ROOT}/drivers/opengl_nt4",
+            ]
+            if rel == "drivers/opengl_nt4/igfxgl_sse2.c":
+                flags.append("-msse2")
+            elif rel == "drivers/opengl_nt4/igfxgl_mmx.c":
+                flags.extend(["-mmmx", "-mno-sse", "-mno-sse2"])
+            add(rel, flags)
         elif rel.startswith("drivers/display_igfx2k/"):
             add(rel, XP64_COMMON + [f"-I{ROOT}/drivers/display_igfx2k/inc"])
         else:
@@ -155,6 +178,13 @@ def build_entries() -> list[dict]:
     ])
     add("tests/host/test_hdant4_ring.c", [
         "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/drivers/audio_hda",
+    ])
+    add("tests/host/test_igfxnt4d_clip.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/drivers/display_igfx2k",
+    ])
+    add("tests/host/test_igfxgl_rast.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra", "-D__IGFXGL_HOST_TEST__=1",
+        f"-I{ROOT}/drivers/opengl_nt4",
     ])
     add("tests/host/test_vmhal9x.c", [
         "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",

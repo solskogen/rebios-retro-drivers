@@ -287,22 +287,40 @@ static BOOL install_boot_storage_services(void) {
 
 static BOOL install_display_driver(void) {
     const PAYLOAD_ENTRY *pSys = find_payload("igfxnt4.sys");
+    const PAYLOAD_ENTRY *pDll = find_payload("igfxnt4d.dll");
+    const PAYLOAD_ENTRY *pGl  = find_payload("igfxglnt4.dll");
     char dstSys[MAX_PATH];
-    HKEY hSvc = NULL, hDev = NULL;
+    char dstDll[MAX_PATH];
+    char dstGl[MAX_PATH];
+    HKEY hSvc = NULL, hDev = NULL, hOgl = NULL;
     DWORD disp = 0;
 
-    log_append("--- Installing NT 4.0 ReBIOS VBE/GOP + WC MTRR Display Driver ---");
-    if (!pSys) {
-        log_append("  [ERROR] missing igfxnt4.sys payload.");
+    log_append("--- Installing NT 4.0 ReBIOS 2D Shadow + OpenGL ICD Display Stack ---");
+    if (!pSys || !pDll) {
+        log_append("  [ERROR] missing igfxnt4.sys or igfxnt4d.dll payload.");
         return FALSE;
     }
 
     s_copy(dstSys, sizeof(dstSys), g_DrvDir);
     s_cat(dstSys, sizeof(dstSys), "\\igfxnt4.sys");
+    s_copy(dstDll, sizeof(dstDll), g_SysDir);
+    s_cat(dstDll, sizeof(dstDll), "\\igfxnt4d.dll");
 
     if (!write_file_blob(dstSys, pSys->data, pSys->size)) {
         log_kv("  [ERROR] failed to write ", dstSys);
         return FALSE;
+    }
+    if (!write_file_blob(dstDll, pDll->data, pDll->size)) {
+        log_kv("  [ERROR] failed to write ", dstDll);
+        return FALSE;
+    }
+
+    if (pGl) {
+        s_copy(dstGl, sizeof(dstGl), g_SysDir);
+        s_cat(dstGl, sizeof(dstGl), "\\igfxglnt4.dll");
+        if (!write_file_blob(dstGl, pGl->data, pGl->size)) {
+            log_kv("  [WARN] failed to write ", dstGl);
+        }
     }
 
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
@@ -319,11 +337,12 @@ static BOOL install_display_driver(void) {
 
     if (RegCreateKeyExA(hSvc, "Device0", 0, NULL, 0,
                         KEY_ALL_ACCESS, NULL, &hDev, &disp) == ERROR_SUCCESS) {
-        /* Pair igfxnt4.sys with Windows NT 4.0's in-box framebuf.dll and let it
-         * pick the native ReBIOS GOP 32bpp mode automatically. */
-        reg_set_multi_sz_1(hDev, "InstalledDisplayDrivers", "framebuf");
+        reg_set_multi_sz_1(hDev, "InstalledDisplayDrivers", "igfxnt4d");
         reg_set_dword(hDev, "VgaCompatible", 0u);
         reg_set_dword(hDev, "EnableMtrrWc", 1u);
+        reg_set_dword(hDev, "ShadowMode", 1u);
+        reg_set_dword(hDev, "EnableOpenGLICD", pGl ? 1u : 0u);
+        reg_set_dword(hDev, "EnableSse2", 1u);
         RegDeleteValueA(hDev, "DefaultSettings.BitsPerPel");
         RegDeleteValueA(hDev, "DefaultSettings.XResolution");
         RegDeleteValueA(hDev, "DefaultSettings.YResolution");
@@ -331,12 +350,32 @@ static BOOL install_display_driver(void) {
         RegDeleteValueA(hDev, "DefaultSettings.Interlaced");
         RegDeleteValueA(hDev, "DefaultSettings.Flags");
         reg_set_sz(hDev, "Device Description",
-                   "ReBIOS Intel Integrated Graphics (VBE/GOP + WC MTRR)");
+                   "ReBIOS Intel Integrated Graphics (VBE/GOP + WC MTRR + Shadow + OpenGL)");
         RegCloseKey(hDev);
     }
     RegCloseKey(hSvc);
 
-    log_append("  [OK] igfxnt4.sys installed (paired with in-box framebuf.dll, WC MTRR enabled).");
+    if (pGl) {
+        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\OpenGLDrivers",
+                            0, NULL, 0, KEY_ALL_ACCESS, NULL, &hOgl, &disp) == ERROR_SUCCESS) {
+            /* NT 4.0 OPENGL32.DLL bGetDriverName reads REG_SZ directly under OpenGLDrivers */
+            reg_set_sz(hOgl, "igfxglnt4", "igfxglnt4.dll");
+            RegCloseKey(hOgl);
+        }
+        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\OpenGLDrivers\\igfxglnt4",
+                            0, NULL, 0, KEY_ALL_ACCESS, NULL, &hOgl, &disp) == ERROR_SUCCESS) {
+            reg_set_sz(hOgl, "Dll", "igfxglnt4");
+            reg_set_dword(hOgl, "Version", 2u);
+            reg_set_dword(hOgl, "DriverVersion", 1u);
+            reg_set_dword(hOgl, "Flags", 1u);
+            RegCloseKey(hOgl);
+            log_append("  [OK] OpenGL 1.1+ ICD registered (igfxglnt4.dll, 4-core MT).");
+        }
+    }
+
+    log_append("  [OK] igfxnt4.sys + igfxnt4d.dll installed (WC MTRR + Shadow + OpenGL ICD).");
     return TRUE;
 }
 

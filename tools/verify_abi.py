@@ -113,6 +113,11 @@ def check_fp_safety():
             "no FP/SIMD instructions",
         ),
         (
+            os.path.join(ROOT, "buildnt4/igfxnt4d.o"),
+            re.compile(r"\b(xmm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions",
+        ),
+        (
             os.path.join(ROOT, "buildxp64/igfx_d3d_rast.o"),
             re.compile(
                 r"\b(fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|"

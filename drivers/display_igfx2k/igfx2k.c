@@ -82,6 +82,8 @@ __declspec(dllimport) VOID NTAPI KeRevertToUserAffinityThread(VOID);
 #define IOCTL_IGFX_RECORD_SHADOW     0x00232004UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define IOCTL_IGFX_RECORD_SYNC       0x00232008UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define IOCTL_IGFX_QUERY_NATIVE_MODE 0x0023200CUL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IOCTL_IGFX_RECORD_NT4_DIAG   0x00232010UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IOCTL_IGFX_QUERY_NT4_CONFIG  0x00232014UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 
 typedef struct _IGFX_NATIVE_MODE_INFO {
     ULONG Width;
@@ -92,6 +94,28 @@ typedef struct _IGFX_NATIVE_MODE_INFO {
     ULONG IsVirtual;
     ULONG HasVirtual16;
 } IGFX_NATIVE_MODE_INFO;
+
+typedef struct _IGFX_NT4_DIAG {
+    ULONG ModeWH;       /* (cx << 16) | cy */
+    ULONG BppPitch;     /* (bpp << 16) | (pitch & 0xFFFF) */
+    ULONG PdevSizes;    /* (cjCaps << 16) | (cjDevInfo & 0xFFFF) */
+    ULONG ReqWHBpp;     /* (reqW << 16) | (reqH & 0xFFF) | ((reqBpp & 0xFF) << 12) */
+    ULONG ShadowMode;   /* active ShadowMode (0 or 1) */
+    ULONG HookMask;     /* bitmask of Drv* hooks invoked */
+    ULONG EngFailMask;  /* bitmask of Eng* calls that returned FALSE */
+    ULONG LastFailInfo; /* packed details of last Eng* failure */
+    ULONG TextStats;    /* (fastHits << 16) | fallbacks (clamped 0xFFFF) */
+    ULONG RectStats;    /* (fastHits << 16) | fallbacks (clamped 0xFFFF) */
+    ULONG CopyStats;    /* (fastHits << 16) | fallbacks (clamped 0xFFFF) */
+    ULONG MissMask;     /* bitmask of fast-path rejection reasons */
+} IGFX_NT4_DIAG;
+
+typedef struct _IGFX_NT4_CONFIG {
+    ULONG ShadowMode;       /* default 1 (0 = direct VRAM framebuf-equivalent) */
+    ULONG EnableOpenGLICD;  /* default 1 (0 = disable OPENGL_GETINFO -> GDI Generic) */
+    ULONG EnableSse2;       /* 1 only if EnableSse2!=0 AND CR4.OSFXSR verified on all CPUs */
+    ULONG EnableProfile;    /* default 0 (1 = enable OpenGL QPC/RDTSC telemetry + igfxgl_prof.txt) */
+} IGFX_NT4_CONFIG;
 
 #pragma pack(push, 1)
 typedef struct _VBE_INFO_BLOCK {
@@ -206,6 +230,17 @@ typedef struct _IGFX2K_EXT {
     IGFX2K_MODE    Modes[IGFX2K_MAX_MODES];
     KDPC           MtrrDpcs[IGFX_MAX_CPUS];
     IGFX_MTRR_SYNC MtrrSync;
+    ULONG          Nt4ShadowMode;
+    ULONG          Nt4EnableOpenGLICD;
+    ULONG          Nt4EnableSse2;
+    ULONG          Nt4EnableProfile;
+    BOOLEAN        Nt4Sse2Attempted;
+    BOOLEAN        Nt4Sse2Active;
+#ifdef WINNT4
+    volatile LONG  TlbDone;
+    volatile LONG  Sse2Done;
+    volatile LONG  Sse2Mask;
+#endif
     PVOID          MmMappedBase;
     ULONG          MmMappedLen;
 #ifdef _WIN64
@@ -276,6 +311,10 @@ static __inline VOID igfx_atomic_inc(volatile LONG *p) {
     __asm__ __volatile__("lock; incl (%0)" : : "r"(p) : "memory", "cc");
 }
 
+static __inline VOID igfx_atomic_or(volatile LONG *p, LONG bits) {
+    __asm__ __volatile__("lock; orl %1, (%0)" : : "r"(p), "r"(bits) : "memory", "cc");
+}
+
 #ifdef WINNT4
 static __inline ULONG igfx_read_cr4(VOID) {
     ULONG v;
@@ -285,6 +324,199 @@ static __inline ULONG igfx_read_cr4(VOID) {
 
 static __inline VOID igfx_invlpg(PVOID va) {
     __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
+}
+
+static __inline VOID igfx_nt4_flush_cr3(VOID) {
+    ULONG cr3;
+    __asm__ __volatile__(
+        "movl %%cr3, %0\n\t"
+        "movl %0, %%cr3"
+        : "=&r"(cr3)
+        :
+        : "memory");
+}
+
+static VOID NTAPI igfx_nt4_tlb_dpc(
+    PKDPC Dpc,
+    PVOID DeferredContext,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2)
+{
+    IGFX2K_EXT *ext = (IGFX2K_EXT *)DeferredContext;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    igfx_nt4_flush_cr3();
+    igfx_atomic_inc(&ext->TlbDone);
+}
+
+/* Broadcast a full CR3 reload across all active CPUs on NT 4.0 MPS HAL so
+ * AP cores cannot keep stale PCD=1 (UC) TLB entries after PTE WC fixup. */
+static VOID igfx_nt4_flush_tlb_all_cpus(IGFX2K_EXT *ext) {
+    ULONG numCpus = (ULONG)(UCHAR)KeNumberProcessors;
+    ULONG cpu;
+    LONG queued_count = 0;
+    UCHAR queued[IGFX_MAX_CPUS];
+    KIRQL oldIrql;
+
+    igfx_nt4_flush_cr3();
+    if (!ext || numCpus <= 1UL) {
+        return;
+    }
+    if (numCpus > IGFX_MAX_CPUS) {
+        numCpus = IGFX_MAX_CPUS;
+    }
+
+    VideoPortZeroMemory(queued, sizeof(queued));
+    ext->TlbDone = 0;
+    igfx_mb();
+
+    oldIrql = KfRaiseIrql(DISPATCH_LEVEL);
+    for (cpu = 0; cpu < numCpus; cpu++) {
+        KeInitializeDpc(&ext->MtrrDpcs[cpu], igfx_nt4_tlb_dpc, ext);
+        KeSetTargetProcessorDpc(&ext->MtrrDpcs[cpu], (CCHAR)cpu);
+        if (KeInsertQueueDpc(&ext->MtrrDpcs[cpu], NULL, NULL)) {
+            queued[cpu] = 1u;
+            queued_count++;
+        }
+    }
+    if (queued_count != (LONG)numCpus) {
+        LONG expected_done = queued_count;
+        for (cpu = 0; cpu < numCpus; cpu++) {
+            if (queued[cpu] && KeRemoveQueueDpc(&ext->MtrrDpcs[cpu])) {
+                expected_done--;
+            }
+        }
+        KfLowerIrql(oldIrql);
+        while (ext->TlbDone < expected_done) {
+            VideoPortStallExecution(10u);
+        }
+        return;
+    }
+    KfLowerIrql(oldIrql);
+    {
+        ULONG spins;
+        for (spins = 0; spins < 100000UL && ext->TlbDone < (LONG)numCpus; spins++) {
+            VideoPortStallExecution(10u);
+        }
+    }
+}
+
+/* Set ONLY CR4.OSFXSR (bit 9, 0x200) on the current CPU.
+ * NEVER sets CR4.OSXMMEXCPT (bit 10) and NEVER executes any SSE/FP/ldmxcsr
+ * instruction in Ring 0. */
+static __inline VOID igfx_write_cr4(ULONG v) {
+    __asm__ __volatile__("movl %0, %%cr4" : : "r"(v) : "memory");
+}
+
+static ULONG igfx_nt4_set_osfxsr_local(VOID) {
+    ULONG cr4 = igfx_read_cr4();
+    if ((cr4 & 0x200UL) == 0UL) {
+        igfx_write_cr4(cr4 | 0x200UL);
+        cr4 = igfx_read_cr4();
+    }
+    return ((cr4 & 0x200UL) != 0UL) ? 1UL : 0UL;
+}
+
+static VOID NTAPI igfx_nt4_sse2_dpc(
+    PKDPC Dpc,
+    PVOID DeferredContext,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2)
+{
+    IGFX2K_EXT *ext = (IGFX2K_EXT *)DeferredContext;
+    ULONG cpu = (ULONG)(ULONG_PTR)SystemArgument1;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (igfx_nt4_set_osfxsr_local() && cpu < 32UL) {
+        igfx_atomic_or(&ext->Sse2Mask, (LONG)(1UL << cpu));
+    }
+    igfx_atomic_inc(&ext->Sse2Done);
+}
+
+static VOID igfx_record_dword(PVOID HwDeviceExtension, PWSTR name, ULONG val);
+
+static VOID igfx_nt4_enable_sse2_all_cpus(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
+    ULONG eax = 0UL, ebx = 0UL, ecx = 0UL, edx = 0UL;
+    ULONG numCpus, cpu, mask = 0UL, expectedMask;
+    LONG queued_count = 0;
+    UCHAR queued[IGFX_MAX_CPUS];
+    KIRQL oldIrql;
+
+    if (!ext || ext->Nt4Sse2Attempted) {
+        return;
+    }
+    ext->Nt4Sse2Attempted = TRUE;
+    ext->Nt4Sse2Active = FALSE;
+
+    if (!ext->Nt4EnableSse2) {
+        igfx_record_dword(HwDeviceExtension, L"DiagSse2", 0UL);
+        return;
+    }
+
+    igfx_cpuid(1UL, &eax, &ebx, &ecx, &edx);
+    if ((edx & ((1UL << 24) | (1UL << 25) | (1UL << 26))) !=
+        ((1UL << 24) | (1UL << 25) | (1UL << 26))) {
+        igfx_record_dword(HwDeviceExtension, L"DiagSse2", 0xE0000001UL);
+        return;
+    }
+
+    numCpus = (ULONG)(UCHAR)KeNumberProcessors;
+    if (numCpus == 0UL) numCpus = 1UL;
+    if (numCpus > IGFX_MAX_CPUS) numCpus = IGFX_MAX_CPUS;
+
+    if (numCpus <= 1UL) {
+        mask = igfx_nt4_set_osfxsr_local() ? 1UL : 0UL;
+    } else {
+        VideoPortZeroMemory(queued, sizeof(queued));
+        ext->Sse2Done = 0;
+        ext->Sse2Mask = 0;
+        igfx_mb();
+
+        oldIrql = KfRaiseIrql(DISPATCH_LEVEL);
+        for (cpu = 0; cpu < numCpus; cpu++) {
+            KeInitializeDpc(&ext->MtrrDpcs[cpu], igfx_nt4_sse2_dpc, ext);
+            KeSetTargetProcessorDpc(&ext->MtrrDpcs[cpu], (CCHAR)cpu);
+            if (KeInsertQueueDpc(&ext->MtrrDpcs[cpu], (PVOID)(ULONG_PTR)cpu, NULL)) {
+                queued[cpu] = 1u;
+                queued_count++;
+            }
+        }
+        if (queued_count != (LONG)numCpus) {
+            LONG expected_done = queued_count;
+            for (cpu = 0; cpu < numCpus; cpu++) {
+                if (queued[cpu] && KeRemoveQueueDpc(&ext->MtrrDpcs[cpu])) {
+                    expected_done--;
+                }
+            }
+            KfLowerIrql(oldIrql);
+            {
+                ULONG spins;
+                for (spins = 0; spins < 100000UL && ext->Sse2Done < expected_done; spins++) {
+                    VideoPortStallExecution(10u);
+                }
+            }
+            mask = (ULONG)ext->Sse2Mask;
+        } else {
+            KfLowerIrql(oldIrql);
+            {
+                ULONG spins;
+                for (spins = 0; spins < 100000UL && ext->Sse2Done < (LONG)numCpus; spins++) {
+                    VideoPortStallExecution(10u);
+                }
+            }
+            mask = (ULONG)ext->Sse2Mask;
+        }
+    }
+
+    expectedMask = (numCpus >= 32UL) ? 0xFFFFFFFFUL : ((1UL << numCpus) - 1UL);
+    ext->Nt4Sse2Active = (mask == expectedMask) ? TRUE : FALSE;
+    igfx_record_dword(HwDeviceExtension, L"DiagSse2",
+                      ((ext->Nt4Sse2Active ? 1UL : 0UL) << 31) |
+                      ((numCpus & 0xFFUL) << 16) |
+                      (mask & 0xFFFFUL));
 }
 
 /* Windows NT 4.0 (x86 non-PAE) VideoPortMapMemory sets PCD=1/PWT=1 (PAT3=UC)
@@ -1681,6 +1913,53 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
                                    igfx_reg_dword_cb, &disableMtrr);
     ext->EnableMtrrWc = (enableMtrr != 0UL && disableMtrr == 0UL) ? TRUE : FALSE;
 
+    ext->Nt4ShadowMode = 1UL;
+    ext->Nt4EnableOpenGLICD = 1UL;
+    ext->Nt4EnableSse2 = 0UL;
+    ext->Nt4EnableProfile = 0UL;
+#ifdef WINNT4
+    {
+        ULONG shadowMode = 1UL;
+        ULONG enableOgl = 1UL;
+        ULONG enableSse2 = 1UL;
+        ULONG enableProf = 0UL;
+        VP_STATUS stShadow, stOgl, stSse2, stProf;
+        ULONG cfgDiag;
+        stShadow = VideoPortGetRegistryParameters(HwDeviceExtension, L"ShadowMode", FALSE,
+                                                  igfx_reg_dword_cb, &shadowMode);
+        stOgl = VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableOpenGLICD", FALSE,
+                                               igfx_reg_dword_cb, &enableOgl);
+        stSse2 = VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableSse2", FALSE,
+                                                igfx_reg_dword_cb, &enableSse2);
+        stProf = VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableProfile", FALSE,
+                                                igfx_reg_dword_cb, &enableProf);
+        ext->Nt4ShadowMode = shadowMode ? 1UL : 0UL;
+        ext->Nt4EnableOpenGLICD = enableOgl ? 1UL : 0UL;
+        ext->Nt4EnableSse2 = enableSse2 ? 1UL : 0UL;
+        ext->Nt4EnableProfile = enableProf ? 1UL : 0UL;
+        cfgDiag = (ext->Nt4ShadowMode ? 1UL : 0UL) |
+                  (ext->Nt4EnableOpenGLICD ? 2UL : 0UL) |
+                  (ext->Nt4EnableSse2 ? 4UL : 0UL) |
+                  (ext->Nt4EnableProfile ? 8UL : 0UL) |
+                  ((stShadow == NO_ERROR ? 1UL : 0UL) << 8) |
+                  ((stOgl == NO_ERROR ? 1UL : 0UL) << 9) |
+                  ((stSse2 == NO_ERROR ? 1UL : 0UL) << 10) |
+                  ((stProf == NO_ERROR ? 1UL : 0UL) << 11);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4Cfg", cfgDiag);
+    }
+#else
+    {
+        ULONG enableOgl = 1UL;
+        ULONG enableProf = 0UL;
+        VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableOpenGLICD", FALSE,
+                                       igfx_reg_dword_cb, &enableOgl);
+        VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableProfile", FALSE,
+                                       igfx_reg_dword_cb, &enableProf);
+        ext->Nt4EnableOpenGLICD = enableOgl ? 1UL : 0UL;
+        ext->Nt4EnableProfile = enableProf ? 1UL : 0UL;
+    }
+#endif
+
     /* Do NOT call VideoPortInt10 here; CSRSS VDM is not initialized until
      * right before Igfx2kInitialize runs. */
     return NO_ERROR;
@@ -1879,6 +2158,9 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
                 ext->MtrrApplied = TRUE;
             }
         }
+#ifdef WINNT4
+        igfx_nt4_enable_sse2_all_cpus(HwDeviceExtension, ext);
+#endif
 
         ext->CurrentMode = req;
         igfx_record_diag(HwDeviceExtension, 200UL, (ULONG)m->ModeId);
@@ -1968,8 +2250,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         }
 
 #ifdef WINNT4
-        if (ext->MtrrApplied && ext->MtrrCov >= 0x100000UL &&
-            vramUs > 10000UL && vramUs != 0xFFFFFFFFUL) {
+        if (ext->MtrrApplied && ext->MtrrCov >= 0x100000UL) {
             ULONG wcLen = (len < ext->MtrrCov) ? len : ext->MtrrCov;
             ULONG pteBefore = 0UL, pteAfter = 0UL;
             ULONG pteFixed = igfx_nt4_enable_pte_wc(vmi->VideoRamBase, ext->VramBase,
@@ -1977,12 +2258,15 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
             igfx_record_dword(HwDeviceExtension, L"DiagPteBefore", pteBefore);
             igfx_record_dword(HwDeviceExtension, L"DiagPteAfter", pteAfter);
             igfx_record_dword(HwDeviceExtension, L"DiagPteFixed", pteFixed);
-            if (pteFixed > 0UL && vmi->FrameBufferLength >= 0x100000UL) {
-                ULONG vramUs2 = igfx_measure_vram_us(vmi->FrameBufferBase, 0x100000UL);
-                igfx_record_dword(HwDeviceExtension, L"DiagVramUs2", vramUs2);
-                if (vramUs2 != 0xFFFFFFFFUL && vramUs2 < 0x80000000UL &&
-                    (vramUs2 * 2UL) < vramUs) {
-                    mapMode = 5UL;
+            if (pteFixed > 0UL) {
+                igfx_nt4_flush_tlb_all_cpus(ext);
+                if (vmi->FrameBufferLength >= 0x100000UL) {
+                    ULONG vramUs2 = igfx_measure_vram_us(vmi->FrameBufferBase, 0x100000UL);
+                    igfx_record_dword(HwDeviceExtension, L"DiagVramUs2", vramUs2);
+                    if (vramUs2 != 0xFFFFFFFFUL && vramUs2 < 0x80000000UL &&
+                        (vramUs2 < 4000UL || (vramUs != 0xFFFFFFFFUL && (vramUs2 * 2UL) < vramUs))) {
+                        mapMode = 5UL;
+                    }
                 }
             }
         }
@@ -2133,6 +2417,20 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
             return TRUE;
         }
 
+#ifdef WINNT4
+        if (ext->MtrrApplied && shareMem->ViewOffset < ext->MtrrCov &&
+            (shareMem->ProcessHandle == NULL ||
+             shareMem->ProcessHandle == (HANDLE)(ULONG_PTR)-1)) {
+            ULONG maxWc = ext->MtrrCov - shareMem->ViewOffset;
+            ULONG wcLen = (len < maxWc) ? len : maxWc;
+            if (wcLen >= 0x1000UL &&
+                igfx_nt4_enable_pte_wc(va, ext->VramBase + shareMem->ViewOffset,
+                                       wcLen, NULL, NULL) > 0UL) {
+                igfx_nt4_flush_tlb_all_cpus(ext);
+            }
+        }
+#endif
+
         shareInfo->SharedViewOffset = shareMem->ViewOffset;
         shareInfo->SharedViewSize = len;
         shareInfo->VirtualAddress = va;
@@ -2196,6 +2494,56 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
             info->HasVirtual16 = ext->HasVirtual16 ? 1UL : 0UL;
         }
         sb->Information = sizeof(IGFX_NATIVE_MODE_INFO);
+        sb->Status = NO_ERROR;
+        return TRUE;
+    }
+
+    case IOCTL_IGFX_QUERY_NT4_CONFIG: {
+        IGFX_NT4_CONFIG *cfg;
+        if (Vrp->OutputBufferLength < (2UL * sizeof(ULONG)) || !Vrp->OutputBuffer) {
+            sb->Status = ERROR_INSUFFICIENT_BUFFER;
+            return TRUE;
+        }
+#ifdef WINNT4
+        igfx_nt4_enable_sse2_all_cpus(HwDeviceExtension, ext);
+#endif
+        cfg = (IGFX_NT4_CONFIG *)Vrp->OutputBuffer;
+        cfg->ShadowMode = ext->Nt4ShadowMode ? 1UL : 0UL;
+        cfg->EnableOpenGLICD = ext->Nt4EnableOpenGLICD ? 1UL : 0UL;
+        if (Vrp->OutputBufferLength >= 3UL * sizeof(ULONG)) {
+            cfg->EnableSse2 = ext->Nt4Sse2Active ? 1UL : 0UL;
+            if (Vrp->OutputBufferLength >= sizeof(IGFX_NT4_CONFIG)) {
+                cfg->EnableProfile = ext->Nt4EnableProfile ? 1UL : 0UL;
+                sb->Information = sizeof(IGFX_NT4_CONFIG);
+            } else {
+                sb->Information = 3UL * sizeof(ULONG);
+            }
+        } else {
+            sb->Information = 2UL * sizeof(ULONG);
+        }
+        sb->Status = NO_ERROR;
+        return TRUE;
+    }
+
+    case IOCTL_IGFX_RECORD_NT4_DIAG: {
+        const IGFX_NT4_DIAG *d;
+        if (Vrp->InputBufferLength < sizeof(IGFX_NT4_DIAG) || !Vrp->InputBuffer) {
+            sb->Status = ERROR_INSUFFICIENT_BUFFER;
+            return TRUE;
+        }
+        d = (const IGFX_NT4_DIAG *)Vrp->InputBuffer;
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4Mode", d->ModeWH);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4BppPitch", d->BppPitch);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4Pdev", d->PdevSizes);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4Req", d->ReqWHBpp);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4ShadowMode", d->ShadowMode);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4Hooks", d->HookMask);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4EngFail", d->EngFailMask);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4FailInfo", d->LastFailInfo);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4TextStats", d->TextStats);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4RectStats", d->RectStats);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4CopyStats", d->CopyStats);
+        igfx_record_dword(HwDeviceExtension, L"DiagNt4MissMask", d->MissMask);
         sb->Status = NO_ERROR;
         return TRUE;
     }

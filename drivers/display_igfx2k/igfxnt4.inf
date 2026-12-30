@@ -1,5 +1,6 @@
-; igfxnt4.inf - Windows NT 4.0 Display Driver for ReBIOS Intel Integrated Graphics (VBE/GOP + WC MTRR)
-; Pairs igfxnt4.sys (VideoPort miniport) with Windows NT 4.0 in-box framebuf.dll
+; igfxnt4.inf - Windows NT 4.0 Display Driver for ReBIOS Intel Integrated Graphics
+; Pairs igfxnt4.sys (VideoPort miniport) with igfxnt4d.dll (2D shadow + OpenGL ICD escape)
+; and igfxglnt4.dll (4-core SSE2 OpenGL 1.1+ ICD)
 
 [Version]
 Signature="$Windows NT$"
@@ -25,10 +26,14 @@ igfxnt4.Miniport=12
 %Igfx.DeviceDesc% = igfxnt4, *PNP0900
 
 [igfxnt4]
-CopyFiles=igfxnt4.Miniport
+CopyFiles=igfxnt4.Miniport,igfxnt4.Display
 
 [igfxnt4.Miniport]
 igfxnt4.sys
+
+[igfxnt4.Display]
+igfxnt4d.dll
+igfxglnt4.dll
 
 [igfxnt4.Services]
 AddService = igfxnt4, 0x00000002, igfxnt4_Service_Inst, igfxnt4_EventLog_Inst
@@ -51,15 +56,26 @@ HKR,,TypesSupported,0x00010001,7
 AddReg = igfxnt4_SoftwareDeviceSettings
 
 [igfxnt4_SoftwareDeviceSettings]
-HKR,, InstalledDisplayDrivers, 0x00010000, framebuf
+HKR,, InstalledDisplayDrivers, 0x00010000, igfxnt4d
 HKR,, VgaCompatible,           0x00010001, 0
 HKR,, EnableMtrrWc,            0x00010001, 1
+HKR,, ShadowMode,              0x00010001, 1
+HKR,, EnableOpenGLICD,         0x00010001, 1
+HKR,, EnableSse2,              0x00010001, 1
+HKR,, EnableProfile,           0x00010001, 0
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers","igfxglnt4",0x00000000,"igfxglnt4.dll"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxglnt4","Dll",0x00000000,"igfxglnt4"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxglnt4","Version",0x00010001,2
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxglnt4","DriverVersion",0x00010001,1
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\igfxglnt4","Flags",0x00010001,1
 
 [SourceDisksNames]
 1 = %DiskName%,,
 
 [SourceDisksFiles]
 igfxnt4.sys = 1
+igfxnt4d.dll = 1
+igfxglnt4.dll = 1
 
 [Strings]
 Mfg             = "ReBIOS Retro Drivers"

@@ -90,6 +90,14 @@ def get_os_cfg(board: dict, target_os: str) -> dict:
     if target_os == "winxp64":
         cfg = dict(board["os"]["win2k"])
         cfg.update(board["os"]["winxp64"])
+        if "payload" not in board["os"]["winxp64"]:
+            expanded = []
+            has_wow32 = any(e[0].lower() == "igfxgl32.dll" for e in cfg["payload"])
+            for e in cfg["payload"]:
+                expanded.append(e)
+                if e[0].lower() == "igfxgl2k.dll" and not has_wow32:
+                    expanded.append(["igfxgl32.dll", e[1], e[2], False])
+            cfg["payload"] = expanded
         return cfg
     return dict(board["os"][target_os])
 

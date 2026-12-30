@@ -13,6 +13,7 @@ import sys
 
 
 def convert_inf_to_xp64(text: str) -> str:
+    has_ogl_icd = "igfxgl2k.dll=1" in text.lower()
     lines = text.splitlines()
     # First pass: inspect [Manufacturer] entries
     cur_sec = ""
@@ -67,6 +68,35 @@ def convert_inf_to_xp64(text: str) -> str:
 
         if skip_section:
             continue
+
+        if has_ogl_icd:
+            if cur_sec == "destinationdirs" and st.lower() == "igfx2k.copydll=11":
+                out_lines.append(raw)
+                out_lines.append("Igfx2k.CopyWow64=16425")
+                continue
+            if cur_sec == "sourcedisksfiles" and st.lower() == "igfxgl2k.dll=1":
+                out_lines.append(raw)
+                out_lines.append("igfxgl32.dll=1")
+                continue
+            if cur_sec == "igfx2k.install" and st.lower() == "copyfiles=igfx2k.copy,igfx2k.copydll":
+                out_lines.append("CopyFiles=Igfx2k.Copy,Igfx2k.CopyDll,Igfx2k.CopyWow64")
+                continue
+            if cur_sec == "igfx2k.copydll" and st.lower().startswith("igfxgl2k.dll"):
+                out_lines.append(raw)
+                out_lines.append("")
+                out_lines.append("[Igfx2k.CopyWow64]")
+                out_lines.append("igfxgl2k.dll,igfxgl32.dll,,0x00000004")
+                continue
+            if cur_sec == "igfx2k.openglreg" and '"flags"' in st.lower():
+                out_lines.append(raw)
+                out_lines.extend([
+                    'HKLM,"SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\OpenGLDrivers","igfxgl2k",%REG_SZ%,"igfxgl2k.dll"',
+                    'HKLM,"SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\OpenGLDrivers\\igfxgl2k","Dll",%REG_SZ%,"igfxgl2k"',
+                    'HKLM,"SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\OpenGLDrivers\\igfxgl2k","Version",%REG_DWORD%,2',
+                    'HKLM,"SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\OpenGLDrivers\\igfxgl2k","DriverVersion",%REG_DWORD%,1',
+                    'HKLM,"SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\OpenGLDrivers\\igfxgl2k","Flags",%REG_DWORD%,1',
+                ])
+                continue
 
         if cur_sec == "manufacturer" and st and "=" in st:
             lhs, rhs = raw.split("=", 1)

@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * igfxnt4d.rc - Windows NT 4.0 Display Driver Resources
+ *
+ * Includes the exact 18-byte RT_RCDATA ID 1 resource matching NT 4.0
+ * framebuf.dll (display metrics) and standard NT 4.0 VS_VERSION_INFO.
+ */
+
+#include <winver.h>
+
+#ifndef LANG_ENGLISH
+#define LANG_ENGLISH        0x09
+#define SUBLANG_ENGLISH_US  0x01
+#endif
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+1 RCDATA
+BEGIN
+    17, 17, 2, 2, 1, 1, 0, 1, 1
+END
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION    4,0,0,1
+PRODUCTVERSION 4,0,0,1
+FILEFLAGSMASK  0x3fL
+FILEFLAGS      0x0L
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_DRV
+FILESUBTYPE    VFT2_DRV_DISPLAY
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "ReBIOS Retro Drivers\0"
+            VALUE "FileDescription",  "ReBIOS Intel Integrated Graphics Display Driver\0"
+            VALUE "FileVersion",      "4.00\0"
+            VALUE "InternalName",     "igfxnt4d.dll\0"
+            VALUE "OriginalFilename", "igfxnt4d.dll\0"
+            VALUE "ProductName",      "ReBIOS Retro Drivers for Windows NT 4.0\0"
+            VALUE "ProductVersion",   "4.00\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
