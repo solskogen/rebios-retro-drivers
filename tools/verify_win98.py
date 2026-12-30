@@ -160,28 +160,52 @@ WIN98_USER_WHITELIST = {
         "CloseHandle",
         "CopyFileA",
         "CreateDirectoryA",
+        "CreateEventA",
         "CreateFileA",
+        "CreateMutexA",
         "CreateProcessA",
+        "CreateThread",
+        "DeleteCriticalSection",
         "DeleteFileA",
         "DeviceIoControl",
         "DisableThreadLibraryCalls",
+        "EnterCriticalSection",
         "ExitProcess",
         "FindClose",
         "FindFirstFileA",
         "FindNextFileA",
         "GetCommandLineA",
         "GetCurrentProcessId",
+        "GetCurrentThreadId",
         "GetFileSize",
         "GetLastError",
         "GetModuleHandleA",
         "GetPrivateProfileStringA",
+        "GetProcessHeap",
         "GetShortPathNameA",
+        "GetSystemInfo",
         "GetTickCount",
         "GetWindowsDirectoryA",
+        "HeapAlloc",
+        "HeapFree",
+        "HeapReAlloc",
+        "InitializeCriticalSection",
+        "LeaveCriticalSection",
         "MoveFileA",
+        "QueryPerformanceCounter",
+        "QueryPerformanceFrequency",
+        "ReadFile",
+        "ReleaseMutex",
+        "ResetEvent",
         "SetErrorMode",
+        "SetEvent",
         "SetFileAttributesA",
+        "SetFilePointer",
         "Sleep",
+        "TlsAlloc",
+        "TlsFree",
+        "TlsGetValue",
+        "TlsSetValue",
         "WaitForSingleObject",
         "WriteFile",
         "WritePrivateProfileStringA",
@@ -189,18 +213,22 @@ WIN98_USER_WHITELIST = {
         "lstrcmpiA",
     },
     "user32.dll": {
+        "ClientToScreen",
         "CreateWindowExA",
         "DefWindowProcA",
         "DestroyWindow",
         "DispatchMessageA",
         "EnableWindow",
         "ExitWindowsEx",
+        "GetClientRect",
         "GetDlgItem",
         "GetMessageA",
         "GetSysColor",
         "GetSysColorBrush",
         "GetSystemMetrics",
         "IsDialogMessageA",
+        "IsIconic",
+        "IsWindowVisible",
         "LoadCursorA",
         "LoadIconA",
         "MessageBoxA",
@@ -213,11 +241,23 @@ WIN98_USER_WHITELIST = {
         "ShowWindow",
         "TranslateMessage",
         "UpdateWindow",
+        "WindowFromDC",
     },
     "gdi32.dll": {
+        "BitBlt",
+        "CreateCompatibleDC",
+        "CreateDIBSection",
+        "DeleteDC",
+        "DeleteObject",
+        "ExtEscape",
+        "GetClipBox",
+        "GetDCOrgEx",
+        "GetMapMode",
         "GetStockObject",
+        "SelectObject",
         "SetBkColor",
         "SetBkMode",
+        "SetDIBitsToDevice",
     },
     "advapi32.dll": {
         "RegCloseKey",
@@ -423,6 +463,48 @@ def _verify_pe_common(path, whitelist, expected_subsys, subsys_label, require_re
                             exp_names.append(read_cstr(data, soff))
                 if "DriverInit" not in exp_names:
                     errors.append(f"vmhal9x.dll missing undecorated DriverInit export (got {exp_names})")
+
+    if bname == "igfxgl98.dll":
+        if exp_rva == 0 or exp_size == 0:
+            errors.append("igfxgl98.dll missing export directory")
+        else:
+            eoff = rva_to_off(exp_rva, sections)
+            if eoff is None or eoff + 40 > len(data):
+                errors.append("Cannot map igfxgl98.dll export directory RVA")
+            else:
+                num_names = struct.unpack_from("<I", data, eoff + 24)[0]
+                names_rva = struct.unpack_from("<I", data, eoff + 32)[0]
+                noff = rva_to_off(names_rva, sections)
+                exp_names = set()
+                if noff is not None:
+                    for ni in range(num_names):
+                        srva = struct.unpack_from("<I", data, noff + ni * 4)[0]
+                        soff = rva_to_off(srva, sections)
+                        if soff is not None:
+                            exp_names.add(read_cstr(data, soff))
+                required_icd = {
+                    "DrvCopyContext",
+                    "DrvCreateContext",
+                    "DrvCreateLayerContext",
+                    "DrvDeleteContext",
+                    "DrvDescribeLayerPlane",
+                    "DrvDescribePixelFormat",
+                    "DrvGetLayerPaletteEntries",
+                    "DrvGetProcAddress",
+                    "DrvRealizeLayerPalette",
+                    "DrvReleaseContext",
+                    "DrvSetCallbackProcs",
+                    "DrvSetContext",
+                    "DrvSetLayerPaletteEntries",
+                    "DrvSetPixelFormat",
+                    "DrvShareLists",
+                    "DrvSwapBuffers",
+                    "DrvSwapLayerBuffers",
+                    "DrvValidateVersion",
+                }
+                missing = sorted(required_icd - exp_names)
+                if missing:
+                    errors.append(f"igfxgl98.dll missing required OpenGL ICD exports: {missing}")
 
     if bname == "x2lirq98.pci":
         if imports_summary:

@@ -28,6 +28,7 @@
 #include <ntddvdeo.h>
 #include "d3dnthal.h"
 #include "igfx_d3d_rast.h"
+#include "igfx_blt32.h"
 
 #ifndef DDI_DRIVER_VERSION_NT5
 #define DDI_DRIVER_VERSION_NT5 0x00030000UL
@@ -288,291 +289,19 @@ static BOOLEAN igfx_detect_sse41(VOID) {
 #endif
 
 static __inline VOID igfx_copy_wc_row(VOID *dst, const VOID *src, ULONG dwords) {
-#ifdef _WIN64
-    BYTE *d = (BYTE *)dst;
-    const BYTE *s = (const BYTE *)src;
-    if (dwords == 0UL) {
-        return;
-    }
-    if ((((ULONG_PTR)d) & 3u) != 0u) {
-        SIZE_T count = (SIZE_T)dwords;
-        __asm__ __volatile__(
-            "cld\n\t"
-            "rep movsl"
-            : "+D"(d), "+S"(s), "+c"(count)
-            :
-            : "memory", "cc");
-        return;
-    }
-    /* Align destination to 16 bytes for movntdq */
-    while (dwords > 0UL && (((ULONG_PTR)d) & 15u) != 0u) {
-        *(ULONG *)d = *(const ULONG *)s;
-        d += 4;
-        s += 4;
-        dwords--;
-    }
-    {
-        SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
-        if (blocks64 != 0u) {
-            __asm__ __volatile__(
-                "1:\n\t"
-                "movdqu (%1), %%xmm0\n\t"
-                "movdqu 16(%1), %%xmm1\n\t"
-                "movdqu 32(%1), %%xmm2\n\t"
-                "movdqu 48(%1), %%xmm3\n\t"
-                "movntdq %%xmm0, (%0)\n\t"
-                "movntdq %%xmm1, 16(%0)\n\t"
-                "movntdq %%xmm2, 32(%0)\n\t"
-                "movntdq %%xmm3, 48(%0)\n\t"
-                "add $64, %0\n\t"
-                "add $64, %1\n\t"
-                "dec %2\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(s), "+r"(blocks64)
-                :
-                : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
-            dwords &= 15UL;
-        }
-    }
-    {
-        SIZE_T blocks16 = (SIZE_T)(dwords >> 2);
-        if (blocks16 != 0u) {
-            __asm__ __volatile__(
-                "1:\n\t"
-                "movdqu (%1), %%xmm0\n\t"
-                "movntdq %%xmm0, (%0)\n\t"
-                "add $16, %0\n\t"
-                "add $16, %1\n\t"
-                "dec %2\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(s), "+r"(blocks16)
-                :
-                : "xmm0", "memory", "cc");
-            dwords &= 3UL;
-        }
-    }
-    while (dwords > 0UL) {
-        *(ULONG *)d = *(const ULONG *)s;
-        d += 4;
-        s += 4;
-        dwords--;
-    }
-#else
-    SIZE_T count = (SIZE_T)dwords;
-    if (count == 0u) {
-        return;
-    }
-    __asm__ __volatile__(
-        "cld\n\t"
-        "rep movsl"
-        : "+D"(dst), "+S"(src), "+c"(count)
-        :
-        : "memory", "cc");
-#endif
+    igfx_copy_wc_dwords(dst, src, (uint32_t)dwords);
 }
 
 static __inline VOID igfx_ram_copy_dwords(VOID *dst, const VOID *src, ULONG dwords) {
-#ifdef _WIN64
-    BYTE *d = (BYTE *)dst;
-    const BYTE *s = (const BYTE *)src;
-    if (dwords == 0UL) {
-        return;
-    }
-    {
-        SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
-        if (blocks64 != 0u) {
-            __asm__ __volatile__(
-                "1:\n\t"
-                "movdqu (%1), %%xmm0\n\t"
-                "movdqu 16(%1), %%xmm1\n\t"
-                "movdqu 32(%1), %%xmm2\n\t"
-                "movdqu 48(%1), %%xmm3\n\t"
-                "movdqu %%xmm0, (%0)\n\t"
-                "movdqu %%xmm1, 16(%0)\n\t"
-                "movdqu %%xmm2, 32(%0)\n\t"
-                "movdqu %%xmm3, 48(%0)\n\t"
-                "add $64, %0\n\t"
-                "add $64, %1\n\t"
-                "dec %2\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(s), "+r"(blocks64)
-                :
-                : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
-            dwords &= 15UL;
-        }
-    }
-    {
-        SIZE_T blocks16 = (SIZE_T)(dwords >> 2);
-        if (blocks16 != 0u) {
-            __asm__ __volatile__(
-                "1:\n\t"
-                "movdqu (%1), %%xmm0\n\t"
-                "movdqu %%xmm0, (%0)\n\t"
-                "add $16, %0\n\t"
-                "add $16, %1\n\t"
-                "dec %2\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(s), "+r"(blocks16)
-                :
-                : "xmm0", "memory", "cc");
-            dwords &= 3UL;
-        }
-    }
-    while (dwords > 0UL) {
-        *(ULONG *)d = *(const ULONG *)s;
-        d += 4;
-        s += 4;
-        dwords--;
-    }
-#else
-    SIZE_T count = (SIZE_T)dwords;
-    if (count == 0u) {
-        return;
-    }
-    __asm__ __volatile__(
-        "cld\n\t"
-        "rep movsl"
-        : "+D"(dst), "+S"(src), "+c"(count)
-        :
-        : "memory", "cc");
-#endif
+    igfxnt4_copy_dwords(dst, src, (uint32_t)dwords);
 }
 
 static __inline VOID igfx_ram_fill_dwords(VOID *dst, ULONG color, ULONG dwords) {
-#ifdef _WIN64
-    BYTE *d = (BYTE *)dst;
-    if (dwords == 0UL) {
-        return;
-    }
-    if (dwords >= 4UL) {
-        SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
-        SIZE_T blocks16;
-        if (blocks64 != 0u) {
-            __asm__ __volatile__(
-                "movd %2, %%xmm0\n\t"
-                "pshufd $0, %%xmm0, %%xmm0\n\t"
-                "1:\n\t"
-                "movdqu %%xmm0, (%0)\n\t"
-                "movdqu %%xmm0, 16(%0)\n\t"
-                "movdqu %%xmm0, 32(%0)\n\t"
-                "movdqu %%xmm0, 48(%0)\n\t"
-                "add $64, %0\n\t"
-                "dec %1\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(blocks64)
-                : "r"(color)
-                : "xmm0", "memory", "cc");
-            dwords &= 15UL;
-        }
-        blocks16 = (SIZE_T)(dwords >> 2);
-        if (blocks16 != 0u) {
-            __asm__ __volatile__(
-                "movd %2, %%xmm0\n\t"
-                "pshufd $0, %%xmm0, %%xmm0\n\t"
-                "1:\n\t"
-                "movdqu %%xmm0, (%0)\n\t"
-                "add $16, %0\n\t"
-                "dec %1\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(blocks16)
-                : "r"(color)
-                : "xmm0", "memory", "cc");
-            dwords &= 3UL;
-        }
-    }
-    while (dwords > 0UL) {
-        *(ULONG *)d = color;
-        d += 4;
-        dwords--;
-    }
-#else
-    SIZE_T count = (SIZE_T)dwords;
-    if (count == 0u) {
-        return;
-    }
-    __asm__ __volatile__(
-        "cld\n\t"
-        "rep stosl"
-        : "+D"(dst), "+c"(count)
-        : "a"(color)
-        : "memory", "cc");
-#endif
+    igfxnt4_fill_dwords(dst, (uint32_t)color, (uint32_t)dwords);
 }
 
-static __inline VOID igfx_fill_wc_dwords(VOID *dst, ULONG color, ULONG dwords) {
-#ifdef _WIN64
-    BYTE *d = (BYTE *)dst;
-    if (dwords == 0UL) {
-        return;
-    }
-    if ((((ULONG_PTR)d) & 3u) != 0u) {
-        SIZE_T count = (SIZE_T)dwords;
-        __asm__ __volatile__(
-            "cld\n\t"
-            "rep stosl"
-            : "+D"(d), "+c"(count)
-            : "a"(color)
-            : "memory", "cc");
-        return;
-    }
-    while (dwords > 0UL && (((ULONG_PTR)d) & 15u) != 0u) {
-        *(ULONG *)d = color;
-        d += 4;
-        dwords--;
-    }
-    if (dwords >= 4UL) {
-        SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
-        SIZE_T blocks16;
-        if (blocks64 != 0u) {
-            __asm__ __volatile__(
-                "movd %2, %%xmm0\n\t"
-                "pshufd $0, %%xmm0, %%xmm0\n\t"
-                "1:\n\t"
-                "movntdq %%xmm0, (%0)\n\t"
-                "movntdq %%xmm0, 16(%0)\n\t"
-                "movntdq %%xmm0, 32(%0)\n\t"
-                "movntdq %%xmm0, 48(%0)\n\t"
-                "add $64, %0\n\t"
-                "dec %1\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(blocks64)
-                : "r"(color)
-                : "xmm0", "memory", "cc");
-            dwords &= 15UL;
-        }
-        blocks16 = (SIZE_T)(dwords >> 2);
-        if (blocks16 != 0u) {
-            __asm__ __volatile__(
-                "movd %2, %%xmm0\n\t"
-                "pshufd $0, %%xmm0, %%xmm0\n\t"
-                "1:\n\t"
-                "movntdq %%xmm0, (%0)\n\t"
-                "add $16, %0\n\t"
-                "dec %1\n\t"
-                "jnz 1b"
-                : "+r"(d), "+r"(blocks16)
-                : "r"(color)
-                : "xmm0", "memory", "cc");
-            dwords &= 3UL;
-        }
-    }
-    while (dwords > 0UL) {
-        *(ULONG *)d = color;
-        d += 4;
-        dwords--;
-    }
-#else
-    SIZE_T count = (SIZE_T)dwords;
-    if (count == 0u) {
-        return;
-    }
-    __asm__ __volatile__(
-        "cld\n\t"
-        "rep stosl"
-        : "+D"(dst), "+c"(count)
-        : "a"(color)
-        : "memory", "cc");
-#endif
+static __inline VOID igfx_fill_wc_dwords_ul(VOID *dst, ULONG color, ULONG dwords) {
+    igfx_fill_wc_dwords(dst, (uint32_t)color, (uint32_t)dwords);
 }
 
 static __inline VOID igfx_fill_bytes_row(
@@ -588,7 +317,7 @@ static __inline VOID igfx_fill_bytes_row(
     }
     if (bpp == 32u) {
         if (isWc) {
-            igfx_fill_wc_dwords(d, color, pixels);
+            igfx_fill_wc_dwords_ul(d, color, pixels);
         } else {
             igfx_ram_fill_dwords(d, color, pixels);
         }
@@ -606,7 +335,7 @@ static __inline VOID igfx_fill_bytes_row(
         dwords = pixels >> 1;
         if (dwords > 0UL) {
             if (isWc) {
-                igfx_fill_wc_dwords(d, c32, dwords);
+                igfx_fill_wc_dwords_ul(d, c32, dwords);
             } else {
                 igfx_ram_fill_dwords(d, c32, dwords);
             }
@@ -629,7 +358,7 @@ static __inline VOID igfx_fill_bytes_row(
         dwords = pixels >> 2;
         if (dwords > 0UL) {
             if (isWc) {
-                igfx_fill_wc_dwords(d, c32, dwords);
+                igfx_fill_wc_dwords_ul(d, c32, dwords);
             } else {
                 igfx_ram_fill_dwords(d, c32, dwords);
             }
@@ -892,26 +621,19 @@ static __inline BOOLEAN igfx_normalize_clip_rect(
     const RECTL *in,
     RECTL *out)
 {
-    LONG l = in->left;
-    LONG t = in->top;
-    LONG r = in->right;
-    LONG b = in->bottom;
-
-    if (l > r) { LONG tmp = l; l = r; r = tmp; }
-    if (t > b) { LONG tmp = t; t = b; b = tmp; }
-
-    if (l < 0) l = 0;
-    if (t < 0) t = 0;
-    if (r > cx) r = cx;
-    if (b > cy) b = cy;
-
-    if (l >= r || t >= b) {
+    IGFXNT4_RECT a, b;
+    if (!in || !out) return FALSE;
+    a.left = (int32_t)in->left;
+    a.top = (int32_t)in->top;
+    a.right = (int32_t)in->right;
+    a.bottom = (int32_t)in->bottom;
+    if (!igfxnt4_norm_clip_rect((int32_t)cx, (int32_t)cy, &a, &b)) {
         return FALSE;
     }
-    out->left = l;
-    out->top = t;
-    out->right = r;
-    out->bottom = b;
+    out->left = b.left;
+    out->top = b.top;
+    out->right = b.right;
+    out->bottom = b.bottom;
     return TRUE;
 }
 
@@ -920,35 +642,38 @@ static __inline BOOLEAN igfx_intersect_rect(
     const RECTL *b,
     RECTL *out)
 {
-    LONG l = (a->left > b->left) ? a->left : b->left;
-    LONG t = (a->top > b->top) ? a->top : b->top;
-    LONG r = (a->right < b->right) ? a->right : b->right;
-    LONG bt = (a->bottom < b->bottom) ? a->bottom : b->bottom;
-    if (l >= r || t >= bt) {
+    IGFXNT4_RECT ra, rb, ro;
+    if (!a || !b || !out) return FALSE;
+    ra.left = (int32_t)a->left; ra.top = (int32_t)a->top;
+    ra.right = (int32_t)a->right; ra.bottom = (int32_t)a->bottom;
+    rb.left = (int32_t)b->left; rb.top = (int32_t)b->top;
+    rb.right = (int32_t)b->right; rb.bottom = (int32_t)b->bottom;
+    if (!igfxnt4_intersect_rect(&ra, &rb, &ro)) {
         return FALSE;
     }
-    out->left = l;
-    out->top = t;
-    out->right = r;
-    out->bottom = bt;
+    out->left = ro.left;
+    out->top = ro.top;
+    out->right = ro.right;
+    out->bottom = ro.bottom;
     return TRUE;
 }
 
 static VOID igfx_rect_union(RECTL *acc, BOOLEAN *have, const RECTL *r) {
-    LONG l, t, ri, b;
-    if (!r) return;
-    l = r->left; t = r->top; ri = r->right; b = r->bottom;
-    if (l > ri) { LONG tmp = l; l = ri; ri = tmp; }
-    if (t > b) { LONG tmp = t; t = b; b = tmp; }
-    if (l == ri || t == b) return;
-    if (!*have) {
-        acc->left = l; acc->top = t; acc->right = ri; acc->bottom = b;
+    IGFXNT4_RECT racc = { 0, 0, 0, 0 }, rr;
+    int h;
+    if (!acc || !have || !r) return;
+    h = *have ? 1 : 0;
+    if (h) {
+        racc.left = (int32_t)acc->left; racc.top = (int32_t)acc->top;
+        racc.right = (int32_t)acc->right; racc.bottom = (int32_t)acc->bottom;
+    }
+    rr.left = (int32_t)r->left; rr.top = (int32_t)r->top;
+    rr.right = (int32_t)r->right; rr.bottom = (int32_t)r->bottom;
+    igfxnt4_rect_union(&racc, &h, &rr);
+    if (h) {
+        acc->left = racc.left; acc->top = racc.top;
+        acc->right = racc.right; acc->bottom = racc.bottom;
         *have = TRUE;
-    } else {
-        if (l < acc->left) acc->left = l;
-        if (t < acc->top) acc->top = t;
-        if (ri > acc->right) acc->right = ri;
-        if (b > acc->bottom) acc->bottom = b;
     }
 }
 
@@ -1055,14 +780,11 @@ static VOID igfx_present_virt_rect(
 
 static VOID igfx_flush_single_rect_nofence(IGFX_PDEV *ppdev, SURFOBJ *pso, const RECTL *prcl) {
     RECTL r;
-    ULONG srcStride, dstStride, minStride;
-    ULONG xByteOff, xByteEnd, dwords;
-    LONG y, rows;
-    const BYTE *src;
-    BYTE *dst;
+    IGFXNT4_RECT br;
+    ULONG srcStride, dstStride;
 
     if (!ppdev || !ppdev->bShadowActive || !ppdev->pjScreen ||
-        !pso || !pso->pvScan0 || pso->lDelta <= 0) {
+        !pso || !pso->pvScan0 || pso->lDelta <= 0 || !prcl) {
         return;
     }
     if (!igfx_normalize_clip_rect((LONG)ppdev->cxScreen, (LONG)ppdev->cyScreen, prcl, &r)) {
@@ -1070,30 +792,14 @@ static VOID igfx_flush_single_rect_nofence(IGFX_PDEV *ppdev, SURFOBJ *pso, const
     }
     srcStride = (ULONG)pso->lDelta;
     dstStride = (ULONG)ppdev->lDeltaScreen;
-    minStride = (srcStride < dstStride) ? srcStride : dstStride;
-    xByteOff = ((ULONG)r.left * ppdev->bytesPerPixel) & ~3UL;
-    xByteEnd = (((ULONG)r.right * ppdev->bytesPerPixel) + 3UL) & ~3UL;
-    if (xByteEnd > minStride) {
-        xByteEnd = minStride;
-    }
-    if (xByteEnd <= xByteOff) {
-        return;
-    }
-    dwords = (xByteEnd - xByteOff) >> 2;
-    rows = r.bottom - r.top;
-
-    src = (const BYTE *)pso->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)srcStride + xByteOff;
-    dst = ppdev->pjScreen + ppdev->virtPrimaryOff + (SIZE_T)(ULONG)r.top * (SIZE_T)dstStride + xByteOff;
-
-    if (xByteOff == 0UL && xByteEnd == dstStride && srcStride == dstStride) {
-        igfx_copy_wc_row(dst, src, dwords * (ULONG)rows);
-    } else {
-        for (y = 0; y < rows; y++) {
-            igfx_copy_wc_row(dst, src, dwords);
-            src += srcStride;
-            dst += dstStride;
-        }
-    }
+    br.left = (int32_t)r.left;
+    br.top = (int32_t)r.top;
+    br.right = (int32_t)r.right;
+    br.bottom = (int32_t)r.bottom;
+    igfxnt4_flush_rect_mem(ppdev->pjScreen + ppdev->virtPrimaryOff, (uint32_t)dstStride,
+                           (const uint8_t *)pso->pvScan0, (uint32_t)srcStride,
+                           (int32_t)ppdev->cxScreen, (int32_t)ppdev->cyScreen,
+                           (uint32_t)ppdev->bytesPerPixel, &br);
 
     if (ppdev->bVirtualMode) {
         igfx_present_virt_rect(ppdev, (const BYTE *)pso->pvScan0, srcStride,
@@ -1102,37 +808,32 @@ static VOID igfx_flush_single_rect_nofence(IGFX_PDEV *ppdev, SURFOBJ *pso, const
 }
 
 static VOID igfx_queue_dirty_rect(IGFX_PDEV *ppdev, const RECTL *r) {
-    ULONG i;
+    IGFXNT4_RECT tmp[IGFX_MAX_DIRTY];
+    IGFXNT4_RECT nr;
+    uint32_t i, cnt;
     if (!ppdev || !r || r->left >= r->right || r->top >= r->bottom) {
         return;
     }
-    for (i = 0; i < ppdev->cDirty; i++) {
-        RECTL *d = &ppdev->arclDirty[i];
-        if (r->left <= d->right + 16 && r->right + 16 >= d->left &&
-            r->top <= d->bottom + 16 && r->bottom + 16 >= d->top) {
-            if (r->left < d->left) d->left = r->left;
-            if (r->top < d->top) d->top = r->top;
-            if (r->right > d->right) d->right = r->right;
-            if (r->bottom > d->bottom) d->bottom = r->bottom;
-            return;
-        }
+    cnt = (uint32_t)ppdev->cDirty;
+    if (cnt > IGFX_MAX_DIRTY) cnt = IGFX_MAX_DIRTY;
+    for (i = 0u; i < cnt; i++) {
+        tmp[i].left = (int32_t)ppdev->arclDirty[i].left;
+        tmp[i].top = (int32_t)ppdev->arclDirty[i].top;
+        tmp[i].right = (int32_t)ppdev->arclDirty[i].right;
+        tmp[i].bottom = (int32_t)ppdev->arclDirty[i].bottom;
     }
-    if (ppdev->cDirty < IGFX_MAX_DIRTY) {
-        ppdev->arclDirty[ppdev->cDirty++] = *r;
-        return;
+    nr.left = (int32_t)r->left;
+    nr.top = (int32_t)r->top;
+    nr.right = (int32_t)r->right;
+    nr.bottom = (int32_t)r->bottom;
+    igfx_dirty_coalesce_rect(tmp, &cnt, IGFX_MAX_DIRTY, 16, &nr);
+    for (i = 0u; i < cnt; i++) {
+        ppdev->arclDirty[i].left = tmp[i].left;
+        ppdev->arclDirty[i].top = tmp[i].top;
+        ppdev->arclDirty[i].right = tmp[i].right;
+        ppdev->arclDirty[i].bottom = tmp[i].bottom;
     }
-    {
-        RECTL u = *r;
-        for (i = 0; i < ppdev->cDirty; i++) {
-            const RECTL *d = &ppdev->arclDirty[i];
-            if (d->left < u.left) u.left = d->left;
-            if (d->top < u.top) u.top = d->top;
-            if (d->right > u.right) u.right = d->right;
-            if (d->bottom > u.bottom) u.bottom = d->bottom;
-        }
-        ppdev->arclDirty[0] = u;
-        ppdev->cDirty = 1u;
-    }
+    ppdev->cDirty = (ULONG)cnt;
 }
 
 static VOID igfx_flush_pending(IGFX_PDEV *ppdev, SURFOBJ *pso) {
@@ -2102,9 +1803,7 @@ static BOOLEAN igfx_fast_solid_fill32(
     ULONG color)
 {
     RECTL r;
-    LONG y, rows;
-    ULONG dwords, stride;
-    BYTE *dst;
+    IGFXNT4_RECT br;
 
     if (!ppdev || !pso || !pso->pvScan0 || pso->lDelta <= 0 || !prclTrg ||
         ppdev->ulBitCount != 32u || pso->iBitmapFormat != BMF_32BPP) {
@@ -2131,15 +1830,19 @@ static BOOLEAN igfx_fast_solid_fill32(
     if (r.left >= r.right || r.top >= r.bottom) {
         return TRUE;
     }
-    dwords = (ULONG)(r.right - r.left);
-    rows = r.bottom - r.top;
-    stride = (ULONG)pso->lDelta;
-    dst = (BYTE *)pso->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)stride +
-          (SIZE_T)(ULONG)r.left * 4u;
-    for (y = 0; y < rows; y++) {
-        igfx_ram_fill_dwords(dst, color, dwords);
-        dst += stride;
+    br.left = (int32_t)r.left;
+    br.top = (int32_t)r.top;
+    br.right = (int32_t)r.right;
+    br.bottom = (int32_t)r.bottom;
+    if (!ppdev->bVirtualMode && !ppdev->bBatchReady && ppdev->pjScreen && ppdev->lDeltaScreen > 0 &&
+        (ULONG)r.right * 4u <= (ULONG)ppdev->lDeltaScreen) {
+        igfxnt4_solid_fill32_dual((uint8_t *)pso->pvScan0, (uint32_t)pso->lDelta,
+                                  ppdev->pjScreen + ppdev->virtPrimaryOff, (uint32_t)ppdev->lDeltaScreen,
+                                  &br, (uint32_t)color);
+        igfx_sfence();
+        return TRUE;
     }
+    igfxnt4_solid_fill32_rect((uint8_t *)pso->pvScan0, (uint32_t)pso->lDelta, &br, (uint32_t)color);
     igfx_flush_rect(ppdev, pso, NULL, &r);
     return TRUE;
 }
@@ -2154,15 +1857,13 @@ static BOOLEAN igfx_fast_copy32(
     const POINTL *pptlSrc)
 {
     RECTL r;
-    LONG srcX, srcY, w, h, y;
-    ULONG dstStride, srcStride;
-    BYTE *dst;
-    const BYTE *src;
+    IGFXNT4_RECT br;
+    LONG srcX, srcY, w, h;
 
     if (!ppdev || !psoDest || !psoSrc || !psoDest->pvScan0 || !psoSrc->pvScan0 ||
         !prclDest || !pptlSrc || ppdev->ulBitCount != 32u ||
         psoDest->iBitmapFormat != BMF_32BPP || psoSrc->iBitmapFormat != BMF_32BPP ||
-        psoDest->lDelta <= 0 || psoSrc->lDelta <= 0) {
+        psoDest->lDelta <= 0 || psoSrc->lDelta == 0) {
         return FALSE;
     }
     if (pxlo && !(pxlo->flXlate & XO_TRIVIAL)) {
@@ -2200,57 +1901,26 @@ static BOOLEAN igfx_fast_copy32(
         (ULONG)h > (ULONG)(psoSrc->sizlBitmap.cy - srcY)) {
         return FALSE;
     }
-    dstStride = (ULONG)psoDest->lDelta;
-    srcStride = (ULONG)psoSrc->lDelta;
-    if (psoSrc->pvScan0 == psoDest->pvScan0 && r.top == srcY &&
-        r.left > srcX && r.left < srcX + w) {
-        return FALSE;
-    }
-    if (psoSrc->pvScan0 == psoDest->pvScan0 && r.top > srcY && r.top < srcY + h) {
-        dst = (BYTE *)psoDest->pvScan0 + (SIZE_T)(ULONG)(r.bottom - 1) * (SIZE_T)dstStride +
-              (SIZE_T)(ULONG)r.left * 4u;
-        src = (const BYTE *)psoSrc->pvScan0 + (SIZE_T)(ULONG)(srcY + h - 1) * (SIZE_T)srcStride +
-              (SIZE_T)(ULONG)srcX * 4u;
-        for (y = h - 1; y >= 0; y--) {
-            igfx_ram_copy_dwords(dst, src, (ULONG)w);
-            dst -= dstStride;
-            src -= srcStride;
-        }
-    } else if (!ppdev->bVirtualMode && ppdev->pjScreen && ppdev->lDeltaScreen > 0 &&
-               psoSrc->pvScan0 != psoDest->pvScan0 &&
-               (ULONG)r.right * 4u <= (ULONG)ppdev->lDeltaScreen) {
-        ULONG vramStride = (ULONG)ppdev->lDeltaScreen;
-        BYTE *dstVram;
+    br.left = (int32_t)r.left;
+    br.top = (int32_t)r.top;
+    br.right = (int32_t)r.right;
+    br.bottom = (int32_t)r.bottom;
+    if (!ppdev->bVirtualMode && ppdev->pjScreen && ppdev->lDeltaScreen > 0 &&
+        (psoSrc->pvScan0 != psoDest->pvScan0 || !ppdev->bBatchReady) &&
+        (ULONG)r.right * 4u <= (ULONG)ppdev->lDeltaScreen) {
         if (ppdev->cDirty > 0u) {
             igfx_flush_pending(ppdev, psoDest);
         }
-        dst = (BYTE *)psoDest->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)dstStride +
-              (SIZE_T)(ULONG)r.left * 4u;
-        dstVram = ppdev->pjScreen + ppdev->virtPrimaryOff +
-                  (SIZE_T)(ULONG)r.top * (SIZE_T)vramStride +
-                  (SIZE_T)(ULONG)r.left * 4u;
-        src = (const BYTE *)psoSrc->pvScan0 + (SIZE_T)(ULONG)srcY * (SIZE_T)srcStride +
-              (SIZE_T)(ULONG)srcX * 4u;
-        for (y = 0; y < h; y++) {
-            igfx_ram_copy_dwords(dst, src, (ULONG)w);
-            igfx_copy_wc_row(dstVram, src, (ULONG)w);
-            dst += dstStride;
-            dstVram += vramStride;
-            src += srcStride;
-        }
+        igfxnt4_copy32_dual((uint8_t *)psoDest->pvScan0, (uint32_t)psoDest->lDelta,
+                            ppdev->pjScreen + ppdev->virtPrimaryOff, (uint32_t)ppdev->lDeltaScreen,
+                            (const uint8_t *)psoSrc->pvScan0, (int32_t)psoSrc->lDelta,
+                            &br, (int32_t)srcX, (int32_t)srcY);
         igfx_sfence();
         return TRUE;
-    } else {
-        dst = (BYTE *)psoDest->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)dstStride +
-              (SIZE_T)(ULONG)r.left * 4u;
-        src = (const BYTE *)psoSrc->pvScan0 + (SIZE_T)(ULONG)srcY * (SIZE_T)srcStride +
-              (SIZE_T)(ULONG)srcX * 4u;
-        for (y = 0; y < h; y++) {
-            igfx_ram_copy_dwords(dst, src, (ULONG)w);
-            dst += dstStride;
-            src += srcStride;
-        }
     }
+    igfxnt4_copy32_rect((uint8_t *)psoDest->pvScan0, (uint32_t)psoDest->lDelta,
+                        (const uint8_t *)psoSrc->pvScan0, (int32_t)psoSrc->lDelta,
+                        &br, (int32_t)srcX, (int32_t)srcY);
     igfx_flush_rect(ppdev, psoDest, NULL, &r);
     return TRUE;
 }

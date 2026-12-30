@@ -30,11 +30,17 @@
 #define NVME_REG_ACQ_HI         0x0034u
 #define NVME_REG_DBS            0x1000u
 
+/* CAP.CSS bits (CAP_HI bits [12:5]) */
+#define NVME_CAP_CSS_NVM        (1u << 0)
+#define NVME_CAP_CSS_CSI        (1u << 6)
+
 /* CC bits */
 #define NVME_CC_ENABLE          (1u << 0)
 #define NVME_CC_CSS_NVM         (0u << 4)
+#define NVME_CC_CSS_CSI         (6u << 4)
 #define NVME_CC_MPS_4K          (0u << 7)
 #define NVME_CC_AMS_RR          (0u << 11)
+#define NVME_CC_SHN_NONE        (0u << 14)
 #define NVME_CC_SHN_NORMAL      (1u << 14)
 #define NVME_CC_IOSQES          (6u << 16) /* 64 bytes */
 #define NVME_CC_IOCQES          (4u << 20) /* 16 bytes */
@@ -45,11 +51,14 @@
 #define NVME_CSTS_SHST_MASK     (3u << 2)
 #define NVME_CSTS_SHST_CMPLT    (2u << 2)
 
-/* Admin opcodes */
+/* Admin opcodes & Feature IDs */
 #define NVME_ADMIN_CREATE_SQ    0x01u
 #define NVME_ADMIN_CREATE_CQ    0x05u
 #define NVME_ADMIN_IDENTIFY     0x06u
 #define NVME_ADMIN_SET_FEATURES 0x09u
+
+#define NVME_FEAT_VOLATILE_WC   0x06u
+#define NVME_FEAT_NUM_QUEUES    0x07u
 
 /* NVM I/O opcodes */
 #define NVME_CMD_FLUSH          0x00u
@@ -147,8 +156,9 @@ typedef struct nvme_dev {
     uint8_t        iocq_phase;
     uint16_t       next_cid;
 
-    /* Namespace 1 geometry */
+    /* Namespace 1 geometry & cache capabilities */
     uint8_t        ready;
+    uint8_t        vwc_present;   /* 1 if Volatile Write Cache present & enabled */
     uint32_t       nsid;
     uint64_t       total_blocks;
     uint32_t       block_size;

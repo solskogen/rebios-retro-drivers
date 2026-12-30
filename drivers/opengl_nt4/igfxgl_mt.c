@@ -438,6 +438,13 @@ void igfxgl_mt_init(void) {
         return;
     }
 
+#ifdef WIN98
+    (void)si;
+    (void)procMask;
+    (void)sysMask;
+    (void)numAff;
+    n = 1;
+#else
     GetSystemInfo(&si);
     n = (int)si.dwNumberOfProcessors;
     if (n < 1) n = 1;
@@ -456,8 +463,9 @@ void igfxgl_mt_init(void) {
     if (numAff >= 1 && n > numAff) {
         n = numAff;
     }
+#endif
 
-#ifdef WINNT4
+#if defined(WINNT4) || defined(WIN98)
     g_mt.sse2Mutex = CreateMutexA(NULL, FALSE, "IgfxGlNt4Sse2Lock");
 #else
     g_mt.sse2Mutex = NULL;
@@ -492,8 +500,10 @@ void igfxgl_mt_init(void) {
             }
         }
     }
-#ifdef WINNT4
+#if defined(WINNT4)
     g_mt.sse2PinOk = (g_mt.sse2Mutex != NULL && numAff >= g_mt.numWorkers && workersPinnedOk) ? 1 : 0;
+#elif defined(WIN98)
+    g_mt.sse2PinOk = (g_mt.sse2Mutex != NULL) ? 1 : 0;
 #else
     g_mt.sse2PinOk = 1;
 #endif
@@ -537,10 +547,12 @@ void igfxgl_mt_shutdown(void) {
     g_mt.numWorkers = 1;
     g_mt.initialized = 0;
     LeaveCriticalSection(&g_mt.cs);
+    DeleteCriticalSection(&g_mt.cs);
+    g_mtCsInit = 0;
 }
 
 int igfxgl_mt_sse2_pin_ok(void) {
-#ifdef WINNT4
+#if defined(WINNT4) || defined(WIN98)
     return g_mt.initialized ? g_mt.sse2PinOk : 0;
 #else
     return 1;
@@ -620,6 +632,21 @@ static void igfxgl_sse2_enter(
     igfxgl_sse2_init_mxcsr();
     *outOldMask = oldMask;
     *outSavedUse = 1;
+#elif defined(WIN98)
+    *outOldMask = 0;
+    *outSavedUse = 0;
+    if (!p || !fb || !fb->useSse2) {
+        return;
+    }
+    if (!g_mt.sse2PinOk || !g_mt.sse2Mutex) {
+        p->useSse2 = 0;
+        fb->useSse2 = 0;
+        *outSavedUse = -1;
+        return;
+    }
+    WaitForSingleObject(g_mt.sse2Mutex, INFINITE);
+    igfxgl_sse2_init_mxcsr();
+    *outSavedUse = 2;
 #else
     (void)p;
     (void)fb;
@@ -641,6 +668,14 @@ static void igfxgl_sse2_leave(
         if (oldMask != 0) {
             SetThreadAffinityMask(GetCurrentThread(), oldMask);
         }
+        ReleaseMutex(g_mt.sse2Mutex);
+    } else if (savedUse == -1 && p && fb) {
+        p->useSse2 = 1;
+        fb->useSse2 = 1;
+    }
+#elif defined(WIN98)
+    (void)oldMask;
+    if (savedUse == 2) {
         ReleaseMutex(g_mt.sse2Mutex);
     } else if (savedUse == -1 && p && fb) {
         p->useSse2 = 1;

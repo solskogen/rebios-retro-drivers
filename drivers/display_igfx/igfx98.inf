@@ -24,6 +24,7 @@ Igfx.Copy=11
 igfx98.drv=1
 igfx98.vxd=1
 vmhal9x.dll=1
+igfxgl98.dll=1
 
 [Manufacturer]
 %Mfg%=IntelGfx
@@ -41,6 +42,7 @@ AddReg=Igfx.AddReg
 igfx98.drv,,,0x00000004
 igfx98.vxd,,,0x00000004
 vmhal9x.dll,,,0x00000004
+igfxgl98.dll,,,0x00000004
 
 [Igfx.DelReg]
 HKR,,Ver
@@ -126,8 +128,9 @@ HKLM,Software\vmdisp9x\vesa,VRAMLimit,,32
 HKLM,Software\vmdisp9x\vesa,MTRR,,1
 HKLM,Software\vmdisp9x\vesa,DosWindowSetMode,,0
 HKLM,Software\vmdisp9x\vesa,HWDoubleBuffer,,0
+HKLM,Software\Microsoft\Windows\CurrentVersion\OpenGLdrivers,IGFXGL98,,"igfxgl98.dll"
 
 [Strings]
 Mfg="ReBIOS Retro Drivers (Intel Display)"
-Igfx.GLK.DeviceDesc="Intel UHD Graphics 600 / Gemini Lake (VBE/GOP Win98 Display Driver)"
-Igfx.ADLN.DeviceDesc="Intel Alder Lake-N Graphics (VBE/GOP Win98 Display Driver)"
+Igfx.GLK.DeviceDesc="Intel UHD Graphics 600 / Gemini Lake (VBE/GOP + Direct3D + OpenGL Win98)"
+Igfx.ADLN.DeviceDesc="Intel Alder Lake-N Graphics (VBE/GOP + Direct3D + OpenGL Win98)"

@@ -12,6 +12,9 @@
  */
 #include "igfxgl_icd.h"
 #include "igfxgl_math.h"
+#ifdef WIN98
+#include "3d_accel.h"
+#endif
 
 #define IGFXGL_MAX_CTX 32
 
@@ -21,6 +24,155 @@ static IGFXGL_CTX      *g_ctxs[IGFXGL_MAX_CTX];
 static void (APIENTRY  *g_pfnSetCurrentValue)(PVOID) = NULL;
 static PVOID (APIENTRY *g_pfnGetCurrentValue)(void) = NULL;
 static int              g_tableInit = 0;
+static volatile int     g_exitInProgress = 0;
+
+#ifdef WIN98
+static HANDLE   g_hVxd98     = INVALID_HANDLE_VALUE;
+static FBHDA_t *g_hda98      = NULL;
+static int      g_vxd98Tried = 0;
+
+static FBHDA_t *icd_win98_get_hda(void) {
+    FBHDA_t *hda;
+    EnterCriticalSection(&g_icdCs);
+    if (!g_vxd98Tried) {
+        HANDLE h = CreateFileA("\\\\.\\IGFX98", 0, 0, NULL, 0, 0, NULL);
+        g_vxd98Tried = 1;
+        if (h == INVALID_HANDLE_VALUE) {
+            h = CreateFileA("\\\\.\\igfx98.vxd", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD hdaPtr = 0u, ret = 0u;
+            if (DeviceIoControl(h, OP_FBHDA_SETUP, NULL, 0,
+                                &hdaPtr, sizeof(hdaPtr), &ret, NULL) &&
+                hdaPtr != 0u) {
+                g_hVxd98 = h;
+                g_hda98  = (FBHDA_t *)(ULONG_PTR)hdaPtr;
+            } else {
+                CloseHandle(h);
+            }
+        }
+    }
+    hda = g_hda98;
+    LeaveCriticalSection(&g_icdCs);
+    return hda;
+}
+
+static __inline void icd_win98_copy_dwords(uint32_t *dst, const uint32_t *src, uint32_t count) {
+    if (count == 0u) return;
+    __asm__ __volatile__(
+        "cld\n\t"
+        "rep movsl"
+        : "+D"(dst), "+S"(src), "+c"(count)
+        :
+        : "memory", "cc");
+}
+
+static void icd_win98_flush_rect(int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1) {
+    FBHDA_t *hda = g_hda98;
+    HANDLE hVxd = g_hVxd98;
+    DWORD rect5[5];
+    DWORD ret = 0u;
+    int32_t scrW, scrH;
+    if (!hda || hVxd == INVALID_HANDLE_VALUE) return;
+    scrW = (int32_t)hda->width;
+    scrH = (int32_t)hda->height;
+    if (sx0 < 0) sx0 = 0;
+    if (sy0 < 0) sy0 = 0;
+    if (sx1 > scrW) sx1 = scrW;
+    if (sy1 > scrH) sy1 = scrH;
+    if (sx0 >= sx1 || sy0 >= sy1) return;
+    rect5[0] = (DWORD)sx0;
+    rect5[1] = (DWORD)sy0;
+    rect5[2] = (DWORD)sx1;
+    rect5[3] = (DWORD)sy1;
+    rect5[4] = 1u; /* immediate WRAM -> WC VRAM flush */
+    DeviceIoControl(hVxd, OP_FBHDA_ACCESS_RECT, rect5, sizeof(rect5), NULL, 0, &ret, NULL);
+}
+
+/* Direct 32-bit flat WRAM -> WC VRAM presentation bypassing 16-bit GDI.EXE /
+ * Win16Mutex / DIBENG 64 KiB selector tiling whenever the DC's visible clip
+ * region is SIMPLEREGION on a 32bpp primary surface. */
+static int icd_win98_present_direct(IGFXGL_CTX *ctx, HDC hdc) {
+    FBHDA_t *hda = g_hda98;
+    HWND hwnd;
+    POINT ptCli, ptDc;
+    RECT clipRc;
+    int clipKind;
+    int32_t scrW, scrH, cx0, cy0, cx1, cy1, sx0, sy0, rows, y;
+    uint32_t dstPitch, surfOff, rowDwords;
+    uint8_t *dstBase;
+    const uint32_t *srcRow;
+
+    if (!hda || g_hVxd98 == INVALID_HANDLE_VALUE || !hda->vram_pm32 ||
+        hda->bpp != 32u || (hda->flags & FB_ACCEL_VMSVGA3D) != 0u) {
+        return 0;
+    }
+    scrW = (int32_t)hda->width;
+    scrH = (int32_t)hda->height;
+    dstPitch = (uint32_t)hda->pitch;
+    surfOff = (uint32_t)hda->surface;
+    if (scrW <= 0 || scrH <= 0 || dstPitch < (uint32_t)scrW * 4u) {
+        return 0;
+    }
+    if ((uint64_t)surfOff + (uint64_t)(uint32_t)scrH * (uint64_t)dstPitch >
+        (uint64_t)hda->vram_size_virt) {
+        return 0;
+    }
+    hwnd = WindowFromDC(hdc);
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return 0;
+    }
+    if (GetMapMode(hdc) != MM_TEXT) {
+        return 0;
+    }
+    ptCli.x = 0; ptCli.y = 0;
+    ptDc.x = 0;  ptDc.y = 0;
+    if (!ClientToScreen(hwnd, &ptCli) || !GetDCOrgEx(hdc, &ptDc) ||
+        ptCli.x != ptDc.x || ptCli.y != ptDc.y) {
+        return 0;
+    }
+    clipKind = GetClipBox(hdc, &clipRc);
+    if (clipKind == NULLREGION) {
+        return 1;
+    }
+    if (clipKind != SIMPLEREGION) {
+        return 0;
+    }
+
+    cx0 = (clipRc.left > 0) ? (int32_t)clipRc.left : 0;
+    cy0 = (clipRc.top > 0) ? (int32_t)clipRc.top : 0;
+    cx1 = (clipRc.right < ctx->fb.width) ? (int32_t)clipRc.right : ctx->fb.width;
+    cy1 = (clipRc.bottom < ctx->fb.height) ? (int32_t)clipRc.bottom : ctx->fb.height;
+    if (ptCli.x + cx0 < 0) cx0 = -ptCli.x;
+    if (ptCli.y + cy0 < 0) cy0 = -ptCli.y;
+    if (ptCli.x + cx1 > scrW) cx1 = scrW - ptCli.x;
+    if (ptCli.y + cy1 > scrH) cy1 = scrH - ptCli.y;
+    if (cx0 >= cx1 || cy0 >= cy1) {
+        return 1;
+    }
+
+    sx0 = ptCli.x + cx0;
+    sy0 = ptCli.y + cy0;
+    rows = cy1 - cy0;
+    rowDwords = (uint32_t)(cx1 - cx0);
+    srcRow = ctx->fb.color + (size_t)(uint32_t)cy0 * (size_t)(uint32_t)ctx->fb.width + (size_t)(uint32_t)cx0;
+    dstBase = (uint8_t *)hda->vram_pm32 + surfOff +
+              (size_t)(uint32_t)sy0 * (size_t)dstPitch + (size_t)(uint32_t)sx0 * 4u;
+
+    if (rowDwords == (uint32_t)ctx->fb.width && rowDwords * 4u == dstPitch) {
+        icd_win98_copy_dwords((uint32_t *)dstBase, srcRow, rowDwords * (uint32_t)rows);
+    } else {
+        for (y = 0; y < rows; y++) {
+            icd_win98_copy_dwords((uint32_t *)dstBase, srcRow, rowDwords);
+            srcRow += ctx->fb.width;
+            dstBase += dstPitch;
+        }
+    }
+
+    icd_win98_flush_rect(sx0, sy0, sx0 + (cx1 - cx0), sy0 + rows);
+    return 1;
+}
+#endif
 
 static void icd_zero(void *p, size_t n) {
     uint8_t *b = (uint8_t *)p;
@@ -465,21 +617,35 @@ static void icd_present(IGFXGL_CTX *ctx, HDC hdc) {
     if (ctx->enableProfile) {
         QueryPerformanceCounter(&t0);
     }
-    if (ctx->fbIsDibSection && ctx->memDC) {
-        BitBlt(hdc, 0, 0, ctx->fb.width, ctx->fb.height, ctx->memDC, 0, 0, SRCCOPY);
-    } else {
-        BITMAPINFO bmi;
-        icd_zero(&bmi, sizeof(bmi));
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = ctx->fb.width;
-        bmi.bmiHeader.biHeight = -ctx->fb.height; /* top-down DIB */
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        SetDIBitsToDevice(hdc, 0, 0,
-                          (DWORD)ctx->fb.width, (DWORD)ctx->fb.height,
-                          0, 0, 0, (UINT)ctx->fb.height,
-                          ctx->fb.color, &bmi, DIB_RGB_COLORS);
+#ifdef WIN98
+    if (!icd_win98_present_direct(ctx, hdc))
+#endif
+    {
+        if (ctx->fbIsDibSection && ctx->memDC) {
+            BitBlt(hdc, 0, 0, ctx->fb.width, ctx->fb.height, ctx->memDC, 0, 0, SRCCOPY);
+        } else {
+            BITMAPINFO bmi;
+            icd_zero(&bmi, sizeof(bmi));
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = ctx->fb.width;
+            bmi.bmiHeader.biHeight = -ctx->fb.height; /* top-down DIB */
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            SetDIBitsToDevice(hdc, 0, 0,
+                              (DWORD)ctx->fb.width, (DWORD)ctx->fb.height,
+                              0, 0, 0, (UINT)ctx->fb.height,
+                              ctx->fb.color, &bmi, DIB_RGB_COLORS);
+        }
+#ifdef WIN98
+        if (g_hda98 && g_hVxd98 != INVALID_HANDLE_VALUE) {
+            HWND hw = WindowFromDC(hdc);
+            POINT pt = { 0, 0 };
+            if (hw && ClientToScreen(hw, &pt)) {
+                icd_win98_flush_rect(pt.x, pt.y, pt.x + ctx->fb.width, pt.y + ctx->fb.height);
+            }
+        }
+#endif
     }
     if (ctx->enableProfile) {
         QueryPerformanceCounter(&t1);
@@ -569,7 +735,7 @@ DHGLRC APIENTRY DrvCreateLayerContext(HDC hdc, INT iLayerPlane) {
     }
     /* Lazy worker-pool creation (safe outside DllMain loader lock) */
     igfxgl_mt_init();
-#ifdef WINNT4
+#if defined(WINNT4)
     if (igfxgl_mt_sse2_pin_ok()) {
         DWORD sse2Cap = 0u;
         int escRet = ExtEscape(hdc, 0x49474653, 0, NULL, (int)sizeof(DWORD), (LPSTR)&sse2Cap);
@@ -577,11 +743,32 @@ DHGLRC APIENTRY DrvCreateLayerContext(HDC hdc, INT iLayerPlane) {
     } else {
         igfxgl_set_nt4_sse2_enabled(0);
     }
+#elif defined(WIN98)
+    if (igfxgl_mt_sse2_pin_ok()) {
+        FBHDA_t *hda98 = icd_win98_get_hda();
+        igfxgl_set_nt4_sse2_enabled(
+            (hda98 != NULL && (hda98->res0 & FBHDA_RES0_OSFXSR) != 0u) ? 1 : 0);
+    } else {
+        igfxgl_set_nt4_sse2_enabled(0);
+    }
 #endif
+#ifndef WIN98
     if (ExtEscape(hdc, 0x49474650, 0, NULL, (int)sizeof(DWORD), (LPSTR)&profCap) > 0 &&
         profCap == 0x50524F46u) {
         enableProf = 1;
     }
+#else
+    (void)profCap;
+    {
+        HANDLE hOn = CreateFileA("C:\\igfxgl_prof.on", 0,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hOn != INVALID_HANDLE_VALUE) {
+            CloseHandle(hOn);
+            enableProf = 1;
+        }
+    }
+#endif
 
     EnterCriticalSection(&g_icdCs);
     for (i = 0; i < IGFXGL_MAX_CTX; i++) {
@@ -631,6 +818,15 @@ BOOL APIENTRY DrvDeleteContext(DHGLRC dhglrc) {
     ULONG_PTR idx = (ULONG_PTR)dhglrc;
     IGFXGL_CTX *ctx;
     if (idx == 0u || idx > IGFXGL_MAX_CTX) return FALSE;
+    if (g_exitInProgress) {
+        ctx = g_ctxs[idx - 1u];
+        g_ctxs[idx - 1u] = NULL;
+        if (ctx && ctx->enableProfile) {
+            igfxgl_prof_dump(ctx);
+            ctx->enableProfile = 0;
+        }
+        return TRUE;
+    }
     EnterCriticalSection(&g_icdCs);
     ctx = g_ctxs[idx - 1u];
     g_ctxs[idx - 1u] = NULL;
@@ -643,6 +839,7 @@ BOOL APIENTRY DrvDeleteContext(DHGLRC dhglrc) {
     }
     igfxgl_mt_unpin_caller(&ctx->savedAffMask);
     igfxgl_prof_dump(ctx);
+    ctx->enableProfile = 0;
     igfxgl_ctx_destroy(ctx);
     HeapFree(GetProcessHeap(), 0, ctx);
     return TRUE;
@@ -675,7 +872,12 @@ PGLCLTPROCTABLE APIENTRY DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE 
 }
 
 BOOL APIENTRY DrvReleaseContext(DHGLRC dhglrc) {
-    IGFXGL_CTX *ctx = icd_lookup(dhglrc);
+    IGFXGL_CTX *ctx;
+    if (g_exitInProgress) {
+        igfxgl_set_current_ctx(NULL);
+        return TRUE;
+    }
+    ctx = icd_lookup(dhglrc);
     if (ctx) {
         igfxgl_ctx_flush(ctx);
         igfxgl_mt_unpin_caller(&ctx->savedAffMask);
@@ -718,6 +920,19 @@ BOOL APIENTRY DrvSwapBuffers(HDC hdc) {
     if (!ctx && g_tlsIdx != TLS_OUT_OF_INDEXES) {
         ctx = (IGFXGL_CTX *)TlsGetValue(g_tlsIdx);
     }
+    if (!ctx && hdc) {
+        HWND dcWnd = WindowFromDC(hdc);
+        int i;
+        EnterCriticalSection(&g_icdCs);
+        for (i = 0; i < IGFXGL_MAX_CTX; i++) {
+            if (g_ctxs[i] &&
+                (g_ctxs[i]->hdc == hdc || (dcWnd && g_ctxs[i]->hwnd == dcWnd))) {
+                ctx = g_ctxs[i];
+                break;
+            }
+        }
+        LeaveCriticalSection(&g_icdCs);
+    }
     if (!ctx) return FALSE;
     ctx->profSwap++;
     igfxgl_ctx_flush(ctx);
@@ -759,11 +974,45 @@ PROC APIENTRY DrvGetProcAddress(LPCSTR lpszProc) {
 }
 
 BOOL WINAPI DllMainCRTStartup(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
-    (void)hInst; (void)reserved;
+    (void)hInst;
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_icdCs);
         g_tlsIdx = TlsAlloc();
     } else if (reason == DLL_PROCESS_DETACH) {
+        /* When reserved != NULL, the process is terminating via ExitProcess:
+         * OPENGL32.DLL loaded us via LoadLibraryA so our DLL_PROCESS_DETACH
+         * runs BEFORE OPENGL32.DLL's DLL_PROCESS_DETACH, which will still
+         * call DrvReleaseContext()/DrvDeleteContext() on remaining HGLRCs.
+         * Flush any pending profile log once now, mark g_exitInProgress = 1 so
+         * subsequent DrvReleaseContext/DrvDeleteContext calls skip GDI/Heap/TLS
+         * teardown during ExitProcess, and leave g_icdCs/g_tlsIdx intact. */
+        if (reserved != NULL) {
+            int i;
+            g_exitInProgress = 1;
+            for (i = 0; i < IGFXGL_MAX_CTX; i++) {
+                if (g_ctxs[i] && g_ctxs[i]->enableProfile) {
+                    igfxgl_prof_dump(g_ctxs[i]);
+                    g_ctxs[i]->enableProfile = 0;
+                }
+            }
+            return TRUE;
+        }
+        {
+            int i;
+            for (i = 0; i < IGFXGL_MAX_CTX; i++) {
+                if (g_ctxs[i]) {
+                    DrvDeleteContext((DHGLRC)(ULONG_PTR)(i + 1));
+                }
+            }
+        }
+#ifdef WIN98
+        if (g_hVxd98 != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_hVxd98);
+            g_hVxd98 = INVALID_HANDLE_VALUE;
+        }
+        g_hda98 = NULL;
+        g_vxd98Tried = 0;
+#endif
         igfxgl_mt_shutdown();
         if (g_tlsIdx != TLS_OUT_OF_INDEXES) {
             TlsFree(g_tlsIdx);

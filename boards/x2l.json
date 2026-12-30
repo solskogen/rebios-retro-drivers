@@ -18,7 +18,7 @@
         "Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvme98 / ahci98 / emmc98)",
         "Intel xHCI USB 3.0 + USB Mass Storage (xhci98 / usbsto98 / usbmsc98)",
         "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda98.sys)",
-        "Intel UHD 600 VBE/GOP + DirectDraw/D3D HAL (igfx98.drv / igfx98.vxd / vmhal9x.dll)",
+        "Intel UHD 600 VBE/GOP + Direct3D + OpenGL ICD (igfx98 / vmhal9x / igfxgl98)",
         "Networking: Realtek RTL8111H / RTL8168h PCIe GbE (r8168_98.sys)",
         "Platform buses, HWP && RP2040 (I2C, UART, SPI, SMBus, TXE, HWP, GPIO)"
       ],
@@ -55,6 +55,7 @@
         ["igfx98.drv",            "DISPLAY",  "SYSTEM"],
         ["igfx98.vxd",            "DISPLAY",  "SYSTEM"],
         ["vmhal9x.dll",           "DISPLAY",  "SYSTEM"],
+        ["igfxgl98.dll",          "DISPLAY",  "SYSTEM"],
         ["r8168_98.inf",          "NET",      "INF"],
         ["r8168_98.sys",          "NET",      "SYSTEM"],
         ["rp2040cdc98.inf",       "PLATFORM", "INF"],

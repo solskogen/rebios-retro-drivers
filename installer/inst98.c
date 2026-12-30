@@ -781,16 +781,83 @@ static void BuildShortRenamePath(const char *dirPath, const char *shortName, cha
 
 static char g_BakPath[MAX_PATH];
 static char g_NewPath[MAX_PATH];
+static unsigned char g_CmpBuf[4096];
+
+static BOOL IsResidentDriverBinary(const char *fileName) {
+    const char *dot = NULL;
+    const char *p;
+    if (!fileName) return FALSE;
+    for (p = fileName; *p != '\0'; p++) {
+        if (*p == '.') dot = p;
+    }
+    if (!dot) return FALSE;
+    return (lstrcmpiA(dot, ".vxd") == 0 ||
+            lstrcmpiA(dot, ".drv") == 0 ||
+            lstrcmpiA(dot, ".mpd") == 0 ||
+            lstrcmpiA(dot, ".pdr") == 0 ||
+            lstrcmpiA(dot, ".sys") == 0 ||
+            lstrcmpiA(dot, ".pci") == 0) ? TRUE : FALSE;
+}
+
+static BOOL FileMatchesPayload(const char *path, const unsigned char *data, DWORD size, BOOL *pExisted) {
+    HANDLE h;
+    DWORD sz;
+    DWORD off = 0;
+
+    if (pExisted) *pExisted = FALSE;
+    h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            if (pExisted) *pExisted = TRUE;
+        }
+        return FALSE;
+    }
+    if (pExisted) *pExisted = TRUE;
+    sz = GetFileSize(h, NULL);
+    if (sz != size) {
+        CloseHandle(h);
+        return FALSE;
+    }
+    while (off < size) {
+        DWORD chunk = size - off;
+        DWORD got = 0;
+        if (chunk > (DWORD)sizeof(g_CmpBuf)) {
+            chunk = (DWORD)sizeof(g_CmpBuf);
+        }
+        if (!ReadFile(h, g_CmpBuf, chunk, &got, NULL) || got != chunk ||
+            memcmp(g_CmpBuf, data + off, chunk) != 0) {
+            CloseHandle(h);
+            return FALSE;
+        }
+        off += chunk;
+    }
+    CloseHandle(h);
+    return TRUE;
+}
 
 /* Replace a live driver file without ever leaving a truncated copy behind:
  * back up the old one, write + verify <dest>.LPN, then swap. If the file is
  * locked the caller falls back to WININIT.INI [Rename]. */
 static BOOL WriteFileSafely(const char *dest, const char *fileName,
-                            const unsigned char *data, DWORD size, DWORD *pErr)
+                            const unsigned char *data, DWORD size,
+                            BOOL *pExisted, BOOL *pChanged, DWORD *pErr)
 {
     HANDLE h;
     DWORD sz;
     char bakDir[MAX_PATH];
+    BOOL existed = FALSE;
+
+    if (pExisted) *pExisted = FALSE;
+    if (pChanged) *pChanged = FALSE;
+
+    if (FileMatchesPayload(dest, data, size, &existed)) {
+        if (pExisted) *pExisted = TRUE;
+        if (pErr) *pErr = 0;
+        return TRUE;
+    }
+    if (pExisted) *pExisted = existed;
 
     s_join_path(bakDir, sizeof(bakDir), g_StageDir, "BAK");
     EnsureDirTree(bakDir);
@@ -799,8 +866,13 @@ static BOOL WriteFileSafely(const char *dest, const char *fileName,
     SetFileAttributesA(dest, FILE_ATTRIBUTE_NORMAL);
     if (!CopyFileA(dest, g_BakPath, FALSE)) {
         /* Nothing to replace (fresh install): a plain write cannot corrupt anything. */
-        return WriteWholeFile(dest, data, size, pErr);
+        if (WriteWholeFile(dest, data, size, pErr)) {
+            if (pChanged) *pChanged = TRUE;
+            return TRUE;
+        }
+        return FALSE;
     }
+    if (pExisted) *pExisted = TRUE;
 
     s_copy(g_NewPath, sizeof(g_NewPath), dest);
     s_cat(g_NewPath, sizeof(g_NewPath), ".LPN");
@@ -827,6 +899,7 @@ static BOOL WriteFileSafely(const char *dest, const char *fileName,
         DeleteFileA(g_NewPath);
         return FALSE;
     }
+    if (pChanged) *pChanged = TRUE;
     if (pErr) *pErr = 0;
     return TRUE;
 }
@@ -839,14 +912,24 @@ static BOOL DeployWithWinInitFallback(
     BOOL *pRebootRequired)
 {
     DWORD err = 0;
+    BOOL existed = FALSE;
+    BOOL changed = FALSE;
     char newName[MAX_PATH];
     char shortBase[16];
     const char *dot;
     size_t stemLen;
 
     s_join_path(g_TmpPath, sizeof(g_TmpPath), destDir, fileName);
-    if (WriteFileSafely(g_TmpPath, fileName, data, size, &err)) {
-        LogKV("  [OK]   ", g_TmpPath);
+    if (WriteFileSafely(g_TmpPath, fileName, data, size, &existed, &changed, &err)) {
+        if (existed && changed && IsResidentDriverBinary(fileName)) {
+            /* Win98 closes file handles to preloaded 16-bit .DRV and Ring-0 .VXD/.MPD
+             * modules after boot, allowing VFAT replacement on disk while the old
+             * binary remains active in RAM until Windows restarts. */
+            if (pRebootRequired) *pRebootRequired = TRUE;
+            LogKV("  [UPDATE -> REBOOT] ", g_TmpPath);
+        } else {
+            LogKV("  [OK]   ", g_TmpPath);
+        }
         return TRUE;
     }
 
@@ -1695,6 +1778,46 @@ static void RegisterPciIrqMiniport(BOOL *pRebootRequired) {
 }
 #endif
 
+static void RegisterWin98OpenGlIcd(BOOL *pRebootRequired) {
+    HKEY hKey = NULL;
+    DWORD disp = 0;
+    static const char kOglKey[] = "Software\\Microsoft\\Windows\\CurrentVersion\\OpenGLdrivers";
+    static const char kDrvKey[] = "Software\\vmdisp9x\\driver";
+    static const char kVesaKey[] = "Software\\vmdisp9x\\vesa";
+    static const char kDll[] = "igfxgl98.dll";
+    static const char kZero[] = "0";
+    static const char kOne[] = "1";
+
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kOglKey, 0, NULL, 0,
+                        KEY_READ | KEY_WRITE, NULL, &hKey, &disp) == ERROR_SUCCESS) {
+        (void)RegSetValueExA(hKey, "IGFXGL98", 0, REG_SZ, (const BYTE *)kDll, sizeof(kDll));
+        RegCloseKey(hKey);
+        LogLine("  [OK]   OpenGLdrivers\\IGFXGL98 -> igfxgl98.dll");
+    }
+    hKey = NULL;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kDrvKey, 0, NULL, 0,
+                        KEY_READ | KEY_WRITE, NULL, &hKey, &disp) == ERROR_SUCCESS) {
+        DWORD type = 0, cb = sizeof(g_DrvVal) - 1;
+        memset(g_DrvVal, 0, sizeof(g_DrvVal));
+        if (RegQueryValueExA(hKey, "FORCE_SOFTWARE", NULL, &type, (LPBYTE)g_DrvVal, &cb) != ERROR_SUCCESS) {
+            (void)RegSetValueExA(hKey, "FORCE_SOFTWARE", 0, REG_SZ, (const BYTE *)kZero, sizeof(kZero));
+        }
+        RegCloseKey(hKey);
+    }
+    hKey = NULL;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kVesaKey, 0, NULL, 0,
+                        KEY_READ | KEY_WRITE, NULL, &hKey, &disp) == ERROR_SUCCESS) {
+        DWORD type = 0, cb = sizeof(g_DrvVal) - 1;
+        memset(g_DrvVal, 0, sizeof(g_DrvVal));
+        if (RegQueryValueExA(hKey, "MTRR", NULL, &type, (LPBYTE)g_DrvVal, &cb) != ERROR_SUCCESS) {
+            if (RegSetValueExA(hKey, "MTRR", 0, REG_SZ, (const BYTE *)kOne, sizeof(kOne)) == ERROR_SUCCESS) {
+                if (pRebootRequired) *pRebootRequired = TRUE;
+            }
+        }
+        RegCloseKey(hKey);
+    }
+}
+
 static void EnsureSystemIniRamSetting(
     const char *section, const char *key, const char *val, const char *desc, BOOL *pRebootRequired)
 {
@@ -1915,6 +2038,9 @@ static BOOL RunInstall(UINT groupMask) {
     }
     if (groupMask & GRP_USB) {
         UpdateInstalledXhciTakeover(g_bXhciTakeover, &rebootRequired);
+    }
+    if (groupMask & GRP_DISPLAY) {
+        RegisterWin98OpenGlIcd(&rebootRequired);
     }
     if (groupMask & GRP_NET) {
         RepairInstalledR8168Net(&rebootRequired);

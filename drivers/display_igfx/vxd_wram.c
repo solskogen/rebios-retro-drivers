@@ -33,6 +33,7 @@ THE SOFTWARE.
 #include "code32.h"
 
 #include "wram.h"
+#include "igfx_blt32.h"
 
 wram_t *wram = NULL;
 
@@ -159,7 +160,7 @@ static void copy_row32(DWORD *dst, const DWORD *src, DWORD cnt, DWORD swap_rb)
 {
 	if(!swap_rb)
 	{
-		memcpy(dst, src, cnt * 4);
+		igfxnt4_copy_dwords(dst, src, (uint32_t)cnt);
 	}
 	else
 	{
@@ -547,8 +548,9 @@ void wram_changes(blit_t *blit, DWORD sx, DWORD sy, DWORD ex, DWORD ey)
 {
 	DWORD w = wram->regs.s.width;
 	DWORD h = wram->regs.s.height;
-	DWORD i;
-	DWORD merged = 0;
+	IGFXNT4_RECT tmp[BLIT_MAX_RECTS];
+	IGFXNT4_RECT nr;
+	uint32_t cnt, i;
 
 	if(sx > ex)
 	{
@@ -582,51 +584,27 @@ void wram_changes(blit_t *blit, DWORD sx, DWORD sy, DWORD ex, DWORD ey)
 		if(ey > blit->src_ey) blit->src_ey = ey;
 	}
 
-	if(blit->num_rects == 0)
+	cnt = (blit->num_rects <= BLIT_MAX_RECTS) ? (uint32_t)blit->num_rects : (uint32_t)BLIT_MAX_RECTS;
+	for(i = 0u; i < cnt; i++)
 	{
-		blit->rects[0].sx = sx;
-		blit->rects[0].sy = sy;
-		blit->rects[0].ex = ex;
-		blit->rects[0].ey = ey;
-		blit->num_rects = 1;
+		tmp[i].left   = (int32_t)blit->rects[i].sx;
+		tmp[i].top    = (int32_t)blit->rects[i].sy;
+		tmp[i].right  = (int32_t)blit->rects[i].ex;
+		tmp[i].bottom = (int32_t)blit->rects[i].ey;
 	}
-	else
+	nr.left   = (int32_t)sx;
+	nr.top    = (int32_t)sy;
+	nr.right  = (int32_t)ex;
+	nr.bottom = (int32_t)ey;
+	igfx_dirty_coalesce_rect(tmp, &cnt, BLIT_MAX_RECTS, 16, &nr);
+	for(i = 0u; i < cnt; i++)
 	{
-		for(i = 0; i < blit->num_rects; i++)
-		{
-			blit_rect_t *r = &blit->rects[i];
-			if(sx <= (r->ex + 16UL) && (ex + 16UL) >= r->sx &&
-			   sy <= (r->ey + 16UL) && (ey + 16UL) >= r->sy)
-			{
-				if(sx < r->sx) r->sx = sx;
-				if(sy < r->sy) r->sy = sy;
-				if(ex > r->ex) r->ex = ex;
-				if(ey > r->ey) r->ey = ey;
-				merged = 1;
-				break;
-			}
-		}
-		if(!merged)
-		{
-			if(blit->num_rects < BLIT_MAX_RECTS)
-			{
-				blit_rect_t *r = &blit->rects[blit->num_rects++];
-				r->sx = sx;
-				r->sy = sy;
-				r->ex = ex;
-				r->ey = ey;
-			}
-			else
-			{
-				blit->rects[0].sx = blit->src_sx;
-				blit->rects[0].sy = blit->src_sy;
-				blit->rects[0].ex = blit->src_ex;
-				blit->rects[0].ey = blit->src_ey;
-				blit->num_rects = 1;
-			}
-		}
+		blit->rects[i].sx = (DWORD)tmp[i].left;
+		blit->rects[i].sy = (DWORD)tmp[i].top;
+		blit->rects[i].ex = (DWORD)tmp[i].right;
+		blit->rects[i].ey = (DWORD)tmp[i].bottom;
 	}
-
+	blit->num_rects = (DWORD)cnt;
 	blit->num_changes++;
 }
 
@@ -717,8 +695,18 @@ BOOL wram_copy_rect(DWORD dx, DWORD dy, DWORD sx, DWORD sy, DWORD w, DWORD h)
 	}
 
 	pitch = wram->regs.s.pitch;
-	row_bytes = w * bpp_bytes;
 	fb = ((BYTE*)wram) + wram->regs.s.fbstart;
+	if(bpp_bytes == 4)
+	{
+		IGFXNT4_RECT br;
+		br.left   = (int32_t)dx;
+		br.top    = (int32_t)dy;
+		br.right  = (int32_t)(dx + w);
+		br.bottom = (int32_t)(dy + h);
+		igfxnt4_copy32_rect(fb, (uint32_t)pitch, fb, (int32_t)pitch, &br, (int32_t)sx, (int32_t)sy);
+		return TRUE;
+	}
+	row_bytes = w * bpp_bytes;
 
 	if(dy > sy)
 	{

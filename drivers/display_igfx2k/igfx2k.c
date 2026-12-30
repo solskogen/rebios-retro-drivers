@@ -203,14 +203,12 @@ typedef struct _IGFX2K_MODE {
 } IGFX2K_MODE;
 
 typedef struct _IGFX_MTRR_SYNC {
-    rebios_mtrr_plan_t Plan;
-    ULONG              MaskHi;
-    ULONG              DefLo;
-    volatile LONG      Phase;         /* 0=wait, 1=program APs, 2=release */
-    volatile LONG      Abort;         /* 1=abort safely */
-    volatile LONG      Arrived;
-    volatile LONG      ApsProgrammed;
-    volatile LONG      Done;
+    rebios_mtrr_hw_state_t HwState;
+    volatile LONG          Phase;         /* 0=wait, 1=program APs, 2=release */
+    volatile LONG          Abort;         /* 1=abort safely */
+    volatile LONG          Arrived;
+    volatile LONG          ApsProgrammed;
+    volatile LONG          Done;
 } IGFX_MTRR_SYNC;
 
 typedef struct _IGFX2K_EXT {
@@ -524,6 +522,22 @@ static VOID igfx_nt4_enable_sse2_all_cpus(PVOID HwDeviceExtension, IGFX2K_EXT *e
  * Clear PCD|PWT (0x18 -> PAT0=WB, so WB+MTRR_WC = hardware WC) directly in
  * NT 4.0's recursive PTE table (0xC0000000 / PDE 0xC0300000), strictly
  * verifying every page's physical frame matches [physBase, physBase+len). */
+static volatile unsigned long *igfx_nt4_pte_get_pd(void *ctx) {
+    (void)ctx;
+    return (volatile unsigned long *)(ULONG_PTR)0xC0300000UL;
+}
+
+static volatile unsigned long *igfx_nt4_pte_get_pt(void *ctx, unsigned long pde, unsigned long va) {
+    (void)ctx;
+    (void)pde;
+    return (volatile unsigned long *)(ULONG_PTR)(0xC0000000UL + ((va >> 22) << 12));
+}
+
+static void igfx_nt4_pte_invlpg(void *ctx, unsigned long va) {
+    (void)ctx;
+    igfx_invlpg((PVOID)(ULONG_PTR)va);
+}
+
 static ULONG igfx_nt4_enable_pte_wc(
     PVOID vaBase,
     ULONG physBase,
@@ -531,66 +545,14 @@ static ULONG igfx_nt4_enable_pte_wc(
     ULONG *pteBeforeOut,
     ULONG *pteAfterOut)
 {
-    ULONG va = (ULONG)(ULONG_PTR)vaBase;
-    ULONG off;
-    ULONG fixed = 0UL;
-    BOOLEAN recordedBefore = FALSE;
-
-    if (pteBeforeOut) *pteBeforeOut = 0UL;
-    if (pteAfterOut) *pteAfterOut = 0UL;
-
-    if (!vaBase || (va & 0xFFFUL) != 0UL || (physBase & 0xFFFUL) != 0UL || len < 0x1000UL) {
-        return 0UL;
-    }
-    /* Refuse if CR4.PAE (bit 5) is ever set */
-    if ((igfx_read_cr4() & 0x20UL) != 0UL) {
-        return 0UL;
-    }
-
-    for (off = 0UL; off + 0x1000UL <= len; off += 0x1000UL) {
-        ULONG curVa = va + off;
-        ULONG curPhys = physBase + off;
-        volatile ULONG *pdePtr = (volatile ULONG *)(ULONG_PTR)(0xC0300000UL + ((curVa >> 22) << 2));
-        ULONG pde = *pdePtr;
-        if ((pde & 1UL) == 0UL) {
-            continue;
-        }
-        if ((pde & 0x80UL) != 0UL) {
-            /* 4 MiB PSE large page */
-            if ((pde & 0xFFC00000UL) != (curPhys & 0xFFC00000UL)) {
-                continue;
-            }
-            if (!recordedBefore) {
-                if (pteBeforeOut) *pteBeforeOut = pde;
-                recordedBefore = TRUE;
-            }
-            if ((pde & 0x18UL) != 0UL) {
-                ULONG newPde = pde & ~0x18UL;
-                *pdePtr = newPde;
-                igfx_invlpg((PVOID)(ULONG_PTR)curVa);
-                if (pteAfterOut && *pteAfterOut == 0UL) *pteAfterOut = newPde;
-                fixed++;
-            }
-        } else {
-            volatile ULONG *ptePtr = (volatile ULONG *)(ULONG_PTR)(0xC0000000UL + ((curVa >> 12) << 2));
-            ULONG pte = *ptePtr;
-            if ((pte & 1UL) == 0UL || (pte & 0xFFFFF000UL) != curPhys) {
-                continue;
-            }
-            if (!recordedBefore) {
-                if (pteBeforeOut) *pteBeforeOut = pte;
-                recordedBefore = TRUE;
-            }
-            if ((pte & 0x18UL) != 0UL) {
-                ULONG newPte = pte & ~0x18UL;
-                *ptePtr = newPte;
-                igfx_invlpg((PVOID)(ULONG_PTR)curVa);
-                if (pteAfterOut && *pteAfterOut == 0UL) *pteAfterOut = newPte;
-                fixed++;
-            }
-        }
-    }
-    return fixed;
+    rebios_mtrr_pte32_ops_t pops;
+    pops.ctx = NULL;
+    pops.get_pd_va = igfx_nt4_pte_get_pd;
+    pops.get_pt_va = igfx_nt4_pte_get_pt;
+    pops.invlpg = igfx_nt4_pte_invlpg;
+    return (ULONG)rebios_mtrr_clear_ptes32(
+        &pops, igfx_read_cr4(), (ULONG)(ULONG_PTR)vaBase, physBase, len,
+        pteBeforeOut, pteAfterOut);
 }
 #endif
 
@@ -874,30 +836,36 @@ static ULONG igfx_query_high_ram_end_4g(VOID) {
 #endif
 }
 
-static VOID igfx_apply_mtrr_plan_raw(const rebios_mtrr_plan_t *plan, ULONG mask_hi, ULONG def_lo) {
-    ULONG cap_lo = 0, cap_hi = 0;
-    ULONG var_cnt;
-    ULONG i;
+static void igfx_mtrr_cpuid_cb(
+    unsigned long leaf,
+    unsigned long *eax,
+    unsigned long *ebx,
+    unsigned long *ecx,
+    unsigned long *edx)
+{
+    igfx_cpuid((ULONG)leaf, (ULONG *)eax, (ULONG *)ebx, (ULONG *)ecx, (ULONG *)edx);
+}
 
-    igfx_rdmsr(REBIOS_MSR_MTRRCAP, &cap_lo, &cap_hi);
-    var_cnt = cap_lo & 0xFFUL;
-    if (var_cnt > 16UL) var_cnt = 16UL;
+static void igfx_mtrr_rdmsr_cb(unsigned long msr, unsigned long *lo, unsigned long *hi) {
+    igfx_rdmsr((ULONG)msr, (ULONG *)lo, (ULONG *)hi);
+}
 
-    igfx_wrmsr(REBIOS_MSR_MTRR_DEF, def_lo & ~REBIOS_MTRR_DEF_E, 0UL);
-    for (i = 0; i < var_cnt; i++) {
-        if (i < plan->count) {
-            ULONG mask_lo = rebios_mtrr_entry_mask_lo(plan, i);
-            ULONG mask_hi_i = rebios_mtrr_entry_mask_hi(plan, i, mask_hi);
-            igfx_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, plan->base[i] | plan->type[i], plan->base_hi[i]);
-            igfx_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, mask_lo, mask_hi_i);
-        } else {
-            igfx_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, 0UL, 0UL);
-            igfx_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, 0UL, 0UL);
-        }
-    }
-    igfx_wrmsr(REBIOS_MSR_MTRR_DEF,
-               (def_lo & REBIOS_MTRR_DEF_FE) | REBIOS_MTRR_DEF_E | plan->def_type,
-               0UL);
+static void igfx_mtrr_wrmsr_cb(unsigned long msr, unsigned long lo, unsigned long hi) {
+    igfx_wrmsr((ULONG)msr, (ULONG)lo, (ULONG)hi);
+}
+
+static VOID igfx_init_mtrr_ops(rebios_mtrr_cpu_ops_t *ops) {
+    ops->cpuid = igfx_mtrr_cpuid_cb;
+    ops->rdmsr = igfx_mtrr_rdmsr_cb;
+    ops->wrmsr = igfx_mtrr_wrmsr_cb;
+    ops->enter_no_cache = NULL;
+    ops->leave_no_cache = NULL;
+}
+
+static VOID igfx_apply_mtrr_hw_raw(const rebios_mtrr_hw_state_t *st) {
+    rebios_mtrr_cpu_ops_t ops;
+    igfx_init_mtrr_ops(&ops);
+    rebios_mtrr_program_cpu(&ops, st);
 }
 
 #ifdef WINNT4
@@ -935,7 +903,7 @@ static VOID NTAPI igfx_mtrr_nt4_dpc(
             igfx_cpu_pause();
         }
         /* CPU 0 (BSP) writes LAST so ReBIOS updates EPT while all APs wait. */
-        igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+        igfx_apply_mtrr_hw_raw(&sync->HwState);
         sync->Phase = 2;
         igfx_mb();
         igfx_irq_restore(flags);
@@ -952,7 +920,7 @@ static VOID NTAPI igfx_mtrr_nt4_dpc(
         return;
     }
 
-    igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+    igfx_apply_mtrr_hw_raw(&sync->HwState);
     igfx_atomic_inc(&sync->ApsProgrammed);
 
     while (sync->Phase < 2) {
@@ -987,7 +955,7 @@ static VOID NTAPI igfx_mtrr_ap_dpc(
         return;
     }
 
-    igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+    igfx_apply_mtrr_hw_raw(&sync->HwState);
     igfx_atomic_inc(&sync->ApsProgrammed);
 
     while (sync->Phase < 2) {
@@ -1005,19 +973,10 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     ULONG fb_size,
     ULONG fb_min_size)
 {
-    ULONG eax = 0, ebx = 0, ecx = 0, edx = 0;
-    ULONG cap_lo = 0, cap_hi = 0;
-    ULONG def_lo = 0, def_hi = 0;
-    ULONG phys_bits = 36UL;
-    ULONG mask_hi;
-    ULONG found_mask_hi = 0UL;
-    BOOLEAN have_mask_hi = FALSE;
-    ULONG var_cnt;
-    ULONG tolud = 0xFFFFFFFFUL;
+    rebios_mtrr_cpu_ops_t ops;
+    rebios_mtrr_hw_state_t hw;
     ULONG high_end_4g;
-    BOOLEAN fb_in_uc = FALSE;
-    ULONG chosen_cov = 0UL;
-    rebios_mtrr_plan_t best;
+    unsigned long rc;
     IGFX_MTRR_SYNC *sync = &ext->MtrrSync;
 #ifndef WINNT4
     KAFFINITY active;
@@ -1026,18 +985,6 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     LONG queued_count = 0;
     UCHAR queued[IGFX_MAX_CPUS];
     ULONG cpu;
-    ULONG i;
-
-    if (fb_base <= 0x100000UL || (fb_base & 0xFFFUL) != 0UL || fb_size < 0x100000UL) {
-        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000001UL);
-        return FALSE;
-    }
-
-    igfx_cpuid(1UL, &eax, &ebx, &ecx, &edx);
-    if ((edx & (1UL << 12)) == 0UL) {
-        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000002UL);
-        return FALSE;
-    }
 
     /* Query physical RAM ranges at PASSIVE_LEVEL before affinity pinning/DPC */
     high_end_4g = igfx_query_high_ram_end_4g();
@@ -1047,94 +994,28 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     KeSetSystemAffinityThread((KAFFINITY)1u);
 #endif
 
-    igfx_cpuid(0x80000000UL, &eax, &ebx, &ecx, &edx);
-    if (eax >= 0x80000008UL) {
-        igfx_cpuid(0x80000008UL, &eax, &ebx, &ecx, &edx);
-        if ((eax & 0xFFUL) >= 32UL && (eax & 0xFFUL) <= 52UL) {
-            phys_bits = eax & 0xFFUL;
-        }
+    igfx_init_mtrr_ops(&ops);
+    rc = rebios_mtrr_inspect_and_solve(&ops, fb_base, fb_size, fb_min_size, high_end_4g, &hw);
+    if (hw.tolud != 0UL && hw.tolud != 0xFFFFFFFFUL) {
+        igfx_record_dword(HwDeviceExtension, L"DiagMtrrTolud", (ULONG)hw.tolud);
     }
-    mask_hi = (phys_bits > 32UL) ? ((1UL << (phys_bits - 32UL)) - 1UL) : 0UL;
-
-    igfx_rdmsr(REBIOS_MSR_MTRRCAP, &cap_lo, &cap_hi);
-    var_cnt = cap_lo & 0xFFUL;
-    if (var_cnt < 2UL || var_cnt > 16UL || (cap_lo & (1UL << 10)) == 0UL) {
-        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000003UL);
-#ifndef WINNT4
-        KeRevertToUserAffinityThread();
-#endif
-        return FALSE;
-    }
-
-    igfx_rdmsr(REBIOS_MSR_MTRR_DEF, &def_lo, &def_hi);
-    if ((def_lo & REBIOS_MTRR_DEF_E) == 0UL || (def_lo & 0xFFUL) != REBIOS_MTRR_TYPE_WB) {
-        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000004UL);
-#ifndef WINNT4
-        KeRevertToUserAffinityThread();
-#endif
-        return FALSE;
-    }
-
-    for (i = 0; i < var_cnt; i++) {
-        ULONG b_lo = 0, b_hi = 0, m_lo = 0, m_hi = 0;
-        ULONG r_base, r_size;
-
-        igfx_rdmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, &b_lo, &b_hi);
-        igfx_rdmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, &m_lo, &m_hi);
-        if ((m_lo & REBIOS_MTRR_MASK_VALID) == 0UL) {
-            continue;
-        }
-        if (!have_mask_hi) {
-            found_mask_hi = m_hi;
-            have_mask_hi = TRUE;
-        }
-        if (b_hi != 0UL || (b_lo & 0xFFUL) != REBIOS_MTRR_TYPE_UC) {
-            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000005UL);
-#ifndef WINNT4
-            KeRevertToUserAffinityThread();
-#endif
-            return FALSE;
-        }
-        r_base = b_lo & 0xFFFFF000UL;
-        r_size = rebios_mtrr_mask_to_size(m_lo);
-        if (r_size == 0UL || (r_size & (r_size - 1UL)) != 0UL) {
-            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000006UL);
-#ifndef WINNT4
-            KeRevertToUserAffinityThread();
-#endif
-            return FALSE;
-        }
-        if (r_base >= 0x10000000UL && r_base < tolud) {
-            tolud = r_base;
-        }
-        if (fb_base >= r_base && (fb_base - r_base) < r_size) {
-            fb_in_uc = TRUE;
-        }
-    }
-
-    if (have_mask_hi) {
-        mask_hi = found_mask_hi;
-    }
-
-    igfx_record_dword(HwDeviceExtension, L"DiagMtrrTolud", tolud);
     igfx_record_dword(HwDeviceExtension, L"DiagMtrrHigh4G", high_end_4g);
 
-    if (!fb_in_uc || tolud == 0UL || tolud == 0xFFFFFFFFUL || fb_base < tolud) {
-        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000007UL);
+    if (rc != REBIOS_MTRR_OK) {
+        igfx_record_mtrr_diag(HwDeviceExtension, (ULONG)rc);
 #ifndef WINNT4
         KeRevertToUserAffinityThread();
 #endif
         return FALSE;
     }
 
-    if (!rebios_mtrr_solve_with_fallback_ex(tolud, fb_base, fb_size, fb_min_size,
-                                            var_cnt, high_end_4g, mask_hi,
-                                            &best, &chosen_cov)) {
-        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000008UL);
+    if (hw.already_wc) {
+        igfx_record_mtrr_diag(HwDeviceExtension, (ULONG)hw.chosen_cov);
+        ext->MtrrCov = (ULONG)hw.chosen_cov;
 #ifndef WINNT4
         KeRevertToUserAffinityThread();
 #endif
-        return FALSE;
+        return TRUE;
     }
 
 #ifdef WINNT4
@@ -1145,12 +1026,12 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
 
         if (numCpus <= 1UL) {
             ULONG_PTR flags = igfx_irq_save();
-            igfx_apply_mtrr_plan_raw(&best, mask_hi, def_lo);
+            igfx_apply_mtrr_hw_raw(&hw);
             igfx_irq_restore(flags);
             igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
-                              best.def_type | (best.count << 8) | (var_cnt << 16));
-            igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
-            ext->MtrrCov = chosen_cov;
+                              (ULONG)(hw.plan.def_type | (hw.plan.count << 8) | (hw.var_cnt << 16)));
+            igfx_record_mtrr_diag(HwDeviceExtension, (ULONG)hw.chosen_cov);
+            ext->MtrrCov = (ULONG)hw.chosen_cov;
             return TRUE;
         }
 
@@ -1162,9 +1043,7 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
 
             VideoPortZeroMemory(sync, sizeof(*sync));
             VideoPortZeroMemory(queued, sizeof(queued));
-            sync->Plan = best;
-            sync->MaskHi = mask_hi;
-            sync->DefLo = def_lo;
+            sync->HwState = hw;
             igfx_mb();
 
             oldIrql = KfRaiseIrql(DISPATCH_LEVEL);
@@ -1204,9 +1083,9 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
             return FALSE;
         }
         igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
-                          best.def_type | (best.count << 8) | (var_cnt << 16));
-        igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
-        ext->MtrrCov = chosen_cov;
+                          (ULONG)(hw.plan.def_type | (hw.plan.count << 8) | (hw.var_cnt << 16)));
+        igfx_record_mtrr_diag(HwDeviceExtension, (ULONG)hw.chosen_cov);
+        ext->MtrrCov = (ULONG)hw.chosen_cov;
         return TRUE;
     }
 #else
@@ -1219,12 +1098,12 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
 
     if (ap_count == 0) {
         ULONG_PTR flags = igfx_irq_save();
-        igfx_apply_mtrr_plan_raw(&best, mask_hi, def_lo);
+        igfx_apply_mtrr_hw_raw(&hw);
         igfx_irq_restore(flags);
         igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
-                          best.def_type | (best.count << 8) | (var_cnt << 16));
-        igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
-        ext->MtrrCov = chosen_cov;
+                          (ULONG)(hw.plan.def_type | (hw.plan.count << 8) | (hw.var_cnt << 16)));
+        igfx_record_mtrr_diag(HwDeviceExtension, (ULONG)hw.chosen_cov);
+        ext->MtrrCov = (ULONG)hw.chosen_cov;
         KeRevertToUserAffinityThread();
         return TRUE;
     }
@@ -1234,9 +1113,7 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
      * (BSP) writes MTRRs LAST and triggers ReBIOS gpt_guest_types()/gpt_flush(). */
     VideoPortZeroMemory(sync, sizeof(*sync));
     VideoPortZeroMemory(queued, sizeof(queued));
-    sync->Plan = best;
-    sync->MaskHi = mask_hi;
-    sync->DefLo = def_lo;
+    sync->HwState = hw;
     igfx_mb();
 
     for (cpu = 1; cpu < IGFX_MAX_CPUS; cpu++) {
@@ -1311,7 +1188,7 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
         }
 
         /* CPU 0 (BSP) writes LAST so ReBIOS updates EPT while all APs wait. */
-        igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+        igfx_apply_mtrr_hw_raw(&sync->HwState);
 
         sync->Phase = 2;
         igfx_mb();
@@ -1328,9 +1205,9 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(
     }
 
     igfx_record_dword(HwDeviceExtension, L"DiagMtrrDef",
-                      best.def_type | (best.count << 8) | (var_cnt << 16));
-    igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
-    ext->MtrrCov = chosen_cov;
+                      (ULONG)(hw.plan.def_type | (hw.plan.count << 8) | (hw.var_cnt << 16)));
+    igfx_record_mtrr_diag(HwDeviceExtension, (ULONG)hw.chosen_cov);
+    ext->MtrrCov = (ULONG)hw.chosen_cov;
     KeRevertToUserAffinityThread();
     return TRUE;
 #endif

@@ -82,6 +82,24 @@ void test_main(void) {
     TEST_ASSERT(rc == NVME_OK, "nvme 64K readback failed: %d", rc);
     TEST_ASSERT(memcmp(buf_a, buf_b, 65536u) == 0, "nvme 64K verify mismatch");
 
+    /* 4b. 512 KiB (1024-sector, 128-page) + unaligned (+512B, 129-page) PRP list transfer */
+    TEST_ASSERT(dev.max_xfer_bytes >= 524288u,
+                "expected unlocked max_xfer_bytes >= 512K, got %u", dev.max_xfer_bytes);
+    {
+        uint8_t *big_a = (uint8_t *)osal_dma_alloc(524288u + 4096u, 4096u, &phys_tmp);
+        uint8_t *big_b = (uint8_t *)osal_dma_alloc(524288u + 4096u, 4096u, &phys_tmp);
+        TEST_ASSERT(big_a && big_b, "512K dma alloc failed");
+        for (i = 0u; i < 524288u; i++) {
+            big_a[512u + i] = (uint8_t)((i * 29u + 0x57u) ^ (i >> 9));
+        }
+        rc = nvme_rw_sync(&dev, 1, 2048u, 1024u, big_a + 512u);
+        TEST_ASSERT(rc == NVME_OK, "nvme 512K (+512B) write failed: %d", rc);
+        memset(big_b, 0, 524288u + 4096u);
+        rc = nvme_rw_sync(&dev, 0, 2048u, 1024u, big_b);
+        TEST_ASSERT(rc == NVME_OK, "nvme 512K readback failed: %d", rc);
+        TEST_ASSERT(memcmp(big_a + 512u, big_b, 524288u) == 0, "nvme 512K verify mismatch");
+    }
+
     /* 5. Scatter-gather non-contiguous 6-page PRP list write + async readback */
     for (i = 0u; i < 6u; i++) {
         sg_pages[i] = (uint8_t *)osal_dma_alloc(4096u, 4096u, &phys_tmp);
@@ -213,9 +231,21 @@ void test_main(void) {
         }
     }
 
-    /* 8. Flush & clean shutdown */
+    /* 8. Flush, clean shutdown (CC.SHN_NORMAL -> CSTS.SHST_CMPLT), and post-shutdown re-init */
     rc = nvme_flush_sync(&dev);
     TEST_ASSERT(rc == NVME_OK, "nvme flush failed: %d", rc);
+    nvme_shutdown(&dev);
+    TEST_ASSERT((osal_r32((volatile void *)(uintptr_t)pci.bar[0], NVME_REG_CSTS) &
+                 NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT,
+                "expected CSTS.SHST_CMPLT after nvme_shutdown");
+
+    nvme_setup(&dev, (volatile void *)(uintptr_t)pci.bar[0]);
+    rc = nvme_init(&dev, 1);
+    TEST_ASSERT(rc == NVME_OK && dev.ready == 1u, "post-shutdown nvme_init failed: %d", rc);
+    memset(buf_b, 0, 65536u);
+    rc = nvme_rw_sync(&dev, 0, 200u, 128u, buf_b);
+    TEST_ASSERT(rc == NVME_OK && memcmp(buf_a, buf_b, 65536u) == 0,
+                "post-shutdown 64K readback mismatch: %d", rc);
     nvme_shutdown(&dev);
 
     kprintf("TEST PASS: nvme\n");

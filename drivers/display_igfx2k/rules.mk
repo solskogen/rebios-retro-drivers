@@ -14,13 +14,13 @@ CFLAGS_DDK2K_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                     -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
                     -fno-asynchronous-unwind-tables \
                     -mpreferred-stack-boundary=2 -march=i586 -D_X86_=1 -DWIN2K \
-                    -Idrivers/display_igfx2k/inc
+                    -Icommon -Idrivers/display_igfx2k/inc
 
 CFLAGS_DDKXP64_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                       -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
                       -mno-red-zone -mno-mmx -mno-80387 \
                       -D_AMD64_=1 -D_WIN64 -DWIN2K -DWINXP64 \
-                      -Idrivers/display_igfx2k/inc
+                      -Icommon -Idrivers/display_igfx2k/inc
 
 LDFLAGS_GDI2K := -nostdlib -shared -Wl,--subsystem,native:5.0 \
                  -Wl,--entry,_DrvEnableDriver@12 -Wl,--image-base,0x10000 \
@@ -38,6 +38,7 @@ $(DIST2K)/igfx2k.sys: drivers/display_igfx2k/igfx2k.c common/rebios_mtrr.h $(CRT
 	$(PYTHON) tools/pe_fixup.py --win2k $@
 
 $(DIST2K)/igfx2kd.dll: drivers/display_igfx2k/igfx2kd.c \
+                       common/igfx_blt32.h \
                        drivers/display_igfx2k/igfx_d3d_rast.c \
                        drivers/display_igfx2k/igfx_d3d_rast.h \
                        drivers/display_igfx2k/inc/ddrawint.h \
@@ -54,6 +55,7 @@ $(DISTXP64)/igfx2k.sys: drivers/display_igfx2k/igfx2k.c common/rebios_mtrr.h $(V
 	$(PYTHON) tools/pe_fixup.py --winxp64 $@
 
 $(DISTXP64)/igfx2kd.dll: drivers/display_igfx2k/igfx2kd.c \
+                         common/igfx_blt32.h \
                          drivers/display_igfx2k/igfx_d3d_rast.c \
                          drivers/display_igfx2k/igfx_d3d_rast.h \
                          drivers/display_igfx2k/inc/ddrawint.h \
@@ -75,7 +77,7 @@ CFLAGS_DDKNT4_DLL := -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin \
                      -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
                      -fno-asynchronous-unwind-tables \
                      -mpreferred-stack-boundary=2 -march=i586 -mno-mmx -mno-80387 \
-                     -D_X86_=1 -DWINNT4 -Idrivers/display_igfx2k/inc
+                     -D_X86_=1 -DWINNT4 -Icommon -Idrivers/display_igfx2k/inc
 
 LDFLAGS_GDINT4 := -nostdlib -shared -Wl,--subsystem,native:4.0 \
                   -Wl,--entry,_DrvEnableDriver@12 -Wl,--image-base,0x5ff40000 \
@@ -85,7 +87,7 @@ LDFLAGS_GDINT4 := -nostdlib -shared -Wl,--subsystem,native:4.0 \
 $(DISTNT4)/igfxnt4d.dll: drivers/display_igfx2k/igfxnt4d.c \
                          drivers/display_igfx2k/igfxnt4d.def \
                          drivers/display_igfx2k/igfxnt4d.rc \
-                         drivers/display_igfx2k/igfxnt4_clip.h \
+                         common/igfx_blt32.h \
                          $(CRT_OBJ) tools/pe_fixup.py | dirsnt4
 	$(CC) $(CFLAGS_DDKNT4_DLL) -c drivers/display_igfx2k/igfxnt4d.c -o $(BUILDNT4)/igfxnt4d.o
 	$(WINDRES) -O coff -i drivers/display_igfx2k/igfxnt4d.rc -o $(BUILDNT4)/igfxnt4d.res

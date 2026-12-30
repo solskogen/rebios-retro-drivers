@@ -245,13 +245,14 @@ static void nv_bind_dma_pages(nvme_dev_t *d) {
 }
 
 int nvme_init(nvme_dev_t *d, int enable_irq) {
-    uint32_t cap_lo, cap_hi, to_raw, dstrd, cc, nn, nsid;
+    uint32_t cap_lo, cap_hi, to_raw, dstrd, mpsmin, cap_css, css_bits, cc, nn, nsid;
     nvme_sqe_t cmd;
     int rc;
 
     if (!d || !d->mmio) return NVME_ERR_PARAM;
 
     d->ready = 0u;
+    d->vwc_present = 0u;
     d->async_active = 0u;
     d->cq_dirty = 0u;
 
@@ -259,6 +260,18 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
     cap_hi = nv_r32(d, NVME_REG_CAP_HI);
     if (cap_lo == 0xFFFFFFFFu && cap_hi == 0xFFFFFFFFu) {
         return NVME_ERR_IO;
+    }
+
+    mpsmin = (cap_hi >> 16) & 0x0Fu;
+    if (mpsmin > 0u) {
+        osal_log("nvme: unsupported CAP.MPSMIN=%u (>4 KiB)\n", mpsmin);
+        return NVME_ERR_NOT_READY;
+    }
+    cap_css = (cap_hi >> 5) & 0xFFu;
+    if ((cap_css & NVME_CAP_CSS_NVM) == 0u && (cap_css & NVME_CAP_CSS_CSI) != 0u) {
+        css_bits = NVME_CC_CSS_CSI;
+    } else {
+        css_bits = NVME_CC_CSS_NVM;
     }
 
     d->version = nv_r32(d, NVME_REG_VS);
@@ -329,10 +342,12 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
     nv_w64(d, NVME_REG_ASQ_LO, d->asq_phys);
     nv_w64(d, NVME_REG_ACQ_LO, d->acq_phys);
 
-    /* 3. Enable controller */
-    cc = NVME_CC_ENABLE | NVME_CC_CSS_NVM | NVME_CC_MPS_4K |
-         NVME_CC_AMS_RR | NVME_CC_IOSQES | NVME_CC_IOCQES;
+    /* 3. Program CC config with EN=0 first (clearing any prior SHN shutdown bits),
+     *    then enable controller and wait for CSTS.RDY == 1 (Linux nvme_enable_ctrl). */
+    cc = css_bits | NVME_CC_MPS_4K | NVME_CC_AMS_RR |
+         NVME_CC_SHN_NONE | NVME_CC_IOSQES | NVME_CC_IOCQES;
     nv_w32(d, NVME_REG_CC, cc);
+    nv_w32(d, NVME_REG_CC, cc | NVME_CC_ENABLE);
     rc = nv_wait_rdy(d, 1u);
     if (rc != NVME_OK) return rc;
 
@@ -348,16 +363,18 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
     nv_copy_trim(d->serial,   d->scratch_va + 4u,  20u);
     nv_copy_trim(d->model,    d->scratch_va + 24u, 40u);
     nv_copy_trim(d->firmware, d->scratch_va + 64u, 8u);
+    d->vwc_present = (d->scratch_va[525] & 1u) ? 1u : 0u;
     {
         uint8_t mdts = d->scratch_va[77];
-        uint32_t mpsmin = (cap_hi >> 16) & 0x0Fu;
-        if (mdts > 0u && (mdts + 12u + mpsmin) < 24u) {
-            d->max_xfer_bytes = 1u << (12u + mpsmin + mdts);
-        } else {
-            d->max_xfer_bytes = 131072u; /* 128 KiB conservative cap */
+        uint32_t prp_cap = (d->prp_list_max ? d->prp_list_max : NVME_PRP_LIST_MAX) * NVME_PAGE_SIZE;
+        if (prp_cap > 2097152u) {
+            prp_cap = 2097152u; /* Single 4 KiB PRP list page covers up to 2 MiB */
         }
-        if (d->max_xfer_bytes > 131072u) {
-            d->max_xfer_bytes = 131072u;
+        if (mdts > 0u && (mdts + 12u + mpsmin) < 28u) {
+            uint32_t mdts_bytes = 1u << (12u + mpsmin + mdts);
+            d->max_xfer_bytes = (mdts_bytes < prp_cap) ? mdts_bytes : prp_cap;
+        } else {
+            d->max_xfer_bytes = prp_cap;
         }
     }
     nn = (uint32_t)d->scratch_va[516] |
@@ -365,14 +382,16 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
          ((uint32_t)d->scratch_va[518] << 16) |
          ((uint32_t)d->scratch_va[519] << 24);
     if (nn == 0u) nn = 1u;
-    if (nn > 16u) nn = 16u;
+    if (nn > 64u) nn = 64u;
 
-    /* 5. Identify first active Namespace (CNS = 0) */
+    /* 5. Identify first active non-metadata Namespace (CNS = 0) */
     d->nsid = 0u;
     d->total_blocks = 0u;
     for (nsid = 1u; nsid <= nn; nsid++) {
         uint64_t nsze;
-        uint8_t flbas, lbads;
+        uint8_t nlbaf, raw_flbas, flbas, lbads;
+        uint16_t ms;
+        uint32_t lbaf_off;
         memset(d->scratch_va, 0, NVME_PAGE_SIZE);
         memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = NVME_ADMIN_IDENTIFY;
@@ -391,9 +410,21 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
                ((uint64_t)d->scratch_va[6] << 48) |
                ((uint64_t)d->scratch_va[7] << 56);
         if (nsze == 0u) continue;
-        flbas = d->scratch_va[26] & 0x0Fu;
-        lbads = d->scratch_va[128u + (uint32_t)flbas * 4u + 2u];
-        if (lbads < 9u || lbads > 12u) lbads = 9u;
+        nlbaf = d->scratch_va[25];
+        raw_flbas = d->scratch_va[26];
+        /* NVMe 1.4/2.0 nvme_lbaf_index(): bits [3:0] | (bits [6:5] << 4) -> 0..63 */
+        flbas = (uint8_t)((raw_flbas & 0x0Fu) | ((raw_flbas & 0x60u) >> 1));
+        if (flbas > nlbaf && flbas >= 16u) {
+            flbas = (uint8_t)(raw_flbas & 0x0Fu);
+        }
+        lbaf_off = 128u + (uint32_t)flbas * 4u;
+        ms = (uint16_t)d->scratch_va[lbaf_off] | ((uint16_t)d->scratch_va[lbaf_off + 1u] << 8);
+        if (ms != 0u) {
+            /* Skip DIF/inline-metadata namespaces unsuitable for standard 512/4K block DMA */
+            continue;
+        }
+        lbads = d->scratch_va[lbaf_off + 2u];
+        if (lbads < 9u || lbads > 12u) continue;
         d->nsid = nsid;
         d->total_blocks = nsze;
         d->lba_shift = lbads;
@@ -405,10 +436,21 @@ int nvme_init(nvme_dev_t *d, int enable_irq) {
         return NVME_ERR_NOT_READY;
     }
 
-    /* 6. Set Number of Queues (FID = 0x07 -> 1 SQ, 1 CQ) */
+    /* 6a. Enable Volatile Write Cache if present (FID = 0x06, WCE = 1) */
+    if (d->vwc_present) {
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = NVME_ADMIN_SET_FEATURES;
+        cmd.cdw10 = NVME_FEAT_VOLATILE_WC;
+        cmd.cdw11 = 1u; /* WCE = 1 */
+        if (nv_submit_admin_sync(d, &cmd, NULL) != NVME_OK) {
+            d->vwc_present = 0u;
+        }
+    }
+
+    /* 6b. Set Number of Queues (FID = 0x07 -> 1 SQ, 1 CQ) */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADMIN_SET_FEATURES;
-    cmd.cdw10 = 0x07u;
+    cmd.cdw10 = NVME_FEAT_NUM_QUEUES;
     cmd.cdw11 = 0x00000000u; /* 0 = 1 SQ, 1 CQ */
     (void)nv_submit_admin_sync(d, &cmd, NULL);
 
@@ -685,12 +727,18 @@ int nvme_handle_irq(nvme_dev_t *d, int *completed_out, int *status_out) {
 }
 
 static int nv_poll_async_sync(nvme_dev_t *d) {
-    uint32_t timeout;
-    for (timeout = 0u; timeout < 500000u; timeout++) {
+    uint32_t iter;
+    /* Fast 1 us poll for the first 64 us (typical NVMe latency is 8-25 us),
+     * then 10 us intervals up to 5 seconds. Also handle the case where an ISR
+     * already consumed the CQE and cleared async_active. */
+    for (iter = 0u; iter < 500064u; iter++) {
         int done = 0, st = NVME_OK;
         (void)nvme_handle_irq(d, &done, &st);
         if (done) return st;
-        osal_udelay(10u);
+        if (!d->async_active) {
+            return (d->last_status == 0u) ? NVME_OK : NVME_ERR_IO;
+        }
+        osal_udelay((iter < 64u) ? 1u : 10u);
     }
     d->async_active = 0u;
     return NVME_ERR_TIMEOUT;
@@ -705,7 +753,7 @@ int nvme_rw_sg_sync(nvme_dev_t *d, int is_write, uint64_t lba, uint32_t blocks,
 }
 
 int nvme_rw_sync(nvme_dev_t *d, int is_write, uint64_t lba, uint32_t blocks, void *buf) {
-    nvme_sg_entry_t sg[64];
+    nvme_sg_entry_t sg[132];
     uint32_t sg_count = 0u;
     uint8_t *p = (uint8_t *)buf;
     uint32_t rem;
@@ -717,7 +765,7 @@ int nvme_rw_sync(nvme_dev_t *d, int is_write, uint64_t lba, uint32_t blocks, voi
         uint32_t off = (uint32_t)(va & NVME_PAGE_MASK);
         uint32_t chunk = NVME_PAGE_SIZE - off;
         if (chunk > rem) chunk = rem;
-        if (sg_count >= 64u) return NVME_ERR_NOMEM;
+        if (sg_count >= 132u) return NVME_ERR_NOMEM;
         sg[sg_count].phys_addr = osal_virt_to_phys(p);
         sg[sg_count].len = chunk;
         sg_count++;
@@ -728,7 +776,9 @@ int nvme_rw_sync(nvme_dev_t *d, int is_write, uint64_t lba, uint32_t blocks, voi
 }
 
 int nvme_flush_sync(nvme_dev_t *d) {
-    int rc = nvme_start_flush(d);
+    int rc;
+    if (!d || !d->ready) return NVME_ERR_NOT_READY;
+    rc = nvme_start_flush(d);
     if (rc != NVME_OK) return rc;
     return nv_poll_async_sync(d);
 }

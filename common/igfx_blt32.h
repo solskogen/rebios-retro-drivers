@@ -1,15 +1,29 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
- * igfxnt4_clip.h - Pure freestanding C rect, clip, 32bpp blit & WC flush helpers
+ * igfx_blt32.h - Consolidated 2D Rect, Clip, Dirty-Queue & 32bpp Shadow/WC-VRAM Core
  *
- * Shared between kernel-mode drivers/display_igfx2k/igfxnt4d.c (zero x87/SSE)
- * and Linux host unit test tests/host/test_igfxnt4d_clip.c.
+ * Pure freestanding C89 + <stdint.h> header shared across:
+ *   - Windows 98 / 98SE MiniVDD:    drivers/display_igfx/vxd_wram.c   (Open Watcom v2)
+ *   - Windows NT 4.0 GDI Driver:    drivers/display_igfx2k/igfxnt4d.c (MinGW-w64 i686)
+ *   - Win2k / XP / XP x64 GDI:      drivers/display_igfx2k/igfx2kd.c  (MinGW-w64 i686 & x86_64)
+ *   - Linux ASan/UBSan Host Tests:  tests/host/test_igfxnt4d_clip.c
+ *
+ * Rules: zero OS headers, zero CRT calls, zero x87/MMX FP instructions on 32-bit x86;
+ * uses SSE2 non-temporal streaming stores (movntdq) automatically on 64-bit XP x64.
  */
-#ifndef _IGFXNT4_CLIP_H_
-#define _IGFXNT4_CLIP_H_
+#ifndef _IGFX_BLT32_H_
+#define _IGFX_BLT32_H_
 
 #include <stddef.h>
 #include <stdint.h>
+
+#if defined(__WATCOMC__)
+#define IGFX_BLT_INLINE static __inline
+#elif defined(__GNUC__) || defined(__clang__)
+#define IGFX_BLT_INLINE static __inline__
+#else
+#define IGFX_BLT_INLINE static
+#endif
 
 typedef struct _IGFXNT4_RECT {
     int32_t left;
@@ -18,7 +32,9 @@ typedef struct _IGFXNT4_RECT {
     int32_t bottom;
 } IGFXNT4_RECT;
 
-static __inline int igfxnt4_norm_clip_rect(
+typedef IGFXNT4_RECT IGFX_BLT_RECT;
+
+IGFX_BLT_INLINE int igfxnt4_norm_clip_rect(
     int32_t cx,
     int32_t cy,
     const IGFXNT4_RECT *in,
@@ -48,7 +64,7 @@ static __inline int igfxnt4_norm_clip_rect(
     return 1;
 }
 
-static __inline int igfxnt4_intersect_rect(
+IGFX_BLT_INLINE int igfxnt4_intersect_rect(
     const IGFXNT4_RECT *a,
     const IGFXNT4_RECT *b,
     IGFXNT4_RECT *out)
@@ -71,7 +87,7 @@ static __inline int igfxnt4_intersect_rect(
     return 1;
 }
 
-static __inline void igfxnt4_rect_union(IGFXNT4_RECT *acc, int *have, const IGFXNT4_RECT *r)
+IGFX_BLT_INLINE void igfxnt4_rect_union(IGFXNT4_RECT *acc, int *have, const IGFXNT4_RECT *r)
 {
     int32_t l, t, ri, b;
     if (!acc || !have || !r) {
@@ -94,11 +110,109 @@ static __inline void igfxnt4_rect_union(IGFXNT4_RECT *acc, int *have, const IGFX
     }
 }
 
-static __inline void igfxnt4_copy_dwords(void *dst, const void *src, uint32_t dwords)
+/* Shared dirty-rectangle coalescing queue (used across Win98 & Win2k/XP/XP64).
+ * Merges rects within mergePad pixels; collapses to 1 union bounding box when full. */
+IGFX_BLT_INLINE void igfx_dirty_coalesce_rect(
+    IGFXNT4_RECT *rects,
+    uint32_t *ioCount,
+    uint32_t maxRects,
+    int32_t mergePad,
+    const IGFXNT4_RECT *r)
+{
+    uint32_t i, cnt;
+    if (!rects || !ioCount || maxRects == 0u || !r ||
+        r->left >= r->right || r->top >= r->bottom) {
+        return;
+    }
+    if (mergePad < 0) {
+        mergePad = 0;
+    }
+    cnt = *ioCount;
+    for (i = 0u; i < cnt; i++) {
+        IGFXNT4_RECT *d = &rects[i];
+        if (r->left <= d->right + mergePad && r->right + mergePad >= d->left &&
+            r->top <= d->bottom + mergePad && r->bottom + mergePad >= d->top) {
+            if (r->left < d->left) d->left = r->left;
+            if (r->top < d->top) d->top = r->top;
+            if (r->right > d->right) d->right = r->right;
+            if (r->bottom > d->bottom) d->bottom = r->bottom;
+            return;
+        }
+    }
+    if (cnt < maxRects) {
+        rects[cnt] = *r;
+        *ioCount = cnt + 1u;
+        return;
+    }
+    {
+        IGFXNT4_RECT u = *r;
+        for (i = 0u; i < cnt; i++) {
+            const IGFXNT4_RECT *d = &rects[i];
+            if (d->left < u.left) u.left = d->left;
+            if (d->top < u.top) u.top = d->top;
+            if (d->right > u.right) u.right = d->right;
+            if (d->bottom > u.bottom) u.bottom = d->bottom;
+        }
+        rects[0] = u;
+        *ioCount = 1u;
+    }
+}
+
+IGFX_BLT_INLINE void igfxnt4_copy_dwords(void *dst, const void *src, uint32_t dwords)
 {
     if (dwords == 0u) {
         return;
     }
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__IGFXNT4_HOST_TEST__)
+    {
+        uint8_t *d = (uint8_t *)dst;
+        const uint8_t *s = (const uint8_t *)src;
+        size_t blocks64 = (size_t)(dwords >> 4);
+        size_t blocks16;
+        if (blocks64 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu (%1), %%xmm0\n\t"
+                "movdqu 16(%1), %%xmm1\n\t"
+                "movdqu 32(%1), %%xmm2\n\t"
+                "movdqu 48(%1), %%xmm3\n\t"
+                "movdqu %%xmm0, (%0)\n\t"
+                "movdqu %%xmm1, 16(%0)\n\t"
+                "movdqu %%xmm2, 32(%0)\n\t"
+                "movdqu %%xmm3, 48(%0)\n\t"
+                "add $64, %0\n\t"
+                "add $64, %1\n\t"
+                "dec %2\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(s), "+r"(blocks64)
+                :
+                : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
+            dwords &= 15u;
+        }
+        blocks16 = (size_t)(dwords >> 2);
+        if (blocks16 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu (%1), %%xmm0\n\t"
+                "movdqu %%xmm0, (%0)\n\t"
+                "add $16, %0\n\t"
+                "add $16, %1\n\t"
+                "dec %2\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(s), "+r"(blocks16)
+                :
+                : "xmm0", "memory", "cc");
+            dwords &= 3u;
+        }
+        while (dwords > 0u) {
+            *(uint32_t *)d = *(const uint32_t *)s;
+            d += 4;
+            s += 4;
+            dwords--;
+        }
+        return;
+    }
+#else
     if (dwords < 32u) {
         uint32_t *d = (uint32_t *)dst;
         const uint32_t *s = (const uint32_t *)src;
@@ -117,26 +231,118 @@ static __inline void igfxnt4_copy_dwords(void *dst, const void *src, uint32_t dw
         }
         return;
     }
-#if defined(__i386__) && !defined(__IGFXNT4_HOST_TEST__)
+#if defined(__i386__) && defined(__GNUC__) && !defined(__IGFXNT4_HOST_TEST__)
     __asm__ __volatile__(
         "cld\n\t"
         "rep movsl"
         : "+D"(dst), "+S"(src), "+c"(dwords)
         :
         : "memory", "cc");
+#elif defined(__WATCOMC__) && defined(__386__)
+    _asm {
+        push esi
+        push edi
+        push ecx
+        cld
+        mov edi, [dst]
+        mov esi, [src]
+        mov ecx, [dwords]
+        rep movsd
+        pop ecx
+        pop edi
+        pop esi
+    }
 #else
     {
         uint32_t *d = (uint32_t *)dst;
         const uint32_t *s = (const uint32_t *)src;
         uint32_t i;
-        for (i = 0; i < dwords; i++) {
+        for (i = 0u; i < dwords; i++) {
             d[i] = s[i];
         }
     }
 #endif
+#endif
 }
 
-static __inline void igfxnt4_copy_dwords_rev(void *dst, const void *src, uint32_t dwords)
+/* Write-only streaming copy into Write-Combining (WC) VRAM. */
+IGFX_BLT_INLINE void igfx_copy_wc_dwords(void *dst, const void *src, uint32_t dwords)
+{
+    if (dwords == 0u) {
+        return;
+    }
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__IGFXNT4_HOST_TEST__)
+    {
+        uint8_t *d = (uint8_t *)dst;
+        const uint8_t *s = (const uint8_t *)src;
+        if ((((uintptr_t)d) & 3u) != 0u) {
+            size_t count = (size_t)dwords;
+            __asm__ __volatile__(
+                "cld\n\t"
+                "rep movsl"
+                : "+D"(d), "+S"(s), "+c"(count)
+                :
+                : "memory", "cc");
+            return;
+        }
+        while (dwords > 0u && (((uintptr_t)d) & 15u) != 0u) {
+            *(uint32_t *)d = *(const uint32_t *)s;
+            d += 4;
+            s += 4;
+            dwords--;
+        }
+        {
+            size_t blocks64 = (size_t)(dwords >> 4);
+            size_t blocks16;
+            if (blocks64 != 0u) {
+                __asm__ __volatile__(
+                    "1:\n\t"
+                    "movdqu (%1), %%xmm0\n\t"
+                    "movdqu 16(%1), %%xmm1\n\t"
+                    "movdqu 32(%1), %%xmm2\n\t"
+                    "movdqu 48(%1), %%xmm3\n\t"
+                    "movntdq %%xmm0, (%0)\n\t"
+                    "movntdq %%xmm1, 16(%0)\n\t"
+                    "movntdq %%xmm2, 32(%0)\n\t"
+                    "movntdq %%xmm3, 48(%0)\n\t"
+                    "add $64, %0\n\t"
+                    "add $64, %1\n\t"
+                    "dec %2\n\t"
+                    "jnz 1b"
+                    : "+r"(d), "+r"(s), "+r"(blocks64)
+                    :
+                    : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
+                dwords &= 15u;
+            }
+            blocks16 = (size_t)(dwords >> 2);
+            if (blocks16 != 0u) {
+                __asm__ __volatile__(
+                    "1:\n\t"
+                    "movdqu (%1), %%xmm0\n\t"
+                    "movntdq %%xmm0, (%0)\n\t"
+                    "add $16, %0\n\t"
+                    "add $16, %1\n\t"
+                    "dec %2\n\t"
+                    "jnz 1b"
+                    : "+r"(d), "+r"(s), "+r"(blocks16)
+                    :
+                    : "xmm0", "memory", "cc");
+                dwords &= 3u;
+            }
+        }
+        while (dwords > 0u) {
+            *(uint32_t *)d = *(const uint32_t *)s;
+            d += 4;
+            s += 4;
+            dwords--;
+        }
+    }
+#else
+    igfxnt4_copy_dwords(dst, src, dwords);
+#endif
+}
+
+IGFX_BLT_INLINE void igfxnt4_copy_dwords_rev(void *dst, const void *src, uint32_t dwords)
 {
     uint32_t *d = (uint32_t *)dst;
     const uint32_t *s = (const uint32_t *)src;
@@ -146,11 +352,58 @@ static __inline void igfxnt4_copy_dwords_rev(void *dst, const void *src, uint32_
     }
 }
 
-static __inline void igfxnt4_fill_dwords(void *dst, uint32_t color, uint32_t dwords)
+IGFX_BLT_INLINE void igfxnt4_fill_dwords(void *dst, uint32_t color, uint32_t dwords)
 {
     if (dwords == 0u) {
         return;
     }
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__IGFXNT4_HOST_TEST__)
+    {
+        uint8_t *d = (uint8_t *)dst;
+        if (dwords >= 4u) {
+            size_t blocks64 = (size_t)(dwords >> 4);
+            size_t blocks16;
+            if (blocks64 != 0u) {
+                __asm__ __volatile__(
+                    "movd %2, %%xmm0\n\t"
+                    "pshufd $0, %%xmm0, %%xmm0\n\t"
+                    "1:\n\t"
+                    "movdqu %%xmm0, (%0)\n\t"
+                    "movdqu %%xmm0, 16(%0)\n\t"
+                    "movdqu %%xmm0, 32(%0)\n\t"
+                    "movdqu %%xmm0, 48(%0)\n\t"
+                    "add $64, %0\n\t"
+                    "dec %1\n\t"
+                    "jnz 1b"
+                    : "+r"(d), "+r"(blocks64)
+                    : "r"(color)
+                    : "xmm0", "memory", "cc");
+                dwords &= 15u;
+            }
+            blocks16 = (size_t)(dwords >> 2);
+            if (blocks16 != 0u) {
+                __asm__ __volatile__(
+                    "movd %2, %%xmm0\n\t"
+                    "pshufd $0, %%xmm0, %%xmm0\n\t"
+                    "1:\n\t"
+                    "movdqu %%xmm0, (%0)\n\t"
+                    "add $16, %0\n\t"
+                    "dec %1\n\t"
+                    "jnz 1b"
+                    : "+r"(d), "+r"(blocks16)
+                    : "r"(color)
+                    : "xmm0", "memory", "cc");
+                dwords &= 3u;
+            }
+        }
+        while (dwords > 0u) {
+            *(uint32_t *)d = color;
+            d += 4;
+            dwords--;
+        }
+        return;
+    }
+#else
     if (dwords < 32u) {
         uint32_t *d = (uint32_t *)dst;
         while (dwords >= 4u) {
@@ -167,27 +420,113 @@ static __inline void igfxnt4_fill_dwords(void *dst, uint32_t color, uint32_t dwo
         }
         return;
     }
-#if defined(__i386__) && !defined(__IGFXNT4_HOST_TEST__)
+#if defined(__i386__) && defined(__GNUC__) && !defined(__IGFXNT4_HOST_TEST__)
     __asm__ __volatile__(
         "cld\n\t"
         "rep stosl"
         : "+D"(dst), "+c"(dwords)
         : "a"(color)
         : "memory", "cc");
+#elif defined(__WATCOMC__) && defined(__386__)
+    _asm {
+        push edi
+        push ecx
+        push eax
+        cld
+        mov edi, [dst]
+        mov eax, [color]
+        mov ecx, [dwords]
+        rep stosd
+        pop eax
+        pop ecx
+        pop edi
+    }
 #else
     {
         uint32_t *d = (uint32_t *)dst;
         uint32_t i;
-        for (i = 0; i < dwords; i++) {
+        for (i = 0u; i < dwords; i++) {
             d[i] = color;
         }
     }
+#endif
+#endif
+}
+
+/* Write-only streaming fill into Write-Combining (WC) VRAM. */
+IGFX_BLT_INLINE void igfx_fill_wc_dwords(void *dst, uint32_t color, uint32_t dwords)
+{
+    if (dwords == 0u) {
+        return;
+    }
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__IGFXNT4_HOST_TEST__)
+    {
+        uint8_t *d = (uint8_t *)dst;
+        if ((((uintptr_t)d) & 3u) != 0u) {
+            size_t count = (size_t)dwords;
+            __asm__ __volatile__(
+                "cld\n\t"
+                "rep stosl"
+                : "+D"(d), "+c"(count)
+                : "a"(color)
+                : "memory", "cc");
+            return;
+        }
+        while (dwords > 0u && (((uintptr_t)d) & 15u) != 0u) {
+            *(uint32_t *)d = color;
+            d += 4;
+            dwords--;
+        }
+        if (dwords >= 4u) {
+            size_t blocks64 = (size_t)(dwords >> 4);
+            size_t blocks16;
+            if (blocks64 != 0u) {
+                __asm__ __volatile__(
+                    "movd %2, %%xmm0\n\t"
+                    "pshufd $0, %%xmm0, %%xmm0\n\t"
+                    "1:\n\t"
+                    "movntdq %%xmm0, (%0)\n\t"
+                    "movntdq %%xmm0, 16(%0)\n\t"
+                    "movntdq %%xmm0, 32(%0)\n\t"
+                    "movntdq %%xmm0, 48(%0)\n\t"
+                    "add $64, %0\n\t"
+                    "dec %1\n\t"
+                    "jnz 1b"
+                    : "+r"(d), "+r"(blocks64)
+                    : "r"(color)
+                    : "xmm0", "memory", "cc");
+                dwords &= 15u;
+            }
+            blocks16 = (size_t)(dwords >> 2);
+            if (blocks16 != 0u) {
+                __asm__ __volatile__(
+                    "movd %2, %%xmm0\n\t"
+                    "pshufd $0, %%xmm0, %%xmm0\n\t"
+                    "1:\n\t"
+                    "movntdq %%xmm0, (%0)\n\t"
+                    "add $16, %0\n\t"
+                    "dec %1\n\t"
+                    "jnz 1b"
+                    : "+r"(d), "+r"(blocks16)
+                    : "r"(color)
+                    : "xmm0", "memory", "cc");
+                dwords &= 3u;
+            }
+        }
+        while (dwords > 0u) {
+            *(uint32_t *)d = color;
+            d += 4;
+            dwords--;
+        }
+    }
+#else
+    igfxnt4_fill_dwords(dst, color, dwords);
 #endif
 }
 
 /* Compute aligned dword span for a dirty rectangle flush (any bpp).
  * Returns 1 if non-empty, 0 if empty/out-of-bounds. */
-static __inline int igfxnt4_calc_flush_span(
+IGFX_BLT_INLINE int igfxnt4_calc_flush_span(
     int32_t cx,
     int32_t cy,
     uint32_t bytesPerPixel,
@@ -228,7 +567,7 @@ static __inline int igfxnt4_calc_flush_span(
 }
 
 /* Write-only flush from WB shadow RAM to WC VRAM (zero reads from dst). */
-static __inline void igfxnt4_flush_rect_mem(
+IGFX_BLT_INLINE void igfxnt4_flush_rect_mem(
     uint8_t *dstVram,
     uint32_t dstStride,
     const uint8_t *srcShadow,
@@ -256,10 +595,10 @@ static __inline void igfxnt4_flush_rect_mem(
     src = srcShadow + (size_t)(uint32_t)r.top * (size_t)srcStride + xOff;
     dst = dstVram + (size_t)(uint32_t)r.top * (size_t)dstStride + xOff;
     if (contig) {
-        igfxnt4_copy_dwords(dst, src, dwords * (uint32_t)rows);
+        igfx_copy_wc_dwords(dst, src, dwords * (uint32_t)rows);
     } else {
         for (y = 0; y < rows; y++) {
-            igfxnt4_copy_dwords(dst, src, dwords);
+            igfx_copy_wc_dwords(dst, src, dwords);
             src += srcStride;
             dst += dstStride;
         }
@@ -267,7 +606,7 @@ static __inline void igfxnt4_flush_rect_mem(
 }
 
 /* Solid 32bpp fill in WB shadow RAM for a pre-clipped rect. */
-static __inline void igfxnt4_solid_fill32_rect(
+IGFX_BLT_INLINE void igfxnt4_solid_fill32_rect(
     uint8_t *dstShadow,
     uint32_t dstStride,
     const IGFXNT4_RECT *r,
@@ -283,15 +622,19 @@ static __inline void igfxnt4_solid_fill32_rect(
     dwords = (uint32_t)(r->right - r->left);
     rows = r->bottom - r->top;
     dst = dstShadow + (size_t)(uint32_t)r->top * (size_t)dstStride + (size_t)(uint32_t)r->left * 4u;
-    for (y = 0; y < rows; y++) {
-        igfxnt4_fill_dwords(dst, color, dwords);
-        dst += dstStride;
+    if (dwords * 4u == dstStride) {
+        igfxnt4_fill_dwords(dst, color, dwords * (uint32_t)rows);
+    } else {
+        for (y = 0; y < rows; y++) {
+            igfxnt4_fill_dwords(dst, color, dwords);
+            dst += dstStride;
+        }
     }
 }
 
 /* Solid 32bpp fill dual-written to WB shadow RAM and WC VRAM (zero shadow reads).
  * Separates shadow and VRAM row loops so WC write-combining stays pure sequential. */
-static __inline void igfxnt4_solid_fill32_dual(
+IGFX_BLT_INLINE void igfxnt4_solid_fill32_dual(
     uint8_t *dstShadow,
     uint32_t shadowStride,
     uint8_t *dstVram,
@@ -301,31 +644,23 @@ static __inline void igfxnt4_solid_fill32_dual(
 {
     int32_t rows, y;
     uint32_t dwords;
-    uint8_t *sRow, *vRow;
+    uint8_t *vRow;
 
     if (!dstShadow || !r || r->left >= r->right || r->top >= r->bottom) {
         return;
     }
-    dwords = (uint32_t)(r->right - r->left);
-    rows = r->bottom - r->top;
-    sRow = dstShadow + (size_t)(uint32_t)r->top * (size_t)shadowStride + (size_t)(uint32_t)r->left * 4u;
-    if (dwords * 4u == shadowStride) {
-        igfxnt4_fill_dwords(sRow, color, dwords * (uint32_t)rows);
-    } else {
-        for (y = 0; y < rows; y++) {
-            igfxnt4_fill_dwords(sRow, color, dwords);
-            sRow += shadowStride;
-        }
-    }
+    igfxnt4_solid_fill32_rect(dstShadow, shadowStride, r, color);
     if (!dstVram) {
         return;
     }
+    dwords = (uint32_t)(r->right - r->left);
+    rows = r->bottom - r->top;
     vRow = dstVram + (size_t)(uint32_t)r->top * (size_t)vramStride + (size_t)(uint32_t)r->left * 4u;
     if (dwords * 4u == vramStride) {
-        igfxnt4_fill_dwords(vRow, color, dwords * (uint32_t)rows);
+        igfx_fill_wc_dwords(vRow, color, dwords * (uint32_t)rows);
     } else {
         for (y = 0; y < rows; y++) {
-            igfxnt4_fill_dwords(vRow, color, dwords);
+            igfx_fill_wc_dwords(vRow, color, dwords);
             vRow += vramStride;
         }
     }
@@ -333,7 +668,7 @@ static __inline void igfxnt4_solid_fill32_dual(
 
 /* Byte-at-a-time 1bpp glyph blit into WB shadow RAM (skips 0x00 bytes in 1 check
  * and unrolls full interior bytes). Updates tight ink bounds if non-NULL. */
-static __inline int igfxnt4_blit_glyph1bpp_shadow32(
+IGFX_BLT_INLINE int igfxnt4_blit_glyph1bpp_shadow32(
     uint8_t *shadowBase,
     uint32_t shadowStride,
     int32_t cl,
@@ -389,14 +724,14 @@ static __inline int igfxnt4_blit_glyph1bpp_shadow32(
             if (px >= x0 && px + 8 <= x1) {
                 uint32_t *d = sRow + px;
                 uint32_t m;
-                m = -(uint32_t)((b >> 7) & 1u); d[0] = (d[0] & ~m) | (color & m);
-                m = -(uint32_t)((b >> 6) & 1u); d[1] = (d[1] & ~m) | (color & m);
-                m = -(uint32_t)((b >> 5) & 1u); d[2] = (d[2] & ~m) | (color & m);
-                m = -(uint32_t)((b >> 4) & 1u); d[3] = (d[3] & ~m) | (color & m);
-                m = -(uint32_t)((b >> 3) & 1u); d[4] = (d[4] & ~m) | (color & m);
-                m = -(uint32_t)((b >> 2) & 1u); d[5] = (d[5] & ~m) | (color & m);
-                m = -(uint32_t)((b >> 1) & 1u); d[6] = (d[6] & ~m) | (color & m);
-                m = -(uint32_t)( b       & 1u); d[7] = (d[7] & ~m) | (color & m);
+                m = 0u - (uint32_t)((b >> 7) & 1u); d[0] = (d[0] & ~m) | (color & m);
+                m = 0u - (uint32_t)((b >> 6) & 1u); d[1] = (d[1] & ~m) | (color & m);
+                m = 0u - (uint32_t)((b >> 5) & 1u); d[2] = (d[2] & ~m) | (color & m);
+                m = 0u - (uint32_t)((b >> 4) & 1u); d[3] = (d[3] & ~m) | (color & m);
+                m = 0u - (uint32_t)((b >> 3) & 1u); d[4] = (d[4] & ~m) | (color & m);
+                m = 0u - (uint32_t)((b >> 2) & 1u); d[5] = (d[5] & ~m) | (color & m);
+                m = 0u - (uint32_t)((b >> 1) & 1u); d[6] = (d[6] & ~m) | (color & m);
+                m = 0u - (uint32_t)( b       & 1u); d[7] = (d[7] & ~m) | (color & m);
             } else {
                 int bit;
                 for (bit = 0; bit < 8; bit++) {
@@ -412,9 +747,8 @@ static __inline int igfxnt4_blit_glyph1bpp_shadow32(
     return 1;
 }
 
-/* Byte-at-a-time 1bpp glyph blit dual-written to WB shadow RAM and WC VRAM
- * (skips 0x00 bytes, unrolls full interior bytes, zero background writes). */
-static __inline int igfxnt4_blit_glyph1bpp_dual32(
+/* Byte-at-a-time 1bpp glyph blit dual-written to WB shadow RAM and WC VRAM. */
+IGFX_BLT_INLINE int igfxnt4_blit_glyph1bpp_dual32(
     uint8_t *shadowBase,
     uint32_t shadowStride,
     uint8_t *vramBase,
@@ -499,10 +833,8 @@ static __inline int igfxnt4_blit_glyph1bpp_dual32(
 }
 
 /* Detect a simple closed integer-aligned axis-aligned rectangle from 28.4
- * fixed-point path vertices (4 or 5 points; if 5, last point equals first).
- * Returns 1 and writes inclusive corner coords [minX, minY, maxX, maxY] iff
- * maxX >= minX + 2 && maxY >= minY + 2. */
-static __inline int igfxnt4_detect_axis_rect(
+ * fixed-point path vertices (4 or 5 points; if 5, last point equals first). */
+IGFX_BLT_INLINE int igfxnt4_detect_axis_rect(
     const int32_t *ptsXY,
     uint32_t count,
     int32_t *outMinX,
@@ -536,7 +868,6 @@ static __inline int igfxnt4_detect_axis_rect(
         y[i] = fy >> 4;
     }
 
-    /* Check alternating horizontal/vertical edges with non-zero length */
     if (y[0] == y[1] && x[0] != x[1]) {
         firstHoriz = 1;
     } else if (x[0] == x[1] && y[0] != y[1]) {
@@ -574,7 +905,7 @@ static __inline int igfxnt4_detect_axis_rect(
 
 /* 32bpp copy in WB shadow RAM supporting full vertical & horizontal overlap
  * as well as negative srcDelta (bottom-up DIB sources). */
-static __inline void igfxnt4_copy32_rect(
+IGFX_BLT_INLINE void igfxnt4_copy32_rect(
     uint8_t *dstShadow,
     uint32_t dstStride,
     const uint8_t *srcBits,
@@ -594,7 +925,6 @@ static __inline void igfxnt4_copy32_rect(
     h = r->bottom - r->top;
 
     if (srcBits == dstShadow && r->top > srcY && r->top < srcY + h) {
-        /* Bottom-up copy for downward scroll */
         dst = dstShadow + (size_t)(uint32_t)(r->bottom - 1) * (size_t)dstStride + (size_t)(uint32_t)r->left * 4u;
         src = srcBits + (ptrdiff_t)(srcY + h - 1) * (ptrdiff_t)srcDelta + (ptrdiff_t)srcX * 4;
         for (y = h - 1; y >= 0; y--) {
@@ -603,7 +933,6 @@ static __inline void igfxnt4_copy32_rect(
             src -= srcDelta;
         }
     } else if (srcBits == dstShadow && r->top == srcY && r->left > srcX && r->left < srcX + w) {
-        /* Reverse dword copy for rightward overlapping horizontal shift */
         dst = dstShadow + (size_t)(uint32_t)r->top * (size_t)dstStride + (size_t)(uint32_t)r->left * 4u;
         src = srcBits + (ptrdiff_t)srcY * (ptrdiff_t)srcDelta + (ptrdiff_t)srcX * 4;
         for (y = 0; y < h; y++) {
@@ -625,8 +954,8 @@ static __inline void igfxnt4_copy32_rect(
 /* 32bpp copy to WB shadow RAM and WC VRAM. Supports negative srcDelta
  * (bottom-up DIB sources). For external sources, copies each L1-hot source
  * row to both targets in one pass; for same-surface scrolls, performs
- * overlap-safe shadow copy first and then flushes to VRAM. */
-static __inline void igfxnt4_copy32_dual(
+ * overlap-safe shadow copy first and then streams to WC VRAM. */
+IGFX_BLT_INLINE void igfxnt4_copy32_dual(
     uint8_t *dstShadow,
     uint32_t shadowStride,
     uint8_t *dstVram,
@@ -652,10 +981,14 @@ static __inline void igfxnt4_copy32_dual(
             h = r->bottom - r->top;
             sRow = dstShadow + (size_t)(uint32_t)r->top * (size_t)shadowStride + (size_t)(uint32_t)r->left * 4u;
             vRow = dstVram + (size_t)(uint32_t)r->top * (size_t)vramStride + (size_t)(uint32_t)r->left * 4u;
-            for (y = 0; y < h; y++) {
-                igfxnt4_copy_dwords(vRow, sRow, w);
-                sRow += shadowStride;
-                vRow += vramStride;
+            if (w * 4u == shadowStride && shadowStride == vramStride) {
+                igfx_copy_wc_dwords(vRow, sRow, w * (uint32_t)h);
+            } else {
+                for (y = 0; y < h; y++) {
+                    igfx_copy_wc_dwords(vRow, sRow, w);
+                    sRow += shadowStride;
+                    vRow += vramStride;
+                }
             }
         }
         return;
@@ -667,11 +1000,11 @@ static __inline void igfxnt4_copy32_dual(
     srcRow = srcBits + (ptrdiff_t)srcY * (ptrdiff_t)srcDelta + (ptrdiff_t)srcX * 4;
     for (y = 0; y < h; y++) {
         igfxnt4_copy_dwords(sRow, srcRow, w);
-        igfxnt4_copy_dwords(vRow, srcRow, w);
+        igfx_copy_wc_dwords(vRow, srcRow, w);
         srcRow += srcDelta;
         sRow += shadowStride;
         vRow += vramStride;
     }
 }
 
-#endif /* _IGFXNT4_CLIP_H_ */
+#endif /* _IGFX_BLT32_H_ */

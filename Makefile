@@ -341,12 +341,14 @@ host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
 	$(BUILD)/host_tests/test_hdant4_ring
 	$(HOST_CC) $(HOST_CFLAGS) -Idrivers/audio_hda tests/host/test_hdant4_synth.c -o $(BUILD)/host_tests/test_hdant4_synth
 	$(BUILD)/host_tests/test_hdant4_synth
-	$(HOST_CC) $(HOST_CFLAGS) -Idrivers/display_igfx2k tests/host/test_igfxnt4d_clip.c -o $(BUILD)/host_tests/test_igfxnt4d_clip
+	$(HOST_CC) $(HOST_CFLAGS) -Icommon tests/host/test_igfxnt4d_clip.c -o $(BUILD)/host_tests/test_igfxnt4d_clip
 	$(BUILD)/host_tests/test_igfxnt4d_clip
 	$(HOST_CC) $(HOST_CFLAGS) -mmmx -msse2 -D__IGFXGL_HOST_TEST__=1 -Idrivers/opengl_nt4 tests/host/test_igfxgl_rast.c drivers/opengl_nt4/igfxgl_rast.c drivers/opengl_nt4/igfxgl_mmx.c drivers/opengl_nt4/igfxgl_sse2.c -o $(BUILD)/host_tests/test_igfxgl_rast
 	$(BUILD)/host_tests/test_igfxgl_rast
 	$(HOST_CC) $(HOST_CFLAGS) -DOSAL_MOCK_MMIO -Icommon/hwcore tests/host/test_sdhci_hs.c common/hwcore/sdhci_core.c -o $(BUILD)/host_tests/test_sdhci_hs
 	$(BUILD)/host_tests/test_sdhci_hs
+	$(HOST_CC) $(HOST_CFLAGS) -DOSAL_MOCK_MMIO -Icommon/hwcore tests/host/test_nvme_core.c common/hwcore/nvme_core.c -o $(BUILD)/host_tests/test_nvme_core
+	$(BUILD)/host_tests/test_nvme_core
 	$(HOST_CC) $(HOST_VMHAL_CFLAGS) tests/host/test_vmhal9x.c drivers/display_igfx/vmhal9x.c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILD)/host_tests/test_vmhal9x
 	$(BUILD)/host_tests/test_vmhal9x
 	$(PYTHON) tools/verify_abi.py

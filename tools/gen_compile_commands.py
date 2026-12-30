@@ -122,6 +122,7 @@ def build_entries() -> list[dict]:
                 "-march=i586", "-mno-mmx", "-mno-80387",
                 "-D_X86_=1", "-DWINNT4",
                 "-isystem", "/usr/i686-w64-mingw32/include",
+                f"-I{ROOT}/common",
                 f"-I{ROOT}/drivers/display_igfx2k/inc",
                 f"-I{ROOT}/drivers/display_igfx2k",
             ])
@@ -180,13 +181,17 @@ def build_entries() -> list[dict]:
         "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/drivers/audio_hda",
     ])
     add("tests/host/test_igfxnt4d_clip.c", [
-        "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/drivers/display_igfx2k",
+        "clang", "-O2", "-g", "-Wall", "-Wextra", f"-I{ROOT}/common",
     ])
     add("tests/host/test_igfxgl_rast.c", [
         "clang", "-O2", "-g", "-Wall", "-Wextra", "-D__IGFXGL_HOST_TEST__=1",
         f"-I{ROOT}/drivers/opengl_nt4",
     ])
     add("tests/host/test_sdhci_hs.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra", "-DOSAL_MOCK_MMIO",
+        f"-I{ROOT}/common/hwcore",
+    ])
+    add("tests/host/test_nvme_core.c", [
         "clang", "-O2", "-g", "-Wall", "-Wextra", "-DOSAL_MOCK_MMIO",
         f"-I{ROOT}/common/hwcore",
     ])

@@ -1510,208 +1510,219 @@ static void cpu_wrmsr(DWORD msr, DWORD lo, DWORD hi)
 	}
 }
 
+static DWORD cpu_read_cr0(void)
+{
+	DWORD v = 0;
+	_asm
+	{
+		mov eax, cr0
+		mov [v], eax
+	}
+	return v;
+}
+
+static void cpu_write_cr0(DWORD v)
+{
+	_asm
+	{
+		mov eax, [v]
+		mov cr0, eax
+	}
+}
+
+static DWORD cpu_read_cr3(void)
+{
+	DWORD v = 0;
+	_asm
+	{
+		mov eax, cr3
+		mov [v], eax
+	}
+	return v;
+}
+
+static void cpu_write_cr3(DWORD v)
+{
+	_asm
+	{
+		mov eax, [v]
+		mov cr3, eax
+	}
+}
+
+static DWORD cpu_read_cr4(void)
+{
+	DWORD v = 0;
+	_asm
+	{
+		mov eax, cr4
+		mov [v], eax
+	}
+	return v;
+}
+
+static void cpu_write_cr4(DWORD v)
+{
+	_asm
+	{
+		mov eax, [v]
+		mov cr4, eax
+	}
+}
+
+static void cpu_wbinvd(void)
+{
+	_asm
+	{
+		wbinvd
+	}
+}
+
 #include "rebios_mtrr.h"
 
-static BOOL rebios_mtrr_set_wc(DWORD fb_base, DWORD fb_size, DWORD fb_min_size)
+static unsigned long vesa_mtrr_enter_no_cache(unsigned long *saved_cr4_out)
 {
-	DWORD eax = 0, ebx = 0, ecx = 0, edx = 0;
-	DWORD cap_lo = 0, cap_hi = 0;
-	DWORD def_lo = 0, def_hi = 0;
-	DWORD phys_bits = 36UL;
-	DWORD mask_hi;
-	DWORD found_mask_hi = 0UL;
-	BOOL have_mask_hi = FALSE;
-	DWORD var_cnt;
-	DWORD avail_cnt;
-	DWORD tolud = 0xFFFFFFFFUL;
-	BOOL fb_in_uc = FALSE;
-	BOOL fb_in_wc = FALSE;
-	DWORD chosen_cov = 0UL;
-	rebios_mtrr_plan_t best;
-	DWORD pres_blo[16], pres_bhi[16], pres_mlo[16], pres_mhi[16];
-	DWORD pres_cnt = 0UL;
-	DWORD irq_flags;
-	DWORD i;
-
-	if(fb_base <= 0x100000UL || (fb_base & 0xFFFUL) != 0UL || fb_size < 0x100000UL)
+	DWORD old_cr0 = cpu_read_cr0();
+	DWORD old_cr4 = cpu_read_cr4();
+	if(saved_cr4_out != NULL)
 	{
-		return FALSE;
+		*saved_cr4_out = old_cr4;
+	}
+	cpu_write_cr0((old_cr0 | 0x40000000UL) & ~0x20000000UL);
+	cpu_wbinvd();
+	if((old_cr4 & 0x80UL) != 0UL)
+	{
+		cpu_write_cr4(old_cr4 & ~0x80UL);
+	}
+	else
+	{
+		cpu_write_cr3(cpu_read_cr3());
+	}
+	return old_cr0;
+}
+
+static void vesa_mtrr_leave_no_cache(unsigned long saved_cr0, unsigned long saved_cr4)
+{
+	cpu_wbinvd();
+	cpu_write_cr3(cpu_read_cr3());
+	cpu_write_cr0(saved_cr0);
+	if((saved_cr4 & 0x80UL) != 0UL)
+	{
+		cpu_write_cr4(saved_cr4);
+	}
+}
+
+typedef struct _vesa_pte_ctx_t
+{
+	DWORD cr3_val;
+	DWORD cached_pt_phys;
+	volatile unsigned long *cached_pt_lin;
+} vesa_pte_ctx_t;
+
+static volatile unsigned long *vesa_pte_get_pd(void *ctx)
+{
+	vesa_pte_ctx_t *c = (vesa_pte_ctx_t *)ctx;
+	ULONG lin = _MapPhysToLinear(c->cr3_val & 0xFFFFF000UL, 0x1000UL, 0UL);
+	if(lin == 0UL || lin == 0xFFFFFFFFUL)
+	{
+		return NULL;
+	}
+	return (volatile unsigned long *)lin;
+}
+
+static volatile unsigned long *vesa_pte_get_pt(void *ctx, unsigned long pde, unsigned long va)
+{
+	vesa_pte_ctx_t *c = (vesa_pte_ctx_t *)ctx;
+	DWORD pt_phys = pde & 0xFFFFF000UL;
+	(void)va;
+	if(pt_phys != c->cached_pt_phys)
+	{
+		ULONG lin = _MapPhysToLinear(pt_phys, 0x1000UL, 0UL);
+		c->cached_pt_lin = (lin == 0UL || lin == 0xFFFFFFFFUL)
+			? NULL : (volatile unsigned long *)lin;
+		c->cached_pt_phys = pt_phys;
+	}
+	return c->cached_pt_lin;
+}
+
+static void vesa_fix_vram_ptes(DWORD lin_base, DWORD phys_base, DWORD byte_len)
+{
+	DWORD sample_pte = 0UL;
+	DWORD cr4_val, fixed, pte_before = 0UL;
+	vesa_pte_ctx_t pctx;
+	rebios_mtrr_pte32_ops_t pops;
+
+	if(lin_base == 0UL || lin_base == 0xFFFFFFFFUL || byte_len < 0x1000UL)
+	{
+		return;
+	}
+	if(_CopyPageTable(lin_base >> 12, 1UL, &sample_pte, 0UL) && (sample_pte & 0x18UL) == 0UL)
+	{
+		return;
 	}
 
-	cpu_cpuid(1UL, &eax, &ebx, &ecx, &edx);
-	if((edx & (1UL << 12)) == 0UL)
+	cr4_val = cpu_read_cr4();
+	pctx.cr3_val = cpu_read_cr3();
+	pctx.cached_pt_phys = 0xFFFFFFFFUL;
+	pctx.cached_pt_lin = NULL;
+
+	pops.ctx = &pctx;
+	pops.get_pd_va = vesa_pte_get_pd;
+	pops.get_pt_va = vesa_pte_get_pt;
+	pops.invlpg = NULL;
+
+	fixed = rebios_mtrr_clear_ptes32(&pops, cr4_val, lin_base, phys_base, byte_len, &pte_before, NULL);
+	if(fixed > 0UL)
 	{
-		return FALSE;
-	}
-
-	cpu_cpuid(0x80000000UL, &eax, &ebx, &ecx, &edx);
-	if(eax >= 0x80000008UL)
-	{
-		cpu_cpuid(0x80000008UL, &eax, &ebx, &ecx, &edx);
-		if((eax & 0xFFUL) >= 32UL && (eax & 0xFFUL) <= 52UL)
+		DWORD irq_flags = vesa_irq_save();
+		if((cr4_val & 0x80UL) != 0UL)
 		{
-			phys_bits = eax & 0xFFUL;
-		}
-	}
-	mask_hi = (phys_bits > 32UL) ? ((1UL << (phys_bits - 32UL)) - 1UL) : 0UL;
-
-	cpu_rdmsr(REBIOS_MSR_MTRRCAP, &cap_lo, &cap_hi);
-	var_cnt = cap_lo & 0xFFUL;
-	if(var_cnt < 2UL || var_cnt > 16UL || (cap_lo & (1UL << 10)) == 0UL)
-	{
-		return FALSE;
-	}
-
-	cpu_rdmsr(REBIOS_MSR_MTRR_DEF, &def_lo, &def_hi);
-	if((def_lo & REBIOS_MTRR_DEF_E) == 0UL || (def_lo & 0xFFUL) != REBIOS_MTRR_TYPE_WB)
-	{
-		return FALSE;
-	}
-
-	for(i = 0; i < var_cnt; i++)
-	{
-		DWORD b_lo = 0, b_hi = 0, m_lo = 0, m_hi = 0;
-		DWORD r_type, r_base, r_size;
-
-		cpu_rdmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, &b_lo, &b_hi);
-		cpu_rdmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, &m_lo, &m_hi);
-		if((m_lo & REBIOS_MTRR_MASK_VALID) == 0UL)
-		{
-			continue;
-		}
-		if(!have_mask_hi && (m_lo & 0xFFFFF000UL) != 0UL)
-		{
-			found_mask_hi = m_hi;
-			have_mask_hi = TRUE;
-		}
-
-		r_type = b_lo & 0xFFUL;
-
-		/* Preserve >= 4 GiB entries verbatim (e.g. >4GB RAM/MMIO on 8GB Gemini Lake) */
-		if(b_hi != 0UL || (m_lo & 0xFFFFF000UL) == 0UL)
-		{
-			if(pres_cnt < 16UL)
-			{
-				pres_blo[pres_cnt] = b_lo;
-				pres_bhi[pres_cnt] = b_hi;
-				pres_mlo[pres_cnt] = m_lo;
-				pres_mhi[pres_cnt] = m_hi;
-				pres_cnt++;
-			}
-			continue;
-		}
-
-		r_base = b_lo & 0xFFFFF000UL;
-		r_size = rebios_mtrr_mask_to_size(m_lo);
-		if(r_size == 0UL || (r_size & (r_size - 1UL)) != 0UL)
-		{
-			return FALSE;
-		}
-
-		if(r_type == REBIOS_MTRR_TYPE_UC)
-		{
-			if(r_base >= 0x10000000UL && r_base < tolud)
-			{
-				tolud = r_base;
-			}
-			if(fb_base >= r_base && (fb_base - r_base) < r_size)
-			{
-				fb_in_uc = TRUE;
-			}
-		}
-		else if(r_type == REBIOS_MTRR_TYPE_WB)
-		{
-			/* Redundant with DEF_TYPE=WB (and Plan 1/2 emits [0, tolud) WB when DEF_TYPE=UC) */
-			continue;
-		}
-		else if(r_type == REBIOS_MTRR_TYPE_WC)
-		{
-			if(fb_base >= r_base && (fb_base - r_base) < r_size &&
-			   (r_size - (fb_base - r_base)) >= fb_min_size)
-			{
-				fb_in_wc = TRUE;
-			}
-			else if(pres_cnt < 16UL)
-			{
-				pres_blo[pres_cnt] = b_lo;
-				pres_bhi[pres_cnt] = b_hi;
-				pres_mlo[pres_cnt] = m_lo;
-				pres_mhi[pres_cnt] = m_hi;
-				pres_cnt++;
-			}
+			cpu_write_cr4(cr4_val & ~0x80UL);
+			cpu_write_cr4(cr4_val);
 		}
 		else
 		{
-			/* WP / WT (e.g. SPI ROM at 0xFF000000): preserve verbatim if disjoint from FB */
-			if(fb_base >= r_base && (fb_base - r_base) < r_size)
-			{
-				return FALSE;
-			}
-			if(pres_cnt < 16UL)
-			{
-				pres_blo[pres_cnt] = b_lo;
-				pres_bhi[pres_cnt] = b_hi;
-				pres_mlo[pres_cnt] = m_lo;
-				pres_mhi[pres_cnt] = m_hi;
-				pres_cnt++;
-			}
+			cpu_write_cr3(pctx.cr3_val);
 		}
+		vesa_irq_restore(irq_flags);
+		dbg_printf("Cleared PCD/PWT on %lu VRAM PTEs (sample=0x%lX)\n", fixed, pte_before);
 	}
+}
 
-	if(have_mask_hi)
+static BOOL rebios_mtrr_set_wc(DWORD fb_base, DWORD fb_size, DWORD fb_min_size)
+{
+	rebios_mtrr_cpu_ops_t ops;
+	rebios_mtrr_hw_state_t st;
+	unsigned long rc;
+	DWORD irq_flags;
+
+	ops.cpuid = cpu_cpuid;
+	ops.rdmsr = cpu_rdmsr;
+	ops.wrmsr = cpu_wrmsr;
+	ops.enter_no_cache = vesa_mtrr_enter_no_cache;
+	ops.leave_no_cache = vesa_mtrr_leave_no_cache;
+
+	rc = rebios_mtrr_inspect_and_solve(&ops, fb_base, fb_size, fb_min_size, 0UL, &st);
+	if(rc != REBIOS_MTRR_OK)
 	{
-		mask_hi = found_mask_hi;
+		if(rc == REBIOS_MTRR_ERR_NO_SOL)
+		{
+			dbg_printf("ReBIOS MTRR WC solve failed: tolud=0x%lX fb=0x%lX size=0x%lX min=0x%lX\n",
+				st.tolud, fb_base, fb_size, fb_min_size);
+		}
+		return FALSE;
 	}
-
-	/* Already covered by an existing WC MTRR without an overlapping UC MTRR */
-	if(fb_in_wc && !fb_in_uc)
+	if(st.already_wc)
 	{
 		return TRUE;
 	}
 
-	if(!fb_in_uc || tolud == 0UL || tolud == 0xFFFFFFFFUL || fb_base < tolud)
-	{
-		return FALSE;
-	}
-
-	avail_cnt = (var_cnt > pres_cnt) ? (var_cnt - pres_cnt) : 0UL;
-	if(avail_cnt < 2UL ||
-	   !rebios_mtrr_solve_with_fallback(tolud, fb_base, fb_size, fb_min_size, avail_cnt, &best, &chosen_cov))
-	{
-		dbg_printf("ReBIOS MTRR WC solve failed: tolud=0x%lX fb=0x%lX size=0x%lX min=0x%lX avail=%lu\n",
-			tolud, fb_base, fb_size, fb_min_size, avail_cnt);
-		return FALSE;
-	}
-
-	/* Apply atomically (fixed MTRRs and preserved entries kept intact) */
 	irq_flags = vesa_irq_save();
-	cpu_wrmsr(REBIOS_MSR_MTRR_DEF, def_lo & ~REBIOS_MTRR_DEF_E, 0UL);
-	for(i = 0; i < var_cnt; i++)
-	{
-		if(i < best.count)
-		{
-			DWORD mask_lo = rebios_mtrr_entry_mask_lo(&best, i);
-			DWORD mask_hi_i = rebios_mtrr_entry_mask_hi(&best, i, mask_hi);
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, best.base[i] | best.type[i], best.base_hi[i]);
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, mask_lo, mask_hi_i);
-		}
-		else if((i - best.count) < pres_cnt)
-		{
-			DWORD pi = i - best.count;
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, pres_blo[pi], pres_bhi[pi]);
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, pres_mlo[pi], pres_mhi[pi]);
-		}
-		else
-		{
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, 0UL, 0UL);
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, 0UL, 0UL);
-		}
-	}
-	cpu_wrmsr(REBIOS_MSR_MTRR_DEF, (def_lo & REBIOS_MTRR_DEF_FE) | REBIOS_MTRR_DEF_E | best.def_type, 0UL);
+	rebios_mtrr_program_cpu(&ops, &st);
 	vesa_irq_restore(irq_flags);
 
 	dbg_printf("ReBIOS MTRR WC applied: tolud=0x%lX fb=0x%lX cov=0x%lX def=%lu entries=%lu pres=%lu\n",
-		tolud, fb_base, chosen_cov, best.def_type, best.count, pres_cnt);
+		st.tolud, fb_base, st.chosen_cov, st.plan.def_type, st.plan.count, st.pres_cnt);
 	return TRUE;
 }
 
@@ -1723,6 +1734,7 @@ static void mtrr_setup()
 		{
 			if(rebios_mtrr_set_wc(vram_phy, hda->vram_size, wblit.dst_pitch * wblit.dst_h))
 			{
+				vesa_fix_vram_ptes((DWORD)hda->vram_phylin, vram_phy, hda->vram_size);
 				mttr_was_set = TRUE;
 				return;
 			}
@@ -1753,6 +1765,10 @@ static void mtrr_setup()
 					addr += chunk;
 					rem -= chunk;
 					ranges++;
+				}
+				if(ranges > 0)
+				{
+					vesa_fix_vram_ptes((DWORD)hda->vram_phylin, vram_phy, hda->vram_size);
 				}
 				mttr_was_set = TRUE;
 			}
@@ -2044,7 +2060,9 @@ BOOL FBHDA_swap(DWORD offset, DWORD flags)
 	if(swapped)
 	{
 		swap_seq++;
-		if(!timer_set || !async_is_active())
+		if(!timer_set || !async_is_active() ||
+		   (flags & FBHDA_SWAP_NOWAIT) != 0 ||
+		   (wblit.dst[1].flat.ptr == NULL && wblit.dst[2].flat.ptr == NULL))
 		{
 			need_draw = TRUE;
 		}
@@ -2091,6 +2109,23 @@ void FBHDA_access_rect(DWORD left, DWORD top, DWORD right, DWORD bottom)
 	vesa_irq_restore(irq_flags);
 }
 
+void FBHDA_access_rect_flush(DWORD left, DWORD top, DWORD right, DWORD bottom)
+{
+	DWORD irq_flags = vesa_irq_save();
+	BOOL need_draw = FALSE;
+	wram_changes(&wblit, left, top, right, bottom);
+	if(fb_lock_cnt == 0)
+	{
+		need_draw = TRUE;
+	}
+	vesa_irq_restore(irq_flags);
+
+	if(need_draw)
+	{
+		VESA_draw(&wblit);
+	}
+}
+
 BOOL FBHDA_blit_copy(DWORD dx, DWORD dy, DWORD sx, DWORD sy, DWORD w, DWORD h)
 {
 	DWORD irq_flags;
@@ -2107,12 +2142,10 @@ BOOL FBHDA_blit_copy(DWORD dx, DWORD dy, DWORD sx, DWORD sy, DWORD w, DWORD h)
 
 	irq_flags = vesa_irq_save();
 	wram_changes(&wblit, dx, dy, dx + w, dy + h);
-	if(!timer_set || !async_is_active())
+	if(fb_lock_cnt == 0)
 	{
-		if(fb_lock_cnt == 0)
-		{
-			need_draw = TRUE;
-		}
+		/* Flush screen-to-screen window moves/scrolls immediately to WC VRAM */
+		need_draw = TRUE;
 	}
 	vesa_irq_restore(irq_flags);
 

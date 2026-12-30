@@ -30,7 +30,7 @@
 #endif
 
 #if IGFXNT4_ENABLE_SHADOW_HOOKS
-#include "igfxnt4_clip.h"
+#include "igfx_blt32.h"
 #endif
 
 #ifndef DDI_DRIVER_VERSION_NT4

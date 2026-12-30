@@ -140,6 +140,7 @@ typedef struct _IGFXGL_CTX {
     HDC             memDC;
     HBITMAP         memBmp;
     HBITMAP         oldBmp;
+    void           *colorAlloc;
     void           *depthAlloc;
     int             fbIsDibSection;
     int             pixelFormat;

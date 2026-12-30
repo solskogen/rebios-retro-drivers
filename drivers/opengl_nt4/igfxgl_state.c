@@ -312,7 +312,7 @@ void igfxgl_ctx_init(IGFXGL_CTX *ctx, IGFXGL_SHARED *sh) {
     ctx->pipeline.flush_cb = gl_auto_flush_cb;
     ctx->pipeline.flushUser = ctx;
     ctx->pipeline.submit_lines_mt_cb = gl_submit_lines_mt_cb;
-    ctx->pipeline.directFb = (igfxgl_mt_worker_count() <= 1) ? &ctx->fb : NULL;
+    ctx->pipeline.directFb = NULL;
     ctx->pipeline.useDirtyLights = 1;
     ctx->pipeline.lightsDirty = 1;
     ctx->pipeline.lightGeomDirty = 1;
@@ -356,8 +356,9 @@ void igfxgl_ctx_destroy(IGFXGL_CTX *ctx) {
         ctx->memDC = NULL;
     }
     if (!ctx->fbIsDibSection) {
-        gl_free(ctx->fb.color);
+        gl_free(ctx->colorAlloc ? ctx->colorAlloc : ctx->fb.color);
     }
+    ctx->colorAlloc = NULL;
     ctx->fbIsDibSection = 0;
     gl_free(ctx->depthAlloc ? ctx->depthAlloc : ctx->fb.depth);
     ctx->depthAlloc = NULL;
@@ -386,7 +387,7 @@ static void gl_update_clip(IGFXGL_CTX *ctx) {
         if (sr < fb->clipR) fb->clipR = sr;
         if (sb < fb->clipB) fb->clipB = sb;
     }
-    ctx->pipeline.directFb = (igfxgl_mt_worker_count() <= 1) ? fb : NULL;
+    ctx->pipeline.directFb = NULL;
 }
 
 int igfxgl_ctx_resize_fb(IGFXGL_CTX *ctx, int32_t w, int32_t h) {
@@ -409,14 +410,24 @@ int igfxgl_ctx_resize_fb(IGFXGL_CTX *ctx, int32_t w, int32_t h) {
         ctx->memBmp = NULL;
     }
     if (!ctx->fbIsDibSection) {
-        gl_free(ctx->fb.color);
+        gl_free(ctx->colorAlloc ? ctx->colorAlloc : ctx->fb.color);
     }
+    ctx->colorAlloc = NULL;
     ctx->fb.color = NULL;
     ctx->fbIsDibSection = 0;
     gl_free(ctx->depthAlloc ? ctx->depthAlloc : ctx->fb.depth);
     ctx->depthAlloc = NULL;
     ctx->fb.depth = NULL;
     gl_free(ctx->fb.stencil);
+#ifdef WIN98
+    /* On Windows 98, avoid 16-bit GDI.EXE CreateDIBSection / LDT selector
+     * allocations and allocate 64-byte-aligned 32-bit flat memory directly. */
+    ctx->colorAlloc = gl_alloc(pixels * sizeof(uint32_t) + 64u);
+    ctx->fb.color = ctx->colorAlloc
+        ? (uint32_t *)(((uintptr_t)ctx->colorAlloc + 63u) & ~(uintptr_t)63u)
+        : NULL;
+    ctx->fbIsDibSection = 0;
+#else
     {
         BITMAPINFO bmi;
         void *bits = NULL;
@@ -442,10 +453,14 @@ int igfxgl_ctx_resize_fb(IGFXGL_CTX *ctx, int32_t w, int32_t h) {
             }
         }
         if (!ctx->fb.color) {
-            ctx->fb.color = (uint32_t *)gl_alloc(pixels * sizeof(uint32_t));
+            ctx->colorAlloc = gl_alloc(pixels * sizeof(uint32_t) + 64u);
+            ctx->fb.color = ctx->colorAlloc
+                ? (uint32_t *)(((uintptr_t)ctx->colorAlloc + 63u) & ~(uintptr_t)63u)
+                : NULL;
             ctx->fbIsDibSection = 0;
         }
     }
+#endif
     ctx->depthAlloc = gl_alloc(pixels * sizeof(uint32_t) + 64u);
     ctx->fb.depth = ctx->depthAlloc
         ? (uint32_t *)(((uintptr_t)ctx->depthAlloc + 63u) & ~(uintptr_t)63u)
@@ -461,8 +476,9 @@ int igfxgl_ctx_resize_fb(IGFXGL_CTX *ctx, int32_t w, int32_t h) {
             ctx->memBmp = NULL;
         }
         if (!ctx->fbIsDibSection) {
-            gl_free(ctx->fb.color);
+            gl_free(ctx->colorAlloc ? ctx->colorAlloc : ctx->fb.color);
         }
+        ctx->colorAlloc = NULL;
         ctx->fbIsDibSection = 0;
         gl_free(ctx->depthAlloc); ctx->depthAlloc = NULL;
         gl_free(ctx->fb.stencil);
@@ -3503,6 +3519,8 @@ static const GLubyte * APIENTRY gl_impl_GetString(GLenum name) {
     case GL_VENDOR:     return (const GLubyte *)"ReBIOS Retro Drivers";
 #if defined(WINNT4)
     case GL_RENDERER:   return (const GLubyte *)"ReBIOS NT4 SSE2 MT OpenGL 1.1 ICD";
+#elif defined(WIN98)
+    case GL_RENDERER:   return (const GLubyte *)"ReBIOS Win98 SSE2 OpenGL 1.1 ICD";
 #elif defined(_WIN64)
     case GL_RENDERER:   return (const GLubyte *)"ReBIOS XP64 SSE2 MT OpenGL 1.1 ICD";
 #else

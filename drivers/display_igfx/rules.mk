@@ -73,7 +73,7 @@ $(IGFX_DRV_ASM_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.asm | $(IGFX_BUILD)/dir
 	$(IGFX_WASM) -q -DHWBLT $(IGFX_VERFLAGS) -fo=$@ $<
 
 # 32-bit PM32 ring-0 MiniVDD objects
-$(IGFX_VXD_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.c $(IGFX_HDRS) common/rebios_mtrr.h | $(IGFX_BUILD)/dirs.stamp
+$(IGFX_VXD_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.c $(IGFX_HDRS) common/rebios_mtrr.h common/igfx_blt32.h | $(IGFX_BUILD)/dirs.stamp
 	$(IGFX_WCC386) $(IGFX_CFLAGS32) -fo=$@ $<
 
 # DIBENG 16-bit import library

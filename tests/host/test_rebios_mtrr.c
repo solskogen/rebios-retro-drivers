@@ -289,12 +289,281 @@ static void test_legacy_32bit_wrappers(void) {
     printf("  [PASS] legacy 32-bit wrappers\n");
 }
 
+typedef struct {
+    uint32_t phys_bits;
+    unsigned long cap_lo;
+    unsigned long def_lo;
+    unsigned long base_lo[16];
+    unsigned long base_hi[16];
+    unsigned long mask_lo[16];
+    unsigned long mask_hi[16];
+    int enter_calls;
+    int leave_calls;
+    int in_no_cache;
+    int wrmsr_outside_no_cache;
+} mock_cpu_t;
+
+static mock_cpu_t g_mock_cpu;
+
+static void mock_cpuid(unsigned long leaf, unsigned long *eax, unsigned long *ebx,
+                       unsigned long *ecx, unsigned long *edx) {
+    *eax = *ebx = *ecx = *edx = 0UL;
+    if (leaf == 1UL) {
+        *edx = (1UL << 12); /* MTRR supported */
+    } else if (leaf == 0x80000000UL) {
+        *eax = 0x80000008UL;
+    } else if (leaf == 0x80000008UL) {
+        *eax = g_mock_cpu.phys_bits;
+    }
+}
+
+static void mock_rdmsr(unsigned long msr, unsigned long *lo, unsigned long *hi) {
+    *lo = *hi = 0UL;
+    if (msr == REBIOS_MSR_MTRRCAP) {
+        *lo = g_mock_cpu.cap_lo;
+    } else if (msr == REBIOS_MSR_MTRR_DEF) {
+        *lo = g_mock_cpu.def_lo;
+    } else if (msr >= REBIOS_MSR_MTRR_BASE0 && msr < REBIOS_MSR_MTRR_BASE0 + 32UL) {
+        unsigned long idx = (msr - REBIOS_MSR_MTRR_BASE0) >> 1;
+        if ((msr & 1UL) == 0UL) {
+            *lo = g_mock_cpu.base_lo[idx];
+            *hi = g_mock_cpu.base_hi[idx];
+        } else {
+            *lo = g_mock_cpu.mask_lo[idx];
+            *hi = g_mock_cpu.mask_hi[idx];
+        }
+    }
+}
+
+static void mock_wrmsr(unsigned long msr, unsigned long lo, unsigned long hi) {
+    if (!g_mock_cpu.in_no_cache) {
+        g_mock_cpu.wrmsr_outside_no_cache++;
+    }
+    if (msr == REBIOS_MSR_MTRR_DEF) {
+        g_mock_cpu.def_lo = lo;
+    } else if (msr >= REBIOS_MSR_MTRR_BASE0 && msr < REBIOS_MSR_MTRR_BASE0 + 32UL) {
+        unsigned long idx = (msr - REBIOS_MSR_MTRR_BASE0) >> 1;
+        if ((msr & 1UL) == 0UL) {
+            g_mock_cpu.base_lo[idx] = lo;
+            g_mock_cpu.base_hi[idx] = hi;
+        } else {
+            g_mock_cpu.mask_lo[idx] = lo;
+            g_mock_cpu.mask_hi[idx] = hi;
+        }
+    }
+}
+
+static unsigned long mock_enter_no_cache(unsigned long *saved_cr4_out) {
+    g_mock_cpu.enter_calls++;
+    g_mock_cpu.in_no_cache = 1;
+    *saved_cr4_out = 0xDEADBEEFUL;
+    return 0x80010033UL;
+}
+
+static void mock_leave_no_cache(unsigned long saved_cr0, unsigned long saved_cr4) {
+    assert(saved_cr0 == 0x80010033UL);
+    assert(saved_cr4 == 0xDEADBEEFUL);
+    assert(g_mock_cpu.in_no_cache == 1);
+    g_mock_cpu.in_no_cache = 0;
+    g_mock_cpu.leave_calls++;
+}
+
+static unsigned long eval_mock_hw_mtrr_type(uint64_t addr) {
+    unsigned long var_cnt = g_mock_cpu.cap_lo & 0xFFUL;
+    unsigned long i;
+    int matched = 0, saw_uc = 0, saw_wc = 0, saw_wt = 0, saw_wp = 0, saw_wb = 0;
+
+    assert((g_mock_cpu.def_lo & REBIOS_MTRR_DEF_E) != 0UL);
+    for (i = 0UL; i < var_cnt; i++) {
+        if ((g_mock_cpu.mask_lo[i] & REBIOS_MTRR_MASK_VALID) == 0UL) continue;
+        {
+            uint64_t base = ((uint64_t)g_mock_cpu.base_hi[i] << 32) |
+                            (uint64_t)(g_mock_cpu.base_lo[i] & 0xFFFFF000UL);
+            uint64_t mask = ((uint64_t)g_mock_cpu.mask_hi[i] << 32) |
+                            (uint64_t)(g_mock_cpu.mask_lo[i] & 0xFFFFF000UL);
+            unsigned long t = g_mock_cpu.base_lo[i] & 0xFFUL;
+            if ((addr & mask) == (base & mask)) {
+                matched = 1;
+                if (t == REBIOS_MTRR_TYPE_UC) saw_uc = 1;
+                else if (t == REBIOS_MTRR_TYPE_WC) saw_wc = 1;
+                else if (t == 4UL) saw_wt = 1;
+                else if (t == 5UL) saw_wp = 1;
+                else if (t == REBIOS_MTRR_TYPE_WB) saw_wb = 1;
+            }
+        }
+    }
+    if (!matched) return g_mock_cpu.def_lo & 0xFFUL;
+    if (saw_uc) return REBIOS_MTRR_TYPE_UC;
+    if (saw_wc) return REBIOS_MTRR_TYPE_WC;
+    if (saw_wt) return 4UL;
+    if (saw_wp) return 5UL;
+    if (saw_wb) return REBIOS_MTRR_TYPE_WB;
+    return g_mock_cpu.def_lo & 0xFFUL;
+}
+
+static void test_hw_inspect_and_program(void) {
+    rebios_mtrr_cpu_ops_t ops;
+    rebios_mtrr_hw_state_t st;
+    unsigned long rc;
+
+    memset(&ops, 0, sizeof(ops));
+    ops.cpuid = mock_cpuid;
+    ops.rdmsr = mock_rdmsr;
+    ops.wrmsr = mock_wrmsr;
+    ops.enter_no_cache = mock_enter_no_cache;
+    ops.leave_no_cache = mock_leave_no_cache;
+
+    /* Case 1: ReBIOS default: 10 var MTRRs, 39-bit phys, DEF=WB|FE|E,
+     * [0xE0000000, 4G) UC, plus disjoint WP SPI ROM [0xFF000000, 4G) (type 5)
+     * and >= 4 GiB UC MMIO at 0x00000004_00000000 (4 GiB). */
+    memset(&g_mock_cpu, 0, sizeof(g_mock_cpu));
+    g_mock_cpu.phys_bits = 39U;
+    g_mock_cpu.cap_lo = 10UL | (1UL << 10); /* VCNT=10, WC=1 */
+    g_mock_cpu.def_lo = REBIOS_MTRR_DEF_E | REBIOS_MTRR_DEF_FE | REBIOS_MTRR_TYPE_WB;
+    /* MTRR 0: UC [0xE0000000, 0x100000000) (512 MiB) */
+    g_mock_cpu.base_lo[0] = 0xE0000000UL | REBIOS_MTRR_TYPE_UC;
+    g_mock_cpu.mask_lo[0] = rebios_mtrr_size_to_mask_lo(0x20000000UL);
+    g_mock_cpu.mask_hi[0] = 0x7FUL;
+    /* MTRR 1: WP (5) SPI ROM [0xFF000000, 0x100000000) (16 MiB) */
+    g_mock_cpu.base_lo[1] = 0xFF000000UL | 5UL;
+    g_mock_cpu.mask_lo[1] = rebios_mtrr_size_to_mask_lo(0x01000000UL);
+    g_mock_cpu.mask_hi[1] = 0x7FUL;
+    /* MTRR 2: >= 4 GiB UC MMIO [16 GiB, 20 GiB) */
+    g_mock_cpu.base_lo[2] = REBIOS_MTRR_TYPE_UC;
+    g_mock_cpu.base_hi[2] = 4UL;
+    g_mock_cpu.mask_lo[2] = REBIOS_MTRR_MASK_VALID;
+    g_mock_cpu.mask_hi[2] = 0x7FUL;
+
+    rc = rebios_mtrr_inspect_and_solve(&ops, 0xE0000000UL, 0x01000000UL, 0x00800000UL, 3UL, &st);
+    assert(rc == REBIOS_MTRR_OK);
+    assert(st.already_wc == 0);
+    assert(st.tolud == 0xE0000000UL);
+    assert(st.pres_cnt == 2UL);
+    assert(st.chosen_cov == 0x01000000UL);
+
+    rebios_mtrr_program_cpu(&ops, &st);
+    assert(g_mock_cpu.enter_calls == 1 && g_mock_cpu.leave_calls == 1);
+    assert(g_mock_cpu.wrmsr_outside_no_cache == 0);
+
+    /* Verify hardware evaluation after programming */
+    assert(eval_mock_hw_mtrr_type(0x00100000ULL) == REBIOS_MTRR_TYPE_WB);
+    assert(eval_mock_hw_mtrr_type(0xDFFF0000ULL) == REBIOS_MTRR_TYPE_WB);
+    assert(eval_mock_hw_mtrr_type(0xE0000000ULL) == REBIOS_MTRR_TYPE_WC);
+    assert(eval_mock_hw_mtrr_type(0xE0FF0000ULL) == REBIOS_MTRR_TYPE_WC);
+    assert(eval_mock_hw_mtrr_type(0xE1000000ULL) == REBIOS_MTRR_TYPE_UC);
+    assert(eval_mock_hw_mtrr_type(0xFE000000ULL) == REBIOS_MTRR_TYPE_UC);
+    /* High RAM at 4 GiB stays WB while preserved >=4G UC entry at 16 GiB stays UC */
+    assert(eval_mock_hw_mtrr_type(0x100000000ULL) == REBIOS_MTRR_TYPE_WB);
+    assert(eval_mock_hw_mtrr_type(0x400000000ULL) == REBIOS_MTRR_TYPE_UC);
+
+    /* Case 2: Re-inspecting already-programmed MTRRs detects already_wc == 1 & no-ops */
+    rc = rebios_mtrr_inspect_and_solve(&ops, 0xE0000000UL, 0x01000000UL, 0x00800000UL, 3UL, &st);
+    assert(rc == REBIOS_MTRR_OK);
+    assert(st.already_wc == 1);
+    rebios_mtrr_program_cpu(&ops, &st);
+    assert(g_mock_cpu.enter_calls == 1); /* unchanged */
+
+    /* Case 3: Overlapping WP entry with FB is rejected with REBIOS_MTRR_ERR_CONFLICT */
+    memset(&g_mock_cpu, 0, sizeof(g_mock_cpu));
+    g_mock_cpu.phys_bits = 36U;
+    g_mock_cpu.cap_lo = 8UL | (1UL << 10);
+    g_mock_cpu.def_lo = REBIOS_MTRR_DEF_E | REBIOS_MTRR_TYPE_WB;
+    g_mock_cpu.base_lo[0] = 0xE0000000UL | REBIOS_MTRR_TYPE_UC;
+    g_mock_cpu.mask_lo[0] = rebios_mtrr_size_to_mask_lo(0x20000000UL);
+    g_mock_cpu.mask_hi[0] = 0xFUL;
+    g_mock_cpu.base_lo[1] = 0xF8000000UL | 5UL; /* WP overlapping FB at 0xF8000000 */
+    g_mock_cpu.mask_lo[1] = rebios_mtrr_size_to_mask_lo(0x01000000UL);
+    g_mock_cpu.mask_hi[1] = 0xFUL;
+    rc = rebios_mtrr_inspect_and_solve(&ops, 0xF8000000UL, 0x01000000UL, 0x00800000UL, 0UL, &st);
+    assert(rc == REBIOS_MTRR_ERR_CONFLICT);
+
+    printf("  [PASS] rebios_mtrr_inspect_and_solve + rebios_mtrr_program_cpu\n");
+}
+
+typedef struct {
+    unsigned long pd[1024];
+    unsigned long pt0[1024];
+    unsigned long invlpg_cnt;
+    unsigned long last_invlpg_va;
+} mock_pte32_t;
+
+static volatile unsigned long *mock_get_pd_va(void *ctx) {
+    mock_pte32_t *m = (mock_pte32_t *)ctx;
+    return m->pd;
+}
+
+static volatile unsigned long *mock_get_pt_va(void *ctx, unsigned long pde, unsigned long va) {
+    mock_pte32_t *m = (mock_pte32_t *)ctx;
+    (void)va;
+    if ((pde & 0xFFFFF000UL) == 0x00123000UL) {
+        return m->pt0;
+    }
+    return 0;
+}
+
+static void mock_invlpg(void *ctx, unsigned long va) {
+    mock_pte32_t *m = (mock_pte32_t *)ctx;
+    m->invlpg_cnt++;
+    m->last_invlpg_va = va;
+}
+
+static void test_clear_ptes32(void) {
+    mock_pte32_t m;
+    rebios_mtrr_pte32_ops_t ops;
+    unsigned long before = 0UL, after = 0UL, fixed;
+    unsigned long lin_4k = 0x80000000UL;  /* PDE idx 512 */
+    unsigned long lin_4m = 0x80400000UL;  /* PDE idx 513 (4 MiB PSE) */
+
+    memset(&m, 0, sizeof(m));
+    ops.ctx = &m;
+    ops.get_pd_va = mock_get_pd_va;
+    ops.get_pt_va = mock_get_pt_va;
+    ops.invlpg = mock_invlpg;
+
+    /* Set up 4x 4 KiB PTEs at lin_4k -> phys 0xE0000000 with PCD|PWT (0x18),
+     * plus 1 mismatched PTE on page 3 that must NOT be modified. */
+    m.pd[512] = 0x00123003UL; /* Present | RW */
+    m.pt0[0] = 0xE000001BUL;  /* P | RW | PWT | PCD */
+    m.pt0[1] = 0xE0001013UL;  /* P | RW | PCD */
+    m.pt0[2] = 0xE000200BUL;  /* P | RW | PWT */
+    m.pt0[3] = 0xF000301BUL;  /* Mismatched PA -> must NOT be touched */
+
+    /* PAE enabled (CR4 bit 5 = 0x20) must abort safely with 0 modifications */
+    fixed = rebios_mtrr_clear_ptes32(&ops, 0x20UL, lin_4k, 0xE0000000UL, 0x4000UL, &before, &after);
+    assert(fixed == 0UL && (m.pt0[0] & 0x18UL) == 0x18UL);
+
+    /* Non-PAE clears PCD|PWT on the 3 matching pages and leaves page 3 intact */
+    fixed = rebios_mtrr_clear_ptes32(&ops, 0x00UL, lin_4k, 0xE0000000UL, 0x4000UL, &before, &after);
+    assert(fixed == 3UL);
+    assert(before == 0xE000001BUL);
+    assert(after == 0xE0000003UL);
+    assert(m.pt0[0] == 0xE0000003UL);
+    assert(m.pt0[1] == 0xE0001003UL);
+    assert(m.pt0[2] == 0xE0002003UL);
+    assert(m.pt0[3] == 0xF000301BUL);
+    assert(m.invlpg_cnt == 3UL);
+
+    /* 4 MiB PSE large PDE at lin_4m -> phys 0xE0400000 */
+    m.pd[513] = 0xE040009BUL; /* P | RW | PWT | PCD | PS(0x80) */
+    m.invlpg_cnt = 0UL;
+    fixed = rebios_mtrr_clear_ptes32(&ops, 0x10UL, lin_4m, 0xE0400000UL, 0x4000UL, &before, &after);
+    assert(fixed == 1UL);
+    assert(before == 0xE040009BUL);
+    assert(after == 0xE0400083UL);
+    assert(m.pd[513] == 0xE0400083UL);
+    assert(m.invlpg_cnt == 1UL);
+
+    printf("  [PASS] rebios_mtrr_clear_ptes32 (4 KiB PTEs, 4 MiB PSE PDE, PAE & PA-match guards)\n");
+}
+
 int main(void) {
     printf("=== rebios_mtrr host unit tests ===\n");
     test_lattepanda_iota_configs();
     test_plan1_plan2_high_wb_fallback();
     test_coverage_fallback_and_edge_cases();
     test_legacy_32bit_wrappers();
+    test_hw_inspect_and_program();
+    test_clear_ptes32();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

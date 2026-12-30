@@ -91,6 +91,13 @@ typedef struct _opengl_icd_t
 
 #define OPENGL_ICD_SIZE sizeof(opengl_icd_t)
 
+/* Built-in MMX/SSE2 OpenGL 1.1+ ICD (igfxgl98.dll) */
+const static opengl_icd_t igfxgl98_icd = {
+  0x2,
+  0x1,
+  "IGFXGL98"
+};
+
 /* software OpenGL (Mesa3D softpipe/llvmpipe) */
 const static opengl_icd_t software_icd = {
   0x2,
@@ -201,6 +208,7 @@ LONG WINAPI __loadds Control(LPVOID lpDevice, UINT function,
       {
         case OPENGL_GETINFO:
         case OP_FBHDA_SETUP:
+        case OP_IGFXGL_CAPS:
         case MOUSETRAILS:
         case VIDEOPARAMETERS:
           rc = 1;
@@ -221,19 +229,24 @@ LONG WINAPI __loadds Control(LPVOID lpDevice, UINT function,
     case OPENGL_GETINFO: /* input: NULL, output: opengl_icd_t */
     {
       if (!lpOutput) break;
-      if((hda->flags & FB_ACCEL_VMSVGA3D) && ((hda->flags & FB_FORCE_SOFTWARE) == 0))
+      if(hda != NULL && (hda->flags & FB_ACCEL_VMSVGA3D) && ((hda->flags & FB_FORCE_SOFTWARE) == 0))
       {
         _fmemcpy(lpOutput, &vmwsvga_icd, OPENGL_ICD_SIZE);
         rc = 1;
       }
-      else if((hda->flags & FB_ACCEL_VIRGL) && ((hda->flags & FB_FORCE_SOFTWARE) == 0))
+      else if(hda != NULL && (hda->flags & FB_ACCEL_VIRGL) && ((hda->flags & FB_FORCE_SOFTWARE) == 0))
       {
         _fmemcpy(lpOutput, &virgl_icd, OPENGL_ICD_SIZE);
         rc = 1;
       }
-      else if((hda->flags & FB_ACCEL_QEMU3DFX) && ((hda->flags & FB_FORCE_SOFTWARE) == 0))
+      else if(hda != NULL && (hda->flags & FB_ACCEL_QEMU3DFX) && ((hda->flags & FB_FORCE_SOFTWARE) == 0))
       {
         _fmemcpy(lpOutput, &qemu3dfx_icd, OPENGL_ICD_SIZE);
+        rc = 1;
+      }
+      else if(hda == NULL || (hda->flags & FB_FORCE_SOFTWARE) == 0)
+      {
+        _fmemcpy(lpOutput, &igfxgl98_icd, OPENGL_ICD_SIZE);
         rc = 1;
       }
       else
@@ -246,6 +259,17 @@ LONG WINAPI __loadds Control(LPVOID lpDevice, UINT function,
       }
       break;
     } /* OPENGL_GETINFO */
+    case OP_IGFXGL_CAPS:
+    {
+      uint32_t __far *lpOut = lpOutput;
+      rc = 0;
+      if (lpOut && hda != NULL && (hda->res0 & FBHDA_RES0_OSFXSR) != 0UL)
+      {
+        lpOut[0] = 0x53534532UL; /* 'SSE2' */
+        rc = 1;
+      }
+      break;
+    }
     case DCICOMMAND: /* input ptr DCICMD */
     {
       DCICMD_t __far *lpDCICMD = lpInput;

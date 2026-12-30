@@ -900,7 +900,14 @@ DWORD __stdcall Device_IO_Control_proc(DWORD vmhandle, struct DIOCParams *params
 		case OP_FBHDA_ACCESS_RECT:
 			if(inBuf && cbIn >= 4 * sizeof(DWORD))
 			{
-				FBHDA_access_rect(inBuf[0], inBuf[1], inBuf[2], inBuf[3]);
+				if(cbIn >= 5 * sizeof(DWORD) && inBuf[4] != 0)
+				{
+					FBHDA_access_rect_flush(inBuf[0], inBuf[1], inBuf[2], inBuf[3]);
+				}
+				else
+				{
+					FBHDA_access_rect(inBuf[0], inBuf[1], inBuf[2], inBuf[3]);
+				}
 				rc = 0;
 			}
 			break;

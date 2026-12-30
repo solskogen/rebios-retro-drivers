@@ -43,6 +43,49 @@ DWORD gamma_quirk = 0;
 
 #include "vxd_strings.h"
 
+/* Enable CR4.OSFXSR (bit 9, 0x200) in Ring 0 when CPUID reports FXSR+SSE+SSE2,
+ * matching igfx_nt4_set_osfxsr_local() in igfx2k.c. Never sets CR4.OSXMMEXCPT
+ * and never executes any SSE/FP/ldmxcsr instruction in Ring 0. */
+static BOOL fbhda_enable_osfxsr(void)
+{
+	DWORD feat_edx = 0, cr4_val = 0;
+	_asm
+	{
+		pushfd
+		pop eax
+		mov ecx, eax
+		xor eax, 00200000h
+		push eax
+		popfd
+		pushfd
+		pop eax
+		push ecx
+		popfd
+		xor eax, ecx
+		jz no_cpuid
+		xor eax, eax
+		cpuid
+		cmp eax, 1
+		jb no_cpuid
+		mov eax, 1
+		cpuid
+		mov [feat_edx], edx
+		and edx, 07000000h ; FXSR (24) | SSE (25) | SSE2 (26)
+		cmp edx, 07000000h
+		jne no_cpuid
+		mov eax, cr4
+		test eax, 00000200h
+		jnz have_osfxsr
+		or eax, 00000200h
+		mov cr4, eax
+		mov eax, cr4
+	have_osfxsr:
+		mov [cr4_val], eax
+	no_cpuid:
+	}
+	return ((feat_edx & 0x07000000UL) == 0x07000000UL && (cr4_val & 0x00000200UL) != 0UL) ? TRUE : FALSE;
+}
+
 BOOL FBHDA_init_hw()
 {
 	//hda = (FBHDA_t *)_PageAllocate(RoundToPages(sizeof(FBHDA_t)), PG_SYS, 0, 0, 0x0, 0x100000, NULL, PAGEFIXED);
@@ -55,6 +98,11 @@ BOOL FBHDA_init_hw()
 		hda->cb = sizeof(FBHDA_t);
 		hda->version = API_3DACCEL_VER;
 		hda->flags = 0;
+
+		if(fbhda_enable_osfxsr())
+		{
+			hda->res0 |= FBHDA_RES0_OSFXSR;
+		}
 
 		hda->gamma = 1 << 16;
 

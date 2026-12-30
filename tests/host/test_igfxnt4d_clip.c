@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * test_igfxnt4d_clip.c - Host unit tests for igfxnt4_clip.h
+ * test_igfxnt4d_clip.c - Host unit tests for common/igfx_blt32.h
  *
  * Verifies:
  *   - Rect normalization & clamping (inverted coords, OOB, empty)
@@ -16,7 +16,7 @@
 #include <string.h>
 
 #define __IGFXNT4_HOST_TEST__ 1
-#include "igfxnt4_clip.h"
+#include "igfx_blt32.h"
 
 static void test_norm_intersect_union(void) {
     IGFXNT4_RECT in, out, a, b, acc;
@@ -435,14 +435,53 @@ static void test_bottomup_and_dual_glyph(void) {
     }
 }
 
+static void test_dirty_coalesce_rect(void) {
+    IGFXNT4_RECT q[4];
+    uint32_t cnt = 0u;
+    IGFXNT4_RECT r;
+
+    /* Empty / inverted rects ignored */
+    r = (IGFXNT4_RECT){ 10, 10, 10, 20 };
+    igfx_dirty_coalesce_rect(q, &cnt, 4u, 16, &r);
+    assert(cnt == 0u);
+
+    /* First rect inserted */
+    r = (IGFXNT4_RECT){ 10, 20, 30, 40 };
+    igfx_dirty_coalesce_rect(q, &cnt, 4u, 16, &r);
+    assert(cnt == 1u);
+    assert(q[0].left == 10 && q[0].top == 20 && q[0].right == 30 && q[0].bottom == 40);
+
+    /* Nearby rect within mergePad=16 merges into q[0] */
+    r = (IGFXNT4_RECT){ 46, 30, 60, 55 };
+    igfx_dirty_coalesce_rect(q, &cnt, 4u, 16, &r);
+    assert(cnt == 1u);
+    assert(q[0].left == 10 && q[0].top == 20 && q[0].right == 60 && q[0].bottom == 55);
+
+    /* Far-away rects append up to maxRects (4) */
+    r = (IGFXNT4_RECT){ 100, 100, 120, 120 };
+    igfx_dirty_coalesce_rect(q, &cnt, 4u, 16, &r);
+    r = (IGFXNT4_RECT){ 200, 200, 220, 220 };
+    igfx_dirty_coalesce_rect(q, &cnt, 4u, 16, &r);
+    r = (IGFXNT4_RECT){ 300, 300, 320, 320 };
+    igfx_dirty_coalesce_rect(q, &cnt, 4u, 16, &r);
+    assert(cnt == 4u);
+
+    /* 5th disjoint rect collapses entire queue into 1 union bounding box */
+    r = (IGFXNT4_RECT){ 5, 400, 15, 450 };
+    igfx_dirty_coalesce_rect(q, &cnt, 4u, 16, &r);
+    assert(cnt == 1u);
+    assert(q[0].left == 5 && q[0].top == 20 && q[0].right == 320 && q[0].bottom == 450);
+}
+
 int main(void) {
     test_norm_intersect_union();
+    test_dirty_coalesce_rect();
     test_solid_fill_and_flush_span();
     test_overlapping_scroll_and_shift();
     test_complex_clip_isolation();
     test_dual_fill_and_copy();
     test_glyph_blit_and_axis_rect();
     test_bottomup_and_dual_glyph();
-    printf("PASS: test_igfxnt4d_clip (norm/intersect/union, fill, span, 4-dir overlap, complex clip, dual, glyph, rect, bottomup)\n");
+    printf("PASS: test_igfxnt4d_clip (norm/intersect/union, dirty-coalesce, fill, span, 4-dir overlap, complex clip, dual, glyph, rect, bottomup)\n");
     return 0;
 }

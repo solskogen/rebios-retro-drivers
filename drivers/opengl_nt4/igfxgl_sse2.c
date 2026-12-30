@@ -36,7 +36,7 @@ void igfxgl_set_nt4_sse2_enabled(int enabled)
 
 int igfxgl_detect_sse2(void)
 {
-#if defined(WINNT4) && !defined(__IGFXGL_HOST_TEST__)
+#if (defined(WINNT4) || defined(WIN98)) && !defined(__IGFXGL_HOST_TEST__)
     return g_nt4Sse2Enabled;
 #else
     return sse2_cpuid_ok();

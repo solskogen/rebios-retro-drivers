@@ -1,8 +1,10 @@
-# drivers/opengl_nt4/rules.mk - 4-Core SSE2 OpenGL 1.1+ ICD
+# drivers/opengl_nt4/rules.mk - 4-Core MMX/SSE2 OpenGL 1.1+ ICD
+#   - Windows 98 / 98SE (x86):       igfxgl98.dll
 #   - Windows NT 4.0 (x86):          igfxglnt4.dll
 #   - Windows 2000 SP4 / XP (x86):   igfxgl2k.dll
 #   - Windows XP x64 (AMD64+WOW64):  igfxgl2k.dll (64-bit) + igfxgl32.dll (32-bit SysWOW64)
 
+TARGETS     += $(DIST)/igfxgl98.dll
 TARGETSNT4  += $(DISTNT4)/igfxglnt4.dll
 TARGETS2K   += $(DIST2K)/igfxgl2k.dll
 TARGETSXP64 += $(DISTXP64)/igfxgl2k.dll $(DISTXP64)/igfxgl32.dll
@@ -170,3 +172,55 @@ $(DISTXP64)/igfxgl2k.dll: drivers/opengl_nt4/igfxgl2k64.def $(OGL_OBJSXP64) $(CR
 
 $(DISTXP64)/igfxgl32.dll: $(DIST2K)/igfxgl2k.dll | dirsxp64
 	cp $< $@
+
+# ---- Windows 98 / 98SE (32-bit x86, Ring-0 CR4.OSFXSR verified SSE2 + MMX) --
+
+OGL_BUILD98 := $(BUILD)/opengl
+
+CFLAGS_OGL_98 := -O2 -mtune=generic -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -fno-builtin \
+                 -ffreestanding -fno-stack-protector -mno-stack-arg-probe \
+                 -fno-asynchronous-unwind-tables -march=i586 -D_X86_=1 -DWIN98 \
+                 -Idrivers/opengl_nt4 -Idrivers/display_igfx
+
+CFLAGS_OGL_98_MMX  := $(CFLAGS_OGL_98) -mmmx -mno-sse -mno-sse2
+CFLAGS_OGL_98_SSE2 := $(CFLAGS_OGL_98) -msse2 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+
+LDFLAGS_OGL_98 := -nostdlib -shared -Wl,--subsystem,windows:4.0 \
+                  -Wl,--entry,_DllMainCRTStartup@12 -Wl,--image-base,0x61000000 \
+                  -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000 \
+                  -Wl,--strip-debug
+
+OGL_OBJS98 := $(OGL_BUILD98)/igfxgl_icd.o \
+              $(OGL_BUILD98)/igfxgl_state.o \
+              $(OGL_BUILD98)/igfxgl_rast.o \
+              $(OGL_BUILD98)/igfxgl_mmx.o \
+              $(OGL_BUILD98)/igfxgl_sse2.o \
+              $(OGL_BUILD98)/igfxgl_mt.o
+
+$(OGL_BUILD98)/igfxgl_icd.o: drivers/opengl_nt4/igfxgl_icd.c $(OGL_HDRS) | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98) -c $< -o $@
+
+$(OGL_BUILD98)/igfxgl_state.o: drivers/opengl_nt4/igfxgl_state.c $(OGL_HDRS) | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98) -c $< -o $@
+
+$(OGL_BUILD98)/igfxgl_rast.o: drivers/opengl_nt4/igfxgl_rast.c $(OGL_HDRS) drivers/opengl_nt4/igfxgl_pre_setup.inc | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98) -c $< -o $@
+
+$(OGL_BUILD98)/igfxgl_mmx.o: drivers/opengl_nt4/igfxgl_mmx.c $(OGL_HDRS) | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98_MMX) -c $< -o $@
+
+$(OGL_BUILD98)/igfxgl_sse2.o: drivers/opengl_nt4/igfxgl_sse2.c $(OGL_HDRS) drivers/opengl_nt4/igfxgl_pre_setup.inc | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98_SSE2) -c $< -o $@
+
+$(OGL_BUILD98)/igfxgl_mt.o: drivers/opengl_nt4/igfxgl_mt.c $(OGL_HDRS) | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98) -c $< -o $@
+
+$(DIST)/igfxgl98.dll: drivers/opengl_nt4/igfxgl98.def $(OGL_OBJS98) $(CRT_OBJ) tools/pe_fixup.py | dirs
+	$(CC) $(LDFLAGS_OGL_98) drivers/opengl_nt4/igfxgl98.def $(OGL_OBJS98) $(CRT_OBJ) -lkernel32 -lgdi32 -luser32 -o $@
+	$(PYTHON) tools/pe_fixup.py --dll $@
