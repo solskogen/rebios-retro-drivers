@@ -78,9 +78,15 @@ static int sdhci_set_clock(sdhci_host_t *h, uint32_t target_hz) {
     uint32_t real_div = 1u;
     uint32_t div = 0u;
     uint16_t clk = 0u;
+    uint16_t cur_clk;
     uint32_t timeout;
 
-    /* Stop clock before changing divider */
+    /* Stop card clock separately before disabling internal clock to avoid
+     * glitches on the CLK line (Linux sdhci_intel_set_clock). */
+    cur_clk = r16(h, SDHCI_CLOCK_CONTROL);
+    if (cur_clk & SDHCI_CLOCK_CARD_EN) {
+        w16(h, SDHCI_CLOCK_CONTROL, (uint16_t)(cur_clk & (uint16_t)~SDHCI_CLOCK_CARD_EN));
+    }
     w16(h, SDHCI_CLOCK_CONTROL, 0u);
     if (target_hz == 0u) {
         h->cur_clk_hz = 0u;
@@ -150,27 +156,78 @@ static void sdhci_set_bus_width_reg(sdhci_host_t *h, uint8_t width) {
     h->bus_width = width;
 }
 
-static void sdhci_set_hispd_reg(sdhci_host_t *h, int enable) {
+static void sdhci_set_host_timing(sdhci_host_t *h, uint8_t timing) {
     uint8_t ctrl = r8(h, SDHCI_HOST_CONTROL);
-    if (enable && (h->caps & SDHCI_CAN_DO_HISPD)) {
+    uint16_t clk = 0u;
+
+    if (timing != SDHCI_TIMING_LEGACY && (h->caps & SDHCI_CAN_DO_HISPD)) {
         ctrl |= SDHCI_CTRL_HISPD;
     } else {
         ctrl &= (uint8_t)~SDHCI_CTRL_HISPD;
     }
-    w8(h, SDHCI_HOST_CONTROL, ctrl);
 
-    /*
-     * From Linux sdhci_intel_set_uhs_signaling() (sdhci-pci-core.c):
-     * Intel controllers require UHS timing set to SDR25 for MMC High Speed.
-     */
-    if ((h->quirks & SDHCI_QUIRK_INTEL_EMMC) && h->spec_version >= SDHCI_SPEC_300) {
-        uint16_t ctrl2 = r16(h, SDHCI_HOST_CONTROL2);
-        ctrl2 &= (uint16_t)~SDHCI_CTRL_UHS_MASK;
-        if (enable) {
-            ctrl2 |= SDHCI_CTRL_UHS_SDR25;
+    if (h->spec_version >= SDHCI_SPEC_300) {
+        uint16_t ctrl2;
+
+        /* Gate card clock while changing HISPD / UHS signaling muxes (SDHCI v3.00) */
+        clk = r16(h, SDHCI_CLOCK_CONTROL);
+        if (clk & SDHCI_CLOCK_CARD_EN) {
+            w16(h, SDHCI_CLOCK_CONTROL, (uint16_t)(clk & (uint16_t)~SDHCI_CLOCK_CARD_EN));
+        }
+
+        w8(h, SDHCI_HOST_CONTROL, ctrl);
+
+        /*
+         * Ported from Linux sdhci_set_ios() + sdhci_set_uhs_signaling() +
+         * sdhci_intel_set_uhs_signaling():
+         *   - Preserve VDD_180 and TUNED_CLK (needed across HS200 -> HS -> HS400)
+         *   - Never enable PRESET_VAL_EN (broken on Intel eMMC)
+         *   - Intel controllers map MMC_HS / SD_HS to UHS_SDR25
+         */
+        ctrl2 = r16(h, SDHCI_HOST_CONTROL2);
+        ctrl2 &= (uint16_t)~(SDHCI_CTRL_UHS_MASK | SDHCI_CTRL_DRV_TYPE_MASK |
+                             SDHCI_CTRL_PRESET_VAL_EN);
+        ctrl2 |= SDHCI_CTRL_DRV_TYPE_B;
+
+        if (timing == SDHCI_TIMING_MMC_HS400) {
+            ctrl2 |= SDHCI_CTRL_HS400;
+        } else if (timing == SDHCI_TIMING_MMC_HS200) {
+            ctrl2 |= SDHCI_CTRL_UHS_SDR104;
+        } else if (timing == SDHCI_TIMING_MMC_DDR52) {
+            ctrl2 |= SDHCI_CTRL_UHS_DDR50;
+        } else if (timing == SDHCI_TIMING_MMC_HS) {
+            if (h->quirks & SDHCI_QUIRK_INTEL_EMMC) {
+                ctrl2 |= SDHCI_CTRL_UHS_SDR25;
+            } else {
+                ctrl2 |= SDHCI_CTRL_UHS_SDR12;
+            }
+        } else {
+            ctrl2 |= SDHCI_CTRL_UHS_SDR12;
         }
         w16(h, SDHCI_HOST_CONTROL2, ctrl2);
+
+        if (clk & SDHCI_CLOCK_CARD_EN) {
+            w16(h, SDHCI_CLOCK_CONTROL, clk);
+        }
+    } else {
+        w8(h, SDHCI_HOST_CONTROL, ctrl);
     }
+
+    h->timing = timing;
+    h->high_speed = (timing != SDHCI_TIMING_LEGACY) ? 1u : 0u;
+}
+
+static void sdhci_intel_set_enhanced_strobe(sdhci_host_t *h, int enable) {
+    if (h->quirks & SDHCI_QUIRK_INTEL_EMMC) {
+        uint32_t val = r32(h, SDHCI_INTEL_HS400_ES_REG);
+        if (enable) {
+            val |= SDHCI_INTEL_HS400_ES_BIT;
+        } else {
+            val &= ~SDHCI_INTEL_HS400_ES_BIT;
+        }
+        w32(h, SDHCI_INTEL_HS400_ES_REG, val);
+    }
+    h->enhanced_strobe = enable ? 1u : 0u;
 }
 
 static void sdhci_select_dma_mode(sdhci_host_t *h, int adma32) {
@@ -243,6 +300,9 @@ static int sdhci_send_cmd_sync(sdhci_host_t *h,
     w32(h, SDHCI_INT_STATUS, 0xFFFFFFFFu);
 
     if (flags & SDHCI_CMD_DATA) {
+        if (xfer_mode & SDHCI_TRNS_AUTO_CMD23) {
+            w32(h, SDHCI_ARGUMENT2, (uint32_t)block_count);
+        }
         w16(h, SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(7u, SDHCI_SECTOR_SIZE));
         w16(h, SDHCI_BLOCK_COUNT, block_count);
         w16(h, SDHCI_TRANSFER_MODE, xfer_mode);
@@ -316,16 +376,37 @@ static int sdhci_send_cmd_sync(sdhci_host_t *h,
 
 /* ---- Card Status & Error Recovery --------------------------------------- */
 
+/* If a controller/card (e.g. QEMU's emulated eMMC on CMD25) accepts Auto-CMD23
+ * but leaves the card in RCV/DATA state after TRANSFER_COMPLETE, send CMD12 to
+ * close the transfer cleanly without data loss and fall back to Auto-CMD12. */
+static int sdhci_finish_unstopped_acmd23(sdhci_host_t *h) {
+    uint32_t resp[4] = { 0 };
+    h->use_auto_cmd23 = 0u;
+    return sdhci_send_cmd_sync(h, MMC_STOP_TRANSMISSION, 0u,
+                               SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX,
+                               0u, 0u, resp, 500u);
+}
+
 int sdhci_poll_card_ready_once(sdhci_host_t *h) {
     uint32_t ps;
     uint32_t st;
     uint32_t r1;
-    uint32_t loops = 40u; /* 200 us max */
+    uint32_t dat0_loops = 30u; /* Wait up to 150 us for short DAT0 busy pulse */
+    uint32_t loops = 40u;      /* 200 us max for CMD13 response */
 
     if (!h || !h->mmio || !h->card_ready) {
         return SDHCI_ERR_PARAM;
     }
-    ps = r32(h, SDHCI_PRESENT_STATE);
+    for (;;) {
+        ps = r32(h, SDHCI_PRESENT_STATE);
+        if ((ps & SDHCI_CMD_INHIBIT) == 0u && (ps & SDHCI_DATA_0_LVL_MASK) != 0u) {
+            break;
+        }
+        if (dat0_loops-- == 0u) {
+            break;
+        }
+        osal_udelay(5u);
+    }
     if (ps & SDHCI_CMD_INHIBIT) {
         return 0;
     }
@@ -360,6 +441,14 @@ int sdhci_poll_card_ready_once(sdhci_host_t *h) {
     if (r1 & (MMC_R1_STATUS_ERR_MASK | MMC_R1_SWITCH_ERROR)) {
         return SDHCI_ERR_CARD;
     }
+    if (h->use_auto_cmd23 &&
+        (MMC_R1_CURRENT_STATE(r1) == MMC_R1_STATE_RCV ||
+         MMC_R1_CURRENT_STATE(r1) == MMC_R1_STATE_DATA)) {
+        if (sdhci_finish_unstopped_acmd23(h) != SDHCI_OK) {
+            return SDHCI_ERR_CMD;
+        }
+        return 0;
+    }
     if ((r1 & MMC_R1_READY_FOR_DATA) &&
         MMC_R1_CURRENT_STATE(r1) == MMC_R1_STATE_TRAN) {
         return 1;
@@ -384,6 +473,16 @@ int sdhci_wait_card_ready(sdhci_host_t *h, uint32_t timeout_ms) {
         if (resp[0] & (MMC_R1_STATUS_ERR_MASK | MMC_R1_SWITCH_ERROR)) {
             osal_log("sdhci: CMD13 card error status=0x%08x\n", resp[0]);
             return SDHCI_ERR_CARD;
+        }
+
+        if (h->use_auto_cmd23 &&
+            (MMC_R1_CURRENT_STATE(resp[0]) == MMC_R1_STATE_RCV ||
+             MMC_R1_CURRENT_STATE(resp[0]) == MMC_R1_STATE_DATA)) {
+            rc = sdhci_finish_unstopped_acmd23(h);
+            if (rc != SDHCI_OK) {
+                return rc;
+            }
+            continue;
         }
 
         if ((resp[0] & MMC_R1_READY_FOR_DATA) &&
@@ -419,6 +518,7 @@ static void sdhci_recover_error(sdhci_host_t *h) {
                             0u, 0u, resp, 0u) == SDHCI_OK) {
         state = MMC_R1_CURRENT_STATE(resp[0]);
         if (state == MMC_R1_STATE_DATA || state == MMC_R1_STATE_RCV) {
+            h->use_auto_cmd23 = 0u;
             (void)sdhci_send_cmd_sync(h, MMC_STOP_TRANSMISSION, 0u,
                                       SDHCI_CMD_ABORTCMD | SDHCI_CMD_RESP_SHORT_BUSY |
                                       SDHCI_CMD_CRC | SDHCI_CMD_INDEX,
@@ -530,7 +630,9 @@ static int sdhci_read_ext_csd(sdhci_host_t *h, uint8_t out[512]) {
     return rc;
 }
 
-static int sdhci_mmc_switch(sdhci_host_t *h, uint8_t index, uint8_t value, uint32_t timeout_ms) {
+static int sdhci_mmc_switch_no_stat(sdhci_host_t *h, uint8_t index, uint8_t value,
+                                    uint32_t timeout_ms)
+{
     uint32_t arg = ((uint32_t)MMC_SWITCH_MODE_WRITE_BYTE << 24) |
                    ((uint32_t)index << 16) |
                    ((uint32_t)value << 8);
@@ -544,7 +646,121 @@ static int sdhci_mmc_switch(sdhci_host_t *h, uint8_t index, uint8_t value, uint3
     if (rc != SDHCI_OK) {
         return rc;
     }
-    return sdhci_wait_card_ready(h, tmo);
+    if (resp[0] & (MMC_R1_STATUS_ERR_MASK | MMC_R1_SWITCH_ERROR)) {
+        h->last_r1_status = resp[0];
+        return SDHCI_ERR_CARD;
+    }
+    return SDHCI_OK;
+}
+
+static int sdhci_mmc_switch_status(sdhci_host_t *h, uint32_t timeout_ms, int ignore_crc) {
+    int rc = sdhci_wait_card_ready(h, timeout_ms ? timeout_ms : 500u);
+    if (rc != SDHCI_OK && ignore_crc && rc == SDHCI_ERR_CMD &&
+        (h->last_int_status & SDHCI_INT_CRC) != 0u &&
+        (h->last_int_status & SDHCI_INT_TIMEOUT) == 0u) {
+        /* Linux mmc_select_hs200(): pre-tuning CMD13 response CRC mismatch is non-fatal;
+         * subsequent CMD21 tuning and EXT_CSD read verify actual link health. */
+        return SDHCI_OK;
+    }
+    return rc;
+}
+
+static int sdhci_mmc_switch(sdhci_host_t *h, uint8_t index, uint8_t value, uint32_t timeout_ms) {
+    uint32_t tmo = timeout_ms ? timeout_ms : 500u;
+    int rc = sdhci_mmc_switch_no_stat(h, index, value, tmo);
+    if (rc != SDHCI_OK) {
+        return rc;
+    }
+    return sdhci_mmc_switch_status(h, tmo, 0);
+}
+
+static void sdhci_reset_tuning(sdhci_host_t *h) {
+    if (h->spec_version >= SDHCI_SPEC_300) {
+        uint16_t ctrl2 = r16(h, SDHCI_HOST_CONTROL2);
+        ctrl2 &= (uint16_t)~(SDHCI_CTRL_TUNED_CLK | SDHCI_CTRL_EXEC_TUNING);
+        w16(h, SDHCI_HOST_CONTROL2, ctrl2);
+    }
+}
+
+/*
+ * Ported from Linux sdhci_start_tuning() + sdhci_send_tuning() +
+ * __sdhci_execute_tuning() (sdhci.c) and intel_execute_tuning() (sdhci-pci-core.c).
+ */
+static int sdhci_execute_tuning(sdhci_host_t *h, uint8_t opcode) {
+    uint16_t ctrl2;
+    uint16_t blk_sz;
+    uint32_t i;
+
+    if (h->spec_version < SDHCI_SPEC_300) {
+        return SDHCI_ERR_PARAM;
+    }
+
+    sdhci_select_dma_mode(h, 0);
+    sdhci_reset_tuning(h);
+
+    ctrl2 = r16(h, SDHCI_HOST_CONTROL2);
+    ctrl2 |= SDHCI_CTRL_EXEC_TUNING;
+    w16(h, SDHCI_HOST_CONTROL2, ctrl2);
+
+    /* Per SDHCI v3.00 spec, ONLY enable Buffer Read Ready during hardware tuning */
+    w32(h, SDHCI_INT_ENABLE, SDHCI_INT_DATA_AVAIL);
+    w32(h, SDHCI_SIGNAL_ENABLE, 0u);
+
+    blk_sz = (opcode == MMC_SEND_TUNING_BLOCK_HS200 && h->bus_width == 8u) ? 128u : 64u;
+
+    for (i = 0u; i < SDHCI_MAX_TUNING_LOOP; i++) {
+        uint32_t loops = 10000u; /* 50 ms */
+        int got_buf = 0;
+
+        if (sdhci_wait_inhibit(h, SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT, 50u) != SDHCI_OK) {
+            break;
+        }
+
+        w32(h, SDHCI_INT_STATUS, 0xFFFFFFFFu);
+        w16(h, SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(7u, blk_sz));
+        w16(h, SDHCI_TRANSFER_MODE, SDHCI_TRNS_READ);
+        w32(h, SDHCI_ARGUMENT, 0u);
+        w16(h, SDHCI_COMMAND,
+            SDHCI_MAKE_CMD(opcode,
+                           SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC |
+                           SDHCI_CMD_INDEX | SDHCI_CMD_DATA));
+
+        while (loops-- > 0u) {
+            uint32_t st = r32(h, SDHCI_INT_STATUS);
+            if (st & SDHCI_INT_DATA_AVAIL) {
+                w32(h, SDHCI_INT_STATUS, SDHCI_INT_DATA_AVAIL);
+                got_buf = 1;
+                break;
+            }
+            osal_udelay(5u);
+        }
+        if (!got_buf) {
+            break;
+        }
+
+        ctrl2 = r16(h, SDHCI_HOST_CONTROL2);
+        if ((ctrl2 & SDHCI_CTRL_EXEC_TUNING) == 0u) {
+            w32(h, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
+            w32(h, SDHCI_INT_STATUS, 0xFFFFFFFFu);
+            if (ctrl2 & SDHCI_CTRL_TUNED_CLK) {
+                /* Intel GLK/ADL-N quirk (intel_execute_tuning): clear lingering
+                 * Buffer Read Enable state via DATA line reset after tuning locks. */
+                if (h->quirks & SDHCI_QUIRK_INTEL_EMMC) {
+                    (void)sdhci_reset(h, SDHCI_RESET_DATA);
+                    w32(h, SDHCI_INT_STATUS, 0xFFFFFFFFu);
+                }
+                return SDHCI_OK;
+            }
+            break;
+        }
+    }
+
+    osal_log("sdhci: CMD%u tuning failed after %u taps\n", (unsigned)opcode, i);
+    sdhci_reset_tuning(h);
+    (void)sdhci_reset(h, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
+    w32(h, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
+    w32(h, SDHCI_INT_STATUS, 0xFFFFFFFFu);
+    return SDHCI_ERR_DATA;
 }
 
 static uint32_t sdhci_csd_sector_count(const uint32_t csd[4]) {
@@ -808,34 +1024,71 @@ void sdhci_shutdown(sdhci_host_t *host) {
     host->async_active = 0u;
 }
 
-static void sdhci_try_switch_high_speed(sdhci_host_t *h) {
+#define SDHCI_MODE_TRY_HS       (1u << 0)
+#define SDHCI_MODE_TRY_DDR52    (1u << 1)
+#define SDHCI_MODE_TRY_HS200    (1u << 2)
+#define SDHCI_MODE_TRY_HS400    (1u << 3)
+#define SDHCI_MODE_TRY_HS400ES  (1u << 4)
+#define SDHCI_MODE_TRY_ALL      (SDHCI_MODE_TRY_HS | SDHCI_MODE_TRY_DDR52 | \
+                                 SDHCI_MODE_TRY_HS200 | SDHCI_MODE_TRY_HS400 | \
+                                 SDHCI_MODE_TRY_HS400ES)
+
+static const char *sdhci_timing_name(const sdhci_host_t *h) {
+    switch (h->timing) {
+    case SDHCI_TIMING_MMC_HS400:
+        return h->enhanced_strobe ? "HS400ES" : "HS400";
+    case SDHCI_TIMING_MMC_HS200:
+        return "HS200";
+    case SDHCI_TIMING_MMC_DDR52:
+        return "DDR52";
+    case SDHCI_TIMING_MMC_HS:
+        return "HS";
+    default:
+        return "BC";
+    }
+}
+
+static int sdhci_verify_ext_csd(sdhci_host_t *h) {
+    uint8_t verify_csd[512];
+
+    memset(verify_csd, 0, sizeof(verify_csd));
+    if (sdhci_read_ext_csd(h, verify_csd) != SDHCI_OK) {
+        return SDHCI_ERR_DATA;
+    }
+    if (verify_csd[EXT_CSD_REV] != h->ext_csd[EXT_CSD_REV] ||
+        verify_csd[EXT_CSD_CARD_TYPE] != h->ext_csd[EXT_CSD_CARD_TYPE] ||
+        memcmp(&verify_csd[EXT_CSD_SEC_CNT], &h->ext_csd[EXT_CSD_SEC_CNT], 4u) != 0) {
+        return SDHCI_ERR_DATA;
+    }
+    return SDHCI_OK;
+}
+
+static int sdhci_try_switch_high_speed(sdhci_host_t *h) {
     uint8_t card_type = h->ext_csd[EXT_CSD_CARD_TYPE];
     uint32_t target_hz = 0u;
 
+    if (!(h->caps & SDHCI_CAN_DO_HISPD)) {
+        return SDHCI_OK;
+    }
     if (card_type & EXT_CSD_CARD_TYPE_HS_52) {
         target_hz = 52000000u;
     } else if (card_type & EXT_CSD_CARD_TYPE_HS_26) {
         target_hz = 26000000u;
     } else {
-        return;
+        return SDHCI_OK;
     }
 
-    if (sdhci_mmc_switch(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS, h->cmd6_timeout_ms) != SDHCI_OK) {
-        osal_log("sdhci: CMD6 HS_TIMING switch failed, staying at 25 MHz\n");
-        return;
+    if (sdhci_mmc_switch_no_stat(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS,
+                                 h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
     }
 
-    sdhci_set_hispd_reg(h, 1);
+    sdhci_set_host_timing(h, SDHCI_TIMING_MMC_HS);
     if (sdhci_set_clock(h, target_hz) != SDHCI_OK ||
-        sdhci_wait_card_ready(h, 500u) != SDHCI_OK) {
-        osal_log("sdhci: HS clock %u Hz unstable, reverting to 25 MHz\n", target_hz);
-        sdhci_set_hispd_reg(h, 0);
-        (void)sdhci_set_clock(h, 25000000u);
-        (void)sdhci_mmc_switch(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_BC, h->cmd6_timeout_ms);
-        return;
+        sdhci_mmc_switch_status(h, h->cmd6_timeout_ms, 0) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
     }
-
-    h->high_speed = 1u;
+    return sdhci_verify_ext_csd(h);
 }
 
 static void sdhci_try_switch_bus_width(sdhci_host_t *h) {
@@ -844,7 +1097,6 @@ static void sdhci_try_switch_bus_width(sdhci_host_t *h) {
      * against the 1-bit EXT_CSD (matching Linux mmc_select_bus_width). */
     static const uint8_t widths[2] = { 8u, 4u };
     static const uint8_t ext_vals[2] = { EXT_CSD_BUS_WIDTH_8, EXT_CSD_BUS_WIDTH_4 };
-    uint8_t verify_csd[512];
     uint32_t start = ((h->caps & SDHCI_CAN_DO_8BIT) || (h->quirks & SDHCI_QUIRK_INTEL_EMMC)) ? 0u : 1u;
     uint32_t i;
 
@@ -854,11 +1106,7 @@ static void sdhci_try_switch_bus_width(sdhci_host_t *h) {
         }
         sdhci_set_bus_width_reg(h, widths[i]);
 
-        memset(verify_csd, 0, sizeof(verify_csd));
-        if (sdhci_read_ext_csd(h, verify_csd) == SDHCI_OK &&
-            verify_csd[EXT_CSD_REV] == h->ext_csd[EXT_CSD_REV] &&
-            verify_csd[EXT_CSD_CARD_TYPE] == h->ext_csd[EXT_CSD_CARD_TYPE] &&
-            memcmp(&verify_csd[EXT_CSD_SEC_CNT], &h->ext_csd[EXT_CSD_SEC_CNT], 4u) == 0) {
+        if (sdhci_verify_ext_csd(h) == SDHCI_OK) {
             return;
         }
 
@@ -870,21 +1118,213 @@ static void sdhci_try_switch_bus_width(sdhci_host_t *h) {
     sdhci_set_bus_width_reg(h, 1u);
 }
 
-int sdhci_init(sdhci_host_t *h) {
+/* Ported from Linux mmc_select_hs400es() (drivers/mmc/core/mmc.c). */
+static int sdhci_try_select_hs400es(sdhci_host_t *h) {
+    uint32_t hs_hz = (h->ext_csd[EXT_CSD_CARD_TYPE] & EXT_CSD_CARD_TYPE_HS_52) ? 52000000u : 26000000u;
+
+    /* 1. Switch to 8-bit SDR and verify */
+    if (sdhci_mmc_switch(h, EXT_CSD_BUS_WIDTH, EXT_CSD_BUS_WIDTH_8, h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    sdhci_set_bus_width_reg(h, 8u);
+    if (sdhci_verify_ext_csd(h) != SDHCI_OK) {
+        return SDHCI_ERR_DATA;
+    }
+
+    /* 2. Step through High-Speed SDR @ <= 52 MHz */
+    if (sdhci_mmc_switch_no_stat(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS,
+                                 h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    sdhci_set_host_timing(h, SDHCI_TIMING_MMC_HS);
+    if (sdhci_set_clock(h, hs_hz) != SDHCI_OK ||
+        sdhci_mmc_switch_status(h, h->cmd6_timeout_ms, 0) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+
+    /* 3. Enable 8-bit DDR + Enhanced Strobe on card */
+    if (sdhci_mmc_switch(h, EXT_CSD_BUS_WIDTH,
+                         (uint8_t)(EXT_CSD_DDR_BUS_WIDTH_8 | EXT_CSD_BUS_WIDTH_STROBE),
+                         h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+
+    /* 4. Switch card to HS400 (Driver Type 0 / 50 ohm), enable host HS400 + 200 MHz + ES */
+    if (sdhci_mmc_switch_no_stat(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS400,
+                                 h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    sdhci_set_host_timing(h, SDHCI_TIMING_MMC_HS400);
+    if (sdhci_set_clock(h, 200000000u) != SDHCI_OK) {
+        return SDHCI_ERR_TIMEOUT;
+    }
+    sdhci_intel_set_enhanced_strobe(h, 1);
+    if (sdhci_mmc_switch_status(h, h->cmd6_timeout_ms, 0) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+
+    /* 5. Verify 512-byte data read at 200 MHz DDR Enhanced Strobe */
+    return sdhci_verify_ext_csd(h);
+}
+
+/* Ported from Linux mmc_select_hs200() + mmc_hs200_tuning() (drivers/mmc/core/mmc.c). */
+static int sdhci_try_select_hs200(sdhci_host_t *h) {
+    uint32_t hs_hz = (h->ext_csd[EXT_CSD_CARD_TYPE] & EXT_CSD_CARD_TYPE_HS_52) ? 52000000u : 26000000u;
+
+    /* 1. Select widest working SDR bus (8-bit or 4-bit; 1-bit is invalid for HS200) */
+    sdhci_try_switch_bus_width(h);
+    if (h->bus_width < 4u) {
+        return SDHCI_ERR_CARD;
+    }
+
+    /* 2. Switch card to HS200 (Driver Type 0), set host SDR104 timing at HS clock for CMD13 */
+    if (sdhci_mmc_switch_no_stat(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS200,
+                                 h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    sdhci_set_host_timing(h, SDHCI_TIMING_MMC_HS200);
+    if (sdhci_set_clock(h, hs_hz) != SDHCI_OK ||
+        sdhci_mmc_switch_status(h, h->cmd6_timeout_ms, 1) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+
+    /* 3. Raise clock to 200 MHz and execute CMD21 sampling clock tuning */
+    if (sdhci_set_clock(h, 200000000u) != SDHCI_OK) {
+        return SDHCI_ERR_TIMEOUT;
+    }
+    if (sdhci_execute_tuning(h, MMC_SEND_TUNING_BLOCK_HS200) != SDHCI_OK) {
+        return SDHCI_ERR_DATA;
+    }
+
+    /* 4. Verify 512-byte data read at 200 MHz SDR */
+    return sdhci_verify_ext_csd(h);
+}
+
+/* Ported from Linux mmc_select_hs400() (drivers/mmc/core/mmc.c).
+ * Must be called immediately after sdhci_try_select_hs200() succeeds in 8-bit mode. */
+static int sdhci_try_upgrade_hs200_to_hs400(sdhci_host_t *h) {
+    uint32_t hs_hz = (h->ext_csd[EXT_CSD_CARD_TYPE] & EXT_CSD_CARD_TYPE_HS_52) ? 52000000u : 26000000u;
+
+    if (h->bus_width != 8u) {
+        return SDHCI_ERR_PARAM;
+    }
+
+    /* 1. Downgrade card timing from HS200 back to HS before dropping clock to <= 52 MHz
+     *    (sdhci_set_host_timing preserves SDHCI_CTRL_TUNED_CLK in HOST_CONTROL2). */
+    if (sdhci_mmc_switch_no_stat(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS,
+                                 h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    sdhci_set_host_timing(h, SDHCI_TIMING_MMC_HS);
+    if (sdhci_set_clock(h, hs_hz) != SDHCI_OK ||
+        sdhci_mmc_switch_status(h, h->cmd6_timeout_ms, 0) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+
+    /* 2. Switch card bus width to 8-bit DDR */
+    if (sdhci_mmc_switch(h, EXT_CSD_BUS_WIDTH, EXT_CSD_DDR_BUS_WIDTH_8,
+                         h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+
+    /* 3. Switch card timing to HS400 (Driver Type 0), set host HS400 + 200 MHz */
+    if (sdhci_mmc_switch_no_stat(h, EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS400,
+                                 h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    sdhci_set_host_timing(h, SDHCI_TIMING_MMC_HS400);
+    if (sdhci_set_clock(h, 200000000u) != SDHCI_OK ||
+        sdhci_mmc_switch_status(h, h->cmd6_timeout_ms, 0) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+
+    /* 4. Verify 512-byte data read at 200 MHz DDR */
+    return sdhci_verify_ext_csd(h);
+}
+
+/* Ported from Linux mmc_select_hs_ddr() (drivers/mmc/core/mmc.c).
+ * Called after HS (<= 52 MHz) and 8-bit/4-bit SDR bus width are active. */
+static int sdhci_try_upgrade_hs_to_ddr52(sdhci_host_t *h) {
+    uint8_t ddr_ext = (h->bus_width == 8u) ? EXT_CSD_DDR_BUS_WIDTH_8 : EXT_CSD_DDR_BUS_WIDTH_4;
+
+    if (h->timing != SDHCI_TIMING_MMC_HS || (h->bus_width != 8u && h->bus_width != 4u)) {
+        return SDHCI_ERR_PARAM;
+    }
+    if (sdhci_mmc_switch_no_stat(h, EXT_CSD_BUS_WIDTH, ddr_ext,
+                                 h->cmd6_timeout_ms) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    sdhci_set_host_timing(h, SDHCI_TIMING_MMC_DDR52);
+    if (sdhci_mmc_switch_status(h, h->cmd6_timeout_ms, 0) != SDHCI_OK) {
+        return SDHCI_ERR_CMD;
+    }
+    return sdhci_verify_ext_csd(h);
+}
+
+/* Ported from Linux __mmc_select_powerclass() / mmc_select_powerclass() (mmc.c):
+ * Authorizes the eMMC 4.x/5.x controller to use its full 4/8-bit HS/DDR/HS200/HS400
+ * current budget instead of staying throttled in default Power Class 0. */
+static void sdhci_select_power_class(sdhci_host_t *h, uint8_t pwr) {
+    uint8_t raw = 0u;
+    uint8_t val;
+    int is_ddr = (h->timing == SDHCI_TIMING_MMC_DDR52 ||
+                  h->timing == SDHCI_TIMING_MMC_HS400) ? 1 : 0;
+
+    if (h->bus_width != 4u && h->bus_width != 8u) {
+        return;
+    }
+
+    if (pwr == SDHCI_POWER_180) {
+        if (h->cur_clk_hz <= 26000000u) {
+            raw = h->ext_csd[EXT_CSD_PWR_CL_26_195];
+        } else if (h->cur_clk_hz <= 52000000u) {
+            raw = is_ddr ? h->ext_csd[EXT_CSD_PWR_CL_DDR_52_195]
+                         : h->ext_csd[EXT_CSD_PWR_CL_52_195];
+        } else {
+            raw = (is_ddr && h->ext_csd[EXT_CSD_PWR_CL_DDR_200_360] != 0u)
+                  ? h->ext_csd[EXT_CSD_PWR_CL_DDR_200_360]
+                  : h->ext_csd[EXT_CSD_PWR_CL_200_195];
+        }
+    } else {
+        if (h->cur_clk_hz <= 26000000u) {
+            raw = h->ext_csd[EXT_CSD_PWR_CL_26_360];
+        } else if (h->cur_clk_hz <= 52000000u) {
+            raw = is_ddr ? h->ext_csd[EXT_CSD_PWR_CL_DDR_52_360]
+                         : h->ext_csd[EXT_CSD_PWR_CL_52_360];
+        } else {
+            raw = is_ddr ? h->ext_csd[EXT_CSD_PWR_CL_DDR_200_360]
+                         : h->ext_csd[EXT_CSD_PWR_CL_200_360];
+        }
+    }
+
+    val = (h->bus_width == 8u) ? (uint8_t)((raw >> 4) & 0x0Fu) : (uint8_t)(raw & 0x0Fu);
+    if (val > 0u) {
+        if (sdhci_mmc_switch(h, EXT_CSD_POWER_CLASS, val, h->cmd6_timeout_ms) == SDHCI_OK) {
+            h->ext_csd[EXT_CSD_POWER_CLASS] = val;
+        }
+    }
+}
+
+static int sdhci_init_attempt(sdhci_host_t *h, uint32_t allow_modes, uint32_t *failed_mode_out) {
     uint32_t resp[4] = { 0 };
     uint32_t base_mhz;
     uint8_t pwr;
+    int vdd_180 = 0;
     uint32_t retries;
     int rc;
 
-    if (!h || !h->mmio) {
-        return SDHCI_ERR_PARAM;
-    }
+    *failed_mode_out = 0u;
 
     h->card_ready = 0u;
     h->is_sd = 0u;
     h->async_active = 0u;
+    h->async_used_acmd12 = 0u;
+    h->async_wait_ready = 0u;
+    h->async_need_recovery = 0u;
     h->high_speed = 0u;
+    h->timing = SDHCI_TIMING_LEGACY;
+    h->enhanced_strobe = 0u;
+    h->use_auto_cmd23 = 0u;
     h->bus_width = 1u;
     h->sector_count = 0u;
 
@@ -915,7 +1355,7 @@ int sdhci_init(sdhci_host_t *h) {
         base_mhz = (h->caps >> 8) & 0x3Fu;
     }
     if (base_mhz == 0u) {
-        base_mhz = 200u; /* ADL-N default */
+        base_mhz = 200u; /* ADL-N / GLK default */
     }
     h->base_clk_hz = base_mhz * 1000000u;
 
@@ -959,12 +1399,13 @@ int sdhci_init(sdhci_host_t *h) {
     }
     sdhci_set_power(h, pwr);
 
-    /* If controller only supports 1.8V (no 3.3V VDD), enable 1.8V signaling in HOST_CONTROL2 */
+    /* Enable 1.8V signaling in HOST_CONTROL2 whenever 1.8V VDD is selected */
     if (!(h->quirks & SDHCI_QUIRK_SD_CARD) &&
-        !(h->caps & SDHCI_CAN_VDD_330) && (h->caps & SDHCI_CAN_VDD_180) &&
+        pwr == SDHCI_POWER_180 &&
         h->spec_version >= SDHCI_SPEC_300) {
         w16(h, SDHCI_HOST_CONTROL2, SDHCI_CTRL_VDD_180);
         osal_mdelay(5u);
+        vdd_180 = 1;
     }
 
     /* 5. Timeout control, status enables (polling during init) */
@@ -1096,10 +1537,88 @@ int sdhci_init(sdhci_host_t *h) {
         return SDHCI_ERR_CARD;
     }
 
-    /* 15. Switch to High Speed (52 MHz) and wide bus (8-bit -> 4-bit -> 1-bit) */
+    /* 15. Negotiate highest supported JEDEC bus timing (HS400ES -> HS400 -> HS200 ->
+     *     DDR52 -> HS52 -> BC25), verified by a live 512-byte EXT_CSD read, and
+     *     enable eMMC 4.5+ volatile write cache when present. */
     if (rc == SDHCI_OK) {
-        sdhci_try_switch_high_speed(h);
-        sdhci_try_switch_bus_width(h);
+        uint8_t card_type = h->ext_csd[EXT_CSD_CARD_TYPE];
+        int host_8bit    = ((h->caps & SDHCI_CAN_DO_8BIT) || (h->quirks & SDHCI_QUIRK_INTEL_EMMC)) ? 1 : 0;
+        int host_sdr104  = (vdd_180 && (h->caps1 & SDHCI_SUPPORT_SDR104)) ? 1 : 0;
+        int host_ddr50   = (vdd_180 && (h->caps1 & SDHCI_SUPPORT_DDR50)) ? 1 : 0;
+        int host_hs400   = (vdd_180 && host_8bit && (h->caps1 & SDHCI_SUPPORT_HS400)) ? 1 : 0;
+        int host_hs400es = (host_hs400 && (h->quirks & SDHCI_QUIRK_INTEL_HS400_ES)) ? 1 : 0;
+        uint32_t cache_kb = ((uint32_t)h->ext_csd[EXT_CSD_CACHE_SIZE + 0u]) |
+                            ((uint32_t)h->ext_csd[EXT_CSD_CACHE_SIZE + 1u] << 8) |
+                            ((uint32_t)h->ext_csd[EXT_CSD_CACHE_SIZE + 2u] << 16) |
+                            ((uint32_t)h->ext_csd[EXT_CSD_CACHE_SIZE + 3u] << 24);
+
+        if ((allow_modes & SDHCI_MODE_TRY_HS400ES) &&
+            host_hs400es &&
+            (card_type & EXT_CSD_CARD_TYPE_HS400_1_8V) &&
+            h->ext_csd[EXT_CSD_STROBE_SUPPORT] != 0u) {
+            if (sdhci_try_select_hs400es(h) != SDHCI_OK) {
+                osal_log("sdhci: HS400ES negotiation failed, retrying lower speed\n");
+                *failed_mode_out = SDHCI_MODE_TRY_HS400ES;
+                return SDHCI_ERR_DATA;
+            }
+        } else if ((allow_modes & SDHCI_MODE_TRY_HS200) &&
+                   host_sdr104 &&
+                   (card_type & EXT_CSD_CARD_TYPE_HS200_1_8V)) {
+            if (sdhci_try_select_hs200(h) != SDHCI_OK) {
+                osal_log("sdhci: HS200 negotiation failed, retrying lower speed\n");
+                *failed_mode_out = SDHCI_MODE_TRY_HS200 | SDHCI_MODE_TRY_HS400;
+                return SDHCI_ERR_DATA;
+            }
+            if ((allow_modes & SDHCI_MODE_TRY_HS400) &&
+                host_hs400 &&
+                (card_type & EXT_CSD_CARD_TYPE_HS400_1_8V) &&
+                h->bus_width == 8u) {
+                if (sdhci_try_upgrade_hs200_to_hs400(h) != SDHCI_OK) {
+                    osal_log("sdhci: HS400 upgrade failed, falling back to HS200\n");
+                    *failed_mode_out = SDHCI_MODE_TRY_HS400;
+                    return SDHCI_ERR_DATA;
+                }
+            }
+        } else {
+            if ((allow_modes & SDHCI_MODE_TRY_HS) &&
+                (h->caps & SDHCI_CAN_DO_HISPD) &&
+                (card_type & (EXT_CSD_CARD_TYPE_HS_52 | EXT_CSD_CARD_TYPE_HS_26))) {
+                if (sdhci_try_switch_high_speed(h) != SDHCI_OK) {
+                    osal_log("sdhci: HS SDR switch failed, falling back to 25 MHz BC\n");
+                    *failed_mode_out = SDHCI_MODE_TRY_HS | SDHCI_MODE_TRY_DDR52;
+                    return SDHCI_ERR_DATA;
+                }
+            }
+            sdhci_try_switch_bus_width(h);
+
+            if ((allow_modes & SDHCI_MODE_TRY_DDR52) &&
+                host_ddr50 &&
+                (card_type & EXT_CSD_CARD_TYPE_DDR_1_8V) &&
+                h->timing == SDHCI_TIMING_MMC_HS &&
+                (h->bus_width == 8u || h->bus_width == 4u)) {
+                if (sdhci_try_upgrade_hs_to_ddr52(h) != SDHCI_OK) {
+                    osal_log("sdhci: DDR52 upgrade failed, falling back to HS SDR\n");
+                    *failed_mode_out = SDHCI_MODE_TRY_DDR52;
+                    return SDHCI_ERR_DATA;
+                }
+            }
+        }
+
+        sdhci_select_power_class(h, pwr);
+
+        if (h->ext_csd[EXT_CSD_REV] >= 6u && cache_kb > 0u) {
+            if (sdhci_mmc_switch(h, EXT_CSD_CACHE_CTRL, 1u, h->cmd6_timeout_ms) == SDHCI_OK) {
+                h->ext_csd[EXT_CSD_CACHE_CTRL] = 1u;
+            }
+        }
+    }
+
+    /* Enable SDHCI v3.00+ hardware Auto-CMD23 for MMC spec >= 3.x (all eMMC 4.x/5.x).
+     * Eliminates open-ended Auto-CMD12 pipeline aborts on multi-block reads/writes. */
+    if (!h->is_sd &&
+        h->spec_version >= SDHCI_SPEC_300 &&
+        ((((h->csd[0] >> 26) & 0x0Fu) >= 3u) || h->ext_csd[EXT_CSD_REV] > 0u)) {
+        h->use_auto_cmd23 = 1u;
     }
 
     /* 16. CMD16: SET_BLOCKLEN = 512 (required for byte-addressed cards) */
@@ -1112,10 +1631,29 @@ int sdhci_init(sdhci_host_t *h) {
     h->card_ready = 1u;
     osal_log("sdhci: init ok: v%u base=%uMHz clk=%uHz %u-bit %s %s sectors=%u\n",
              h->spec_version + 1u, base_mhz, h->cur_clk_hz, h->bus_width,
-             h->high_speed ? "HS" : "BC",
+             sdhci_timing_name(h),
              h->use_adma2 ? "ADMA2" : "PIO",
              h->sector_count);
     return SDHCI_OK;
+}
+
+int sdhci_init(sdhci_host_t *h) {
+    uint32_t allow_modes = SDHCI_MODE_TRY_ALL;
+    uint32_t pass;
+
+    if (!h || !h->mmio) {
+        return SDHCI_ERR_PARAM;
+    }
+
+    for (pass = 0u; pass < 6u; pass++) {
+        uint32_t failed_mode = 0u;
+        int rc = sdhci_init_attempt(h, allow_modes, &failed_mode);
+        if (rc == SDHCI_OK || failed_mode == 0u || (allow_modes & failed_mode) == 0u) {
+            return rc;
+        }
+        allow_modes &= ~failed_mode;
+    }
+    return sdhci_init_attempt(h, 0u, &pass);
 }
 
 /* ---- Block Transfer Helpers --------------------------------------------- */
@@ -1134,7 +1672,12 @@ static void sdhci_prepare_rw_cmd(sdhci_host_t *h, int is_write, uint32_t lba,
         *cmd_out = is_write ? MMC_WRITE_BLOCK : MMC_READ_SINGLE_BLOCK;
     } else {
         *cmd_out = is_write ? MMC_WRITE_MULTIPLE_BLOCK : MMC_READ_MULTIPLE_BLOCK;
-        mode |= SDHCI_TRNS_MULTI | SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_AUTO_CMD12;
+        mode |= SDHCI_TRNS_MULTI | SDHCI_TRNS_BLK_CNT_EN;
+        if (h->use_auto_cmd23) {
+            mode |= SDHCI_TRNS_AUTO_CMD23;
+        } else {
+            mode |= SDHCI_TRNS_AUTO_CMD12;
+        }
     }
 
     *arg_out = h->high_capacity ? lba : (lba * SDHCI_SECTOR_SIZE);
@@ -1176,6 +1719,9 @@ static int sdhci_rw_adma_sg_once(sdhci_host_t *h, int is_write, uint32_t lba,
 
     sdhci_prepare_rw_cmd(h, is_write, lba, blocks, 1, &cmd_idx, &arg, &xfer_mode);
 
+    if (xfer_mode & SDHCI_TRNS_AUTO_CMD23) {
+        w32(h, SDHCI_ARGUMENT2, (uint32_t)blocks);
+    }
     w16(h, SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(7u, SDHCI_SECTOR_SIZE));
     w16(h, SDHCI_BLOCK_COUNT, blocks);
     w16(h, SDHCI_TRANSFER_MODE, xfer_mode);
@@ -1192,6 +1738,9 @@ static int sdhci_rw_adma_sg_once(sdhci_host_t *h, int is_write, uint32_t lba,
             h->last_int_status = st;
             h->last_adma_err = r8(h, SDHCI_ADMA_ERROR);
             h->last_acmd_err = r16(h, SDHCI_AUTO_CMD_STATUS);
+            if ((st & SDHCI_INT_AUTO_CMD_ERR) && (xfer_mode & SDHCI_TRNS_AUTO_CMD23)) {
+                h->use_auto_cmd23 = 0u;
+            }
             w32(h, SDHCI_INT_STATUS, st);
             return (st & SDHCI_INT_ADMA_ERROR) ? SDHCI_ERR_ADMA : SDHCI_ERR_DATA;
         }
@@ -1209,6 +1758,13 @@ static int sdhci_rw_adma_sg_once(sdhci_host_t *h, int is_write, uint32_t lba,
     h->last_r1_status = resp[0];
     if (resp[0] & MMC_R1_STATUS_ERR_MASK) {
         return SDHCI_ERR_CARD;
+    }
+    if ((xfer_mode & SDHCI_TRNS_AUTO_CMD12) != 0u) {
+        uint32_t acmd12_r1 = r32(h, SDHCI_RESPONSE + 0x0Cu);
+        if (acmd12_r1 & MMC_R1_STATUS_ERR_MASK) {
+            h->last_r1_status = acmd12_r1;
+            return SDHCI_ERR_CARD;
+        }
     }
 
     if (is_write) {
@@ -1346,7 +1902,17 @@ int sdhci_rw_pio(sdhci_host_t *h, int is_write, uint32_t lba,
                 rc = SDHCI_ERR_CARD;
             } else {
                 rc = sdhci_pio_data_phase(h, is_write, (uint8_t *)buf, blocks);
+                if (rc == SDHCI_OK && (xfer_mode & SDHCI_TRNS_AUTO_CMD12) != 0u) {
+                    uint32_t acmd12_r1 = r32(h, SDHCI_RESPONSE + 0x0Cu);
+                    if (acmd12_r1 & MMC_R1_STATUS_ERR_MASK) {
+                        h->last_r1_status = acmd12_r1;
+                        rc = SDHCI_ERR_CARD;
+                    }
+                }
             }
+        } else if ((h->last_int_status & SDHCI_INT_AUTO_CMD_ERR) &&
+                   (xfer_mode & SDHCI_TRNS_AUTO_CMD23)) {
+            h->use_auto_cmd23 = 0u;
         }
 
         if (rc == SDHCI_OK && is_write) {
@@ -1411,6 +1977,9 @@ int sdhci_start_adma_sg(sdhci_host_t *h, int is_write, uint32_t lba,
 
     sdhci_prepare_rw_cmd(h, is_write, lba, blocks, 1, &cmd_idx, &arg, &xfer_mode);
 
+    if (xfer_mode & SDHCI_TRNS_AUTO_CMD23) {
+        w32(h, SDHCI_ARGUMENT2, (uint32_t)blocks);
+    }
     w16(h, SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(7u, SDHCI_SECTOR_SIZE));
     w16(h, SDHCI_BLOCK_COUNT, blocks);
     w16(h, SDHCI_TRANSFER_MODE, xfer_mode);
@@ -1418,6 +1987,7 @@ int sdhci_start_adma_sg(sdhci_host_t *h, int is_write, uint32_t lba,
 
     h->async_active = 1u;
     h->async_is_write = is_write ? 1u : 0u;
+    h->async_used_acmd12 = (xfer_mode & SDHCI_TRNS_AUTO_CMD12) ? 1u : 0u;
     h->async_blocks = blocks;
     h->async_lba = lba;
 
@@ -1470,6 +2040,9 @@ int sdhci_handle_irq(sdhci_host_t *h, int *completed_out, int *xfer_status_out) 
         h->last_int_status = st;
         h->last_adma_err = r8(h, SDHCI_ADMA_ERROR);
         h->last_acmd_err = r16(h, SDHCI_AUTO_CMD_STATUS);
+        if ((st & SDHCI_INT_AUTO_CMD_ERR) && !h->async_used_acmd12) {
+            h->use_auto_cmd23 = 0u;
+        }
         w32(h, SDHCI_SIGNAL_ENABLE, 0u);
         h->async_active = 0u;
         h->async_need_recovery = 1u;
@@ -1480,13 +2053,14 @@ int sdhci_handle_irq(sdhci_host_t *h, int *completed_out, int *xfer_status_out) 
 
     if (st & SDHCI_INT_DATA_END) {
         uint32_t r1 = r32(h, SDHCI_RESPONSE);
+        uint32_t acmd12_r1 = h->async_used_acmd12 ? r32(h, SDHCI_RESPONSE + 0x0Cu) : 0u;
         int status = SDHCI_OK;
 
         w32(h, SDHCI_SIGNAL_ENABLE, 0u);
         h->async_active = 0u;
-        h->last_r1_status = r1;
+        h->last_r1_status = (acmd12_r1 & MMC_R1_STATUS_ERR_MASK) ? acmd12_r1 : r1;
 
-        if (r1 & MMC_R1_STATUS_ERR_MASK) {
+        if ((r1 | acmd12_r1) & MMC_R1_STATUS_ERR_MASK) {
             status = SDHCI_ERR_CARD;
             h->async_need_recovery = 1u;
         } else if (h->async_is_write) {
@@ -1533,7 +2107,8 @@ int sdhci_flush_cache(sdhci_host_t *h) {
         return SDHCI_OK;
     }
     /* EXT_CSD_CACHE_SIZE [249..252] > 0 and EXT_CSD_CACHE_CTRL [33] != 0 */
-    if (h->ext_csd[33] != 0u) {
+    if (h->ext_csd[EXT_CSD_CACHE_CTRL] != 0u) {
+        w32(h, SDHCI_SIGNAL_ENABLE, 0u);
         return sdhci_mmc_switch(h, EXT_CSD_FLUSH_CACHE, 1u, 2000u);
     }
     return SDHCI_OK;

@@ -7,7 +7,7 @@
  *
  * Built on common/hwcore/sdhci_core.c (ported from Linux v6.12 sdhci.c /
  * sdhci-pci-core.c / mmc.c, GPL-2.0):
- *   - 8-bit High-Speed (50/52 MHz) eMMC initialization
+ *   - 8-bit HS400 / HS400ES / HS200 (with CMD21 tuning) / DDR52 / HS52 eMMC init
  *   - Scatter/gather ADMA2 DMA via ScsiPortGetUncachedExtension +
  *     ScsiPortGetPhysicalAddress with interrupt-driven completion in HwInterrupt
  *   - Automatic PIO fallback for unaligned buffers or if DMA resources fail
@@ -23,9 +23,19 @@
 
 #include "sdhci_core.h"
 
-#define EMMC_MAX_TRANSFER_LEN       65536u  /* 128 sectors per SRB */
-#define EMMC_MAX_PHYS_BREAKS        64u     /* <= 65 SG segments -> fits easily in 128 ADMA2 descs */
+#if defined(WIN2K) && !defined(_WIN64)
+#define EMMC_MAX_TRANSFER_LEN       524288u /* 1024 sectors (512 KiB) per SRB on 32-bit NT4/2k/XP */
+#define EMMC_MAX_PHYS_BREAKS        128u    /* <= 129 SG pages -> fits with 2x margin in 256 ADMA2 descs */
+#define EMMC_ADMA_DESCS             256u
+#elif defined(_WIN64)
+#define EMMC_MAX_TRANSFER_LEN       131072u /* 256 sectors (128 KiB) per SRB on XP x64 (>4 GiB HAL map pool) */
+#define EMMC_MAX_PHYS_BREAKS        33u
 #define EMMC_ADMA_DESCS             SDHCI_ADMA2_MAX_DESCS
+#else
+#define EMMC_MAX_TRANSFER_LEN       65536u  /* 128 sectors (64 KiB) per SRB on Win98 IOS */
+#define EMMC_MAX_PHYS_BREAKS        64u
+#define EMMC_ADMA_DESCS             SDHCI_ADMA2_MAX_DESCS
+#endif
 #define EMMC_ADMA_ALIGN             64u
 #define EMMC_ADMA_UNCACHED_BYTES    (EMMC_ADMA_DESCS * sizeof(sdhci_adma2_desc_t) + EMMC_ADMA_ALIGN)
 
@@ -179,8 +189,72 @@ static BOOLEAN EmmcBuildSgList(
 }
 
 /* =========================================================================
- * SCSI Miniport Callbacks (shared Win98 / Win2000)
+ * SCSI Miniport Callbacks (shared Win98 / NT4 / Win2000 / XP / XP x64)
  * ========================================================================= */
+
+static BOOLEAN EmmcIsSupportedDevice(USHORT vid, USHORT did) {
+    return (vid == 0x8086u &&
+            (did == 0x31CCu || did == 0x31CAu || did == 0x54C4u)) ? TRUE : FALSE;
+}
+
+/* Ensure PCI Memory Space + Bus Master + INTx are enabled, and disable MSI/MSI-X
+ * so legacy PCI INTx interrupts are never suppressed after a warm reboot. */
+static VOID EmmcConfigurePciAndDisableMsi(
+    PVOID HwDeviceExtension,
+    ULONG bus,
+    ULONG slot)
+{
+    UCHAR cfg[256];
+    ULONG len, i, hops;
+    USHORT pciCmd, pciSts, wantCmd;
+    UCHAR capPtr;
+
+    for (i = 0u; i < sizeof(cfg); i++) cfg[i] = 0u;
+    len = ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
+                             bus, slot, cfg, sizeof(cfg));
+    if (len < 16u) {
+        return;
+    }
+    pciCmd = (USHORT)cfg[4] | ((USHORT)cfg[5] << 8);
+    pciSts = (USHORT)cfg[6] | ((USHORT)cfg[7] << 8);
+    wantCmd = (USHORT)((pciCmd | 0x0006u) & (USHORT)~0x0400u);
+    if (wantCmd != pciCmd) {
+        ScsiPortSetBusDataByOffset(HwDeviceExtension, PCIConfiguration,
+                                   bus, slot, &wantCmd, 4u, sizeof(wantCmd));
+    }
+    if (len < 0x40u || !(pciSts & 0x0010u)) {
+        return;
+    }
+
+    capPtr = (UCHAR)(cfg[0x34] & 0xFCu);
+    for (hops = 0u; hops < 48u && capPtr >= 0x40u && ((ULONG)capPtr + 4u) <= len; hops++) {
+        UCHAR capId   = cfg[capPtr];
+        UCHAR nextCap = (UCHAR)(cfg[capPtr + 1u] & 0xFCu);
+        USHORT ctl    = (USHORT)cfg[capPtr + 2u] | ((USHORT)cfg[capPtr + 3u] << 8);
+
+        if (capId == 0x05u && (ctl & 0x0001u)) {
+            USHORT newCtl = (USHORT)(ctl & (USHORT)~0x0001u);
+            ScsiPortSetBusDataByOffset(HwDeviceExtension, PCIConfiguration,
+                                       bus, slot, &newCtl, (ULONG)capPtr + 2u, sizeof(newCtl));
+        } else if (capId == 0x11u && (ctl & 0x8000u)) {
+            USHORT newCtl = (USHORT)(ctl & (USHORT)~0x8000u);
+            ScsiPortSetBusDataByOffset(HwDeviceExtension, PCIConfiguration,
+                                       bus, slot, &newCtl, (ULONG)capPtr + 2u, sizeof(newCtl));
+        }
+
+        if (nextCap == 0u || nextCap == capPtr) {
+            break;
+        }
+        capPtr = nextCap;
+    }
+}
+
+#ifdef WINNT4
+typedef struct _EMMC_NT4_SCAN {
+    ULONG LastBus;
+    ULONG NextDevFn;
+} EMMC_NT4_SCAN;
+#endif
 
 #ifndef WIN2K
 typedef ULONG (__cdecl *PFN_VMM_MAP_PHYS)(ULONG PhysAddr, ULONG nBytes, ULONG flags);
@@ -221,7 +295,6 @@ static ULONG NTAPI HwFindAdapter(
     PVOID uncached;
     USHORT pciHdr[4] = { 0, 0, 0, 0 };
 
-    UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(BusInformation);
     UNREFERENCED_PARAMETER(ArgumentString);
 
@@ -230,47 +303,85 @@ static ULONG NTAPI HwFindAdapter(
         return SP_RETURN_NOT_FOUND;
     }
 
-    range = &((*ConfigInfo->AccessRanges)[0]);
-    e->MmioBase = (PUCHAR)ScsiPortGetDeviceBase(
-        HwDeviceExtension,
-        ConfigInfo->AdapterInterfaceType,
-        ConfigInfo->SystemIoBusNumber,
-        range->RangeStart,
-        range->RangeLength,
-        (BOOLEAN)!range->RangeInMemory);
-    if (!e->MmioBase) {
-        return SP_RETURN_ERROR;
-    }
+#ifdef WINNT4
+    {
+        EMMC_NT4_SCAN *scan = (EMMC_NT4_SCAN *)Context;
+        ULONG bus = ConfigInfo->SystemIoBusNumber;
+        UCHAR fullCfg[64];
+        BOOLEAN found = FALSE;
+        ULONG devFn, k;
 
-    /*
-     * Windows 98 SE SCSIPORT.PDR returns IoAddress.LowPart verbatim from
-     * ScsiPortGetDeviceBase without mapping high PCI MMIO BARs into linear
-     * address space. Map BAR0 via VMM _MapPhysToLinear (0x0001006C).
-     * On 64-bit XP x64, ScsiPortGetDeviceBase maps >4 GiB BARs natively.
-     */
-#ifndef _WIN64
-    if (range->RangeInMemory && range->RangeStart.HighPart != 0) {
-        return SP_RETURN_ERROR; /* 64-bit BAR placed above 4 GiB on 32-bit OS */
-    }
-#endif
-#ifdef WIN2K
-    e->BusNumber = ConfigInfo->SystemIoBusNumber;
-    e->SlotNumber = ConfigInfo->SlotNumber;
-#else
-    if (range->RangeInMemory &&
-        range->RangeStart.HighPart == 0 &&
-        (ULONG_PTR)e->MmioBase == (ULONG_PTR)range->RangeStart.LowPart &&
-        range->RangeStart.LowPart >= 0x00100000u) {
-        ULONG mapLen = (range->RangeLength < 0x1000u) ? 0x1000u : range->RangeLength;
-        PUCHAR mapped = (PUCHAR)EmmcMapPhysLinear(e, range->RangeStart.LowPart, mapLen);
-        if (!mapped) {
-            return SP_RETURN_ERROR;
+        if (!scan) {
+            return SP_RETURN_NOT_FOUND;
         }
-        e->MmioBase = mapped;
+        if (scan->LastBus != bus) {
+            scan->LastBus = bus;
+            scan->NextDevFn = 0u;
+        }
+        for (devFn = scan->NextDevFn; devFn < 256u; devFn++) {
+            ULONG dev = devFn >> 3;
+            ULONG fn  = devFn & 7u;
+            ULONG slot = (fn << 5) | dev;
+            USHORT vid, did;
+
+            for (k = 0u; k < sizeof(fullCfg); k++) fullCfg[k] = 0u;
+            if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
+                                   bus, slot, fullCfg, sizeof(fullCfg)) != sizeof(fullCfg)) {
+                if (fn == 0u) devFn |= 7u;
+                continue;
+            }
+            vid = (USHORT)fullCfg[0] | ((USHORT)fullCfg[1] << 8);
+            did = (USHORT)fullCfg[2] | ((USHORT)fullCfg[3] << 8);
+            if (vid == 0xFFFFu || vid == 0x0000u) {
+                if (fn == 0u) devFn |= 7u;
+                continue;
+            }
+            if (EmmcIsSupportedDevice(vid, did)) {
+                ULONG rawBar0 = (ULONG)fullCfg[0x10] | ((ULONG)fullCfg[0x11] << 8) |
+                                ((ULONG)fullCfg[0x12] << 16) | ((ULONG)fullCfg[0x13] << 24);
+                ULONG bar0Hi = 0u;
+                ULONG phys0 = rawBar0 & ~0x0Fu;
+                if ((rawBar0 & 0x06u) == 0x04u) {
+                    bar0Hi = (ULONG)fullCfg[0x14] | ((ULONG)fullCfg[0x15] << 8) |
+                             ((ULONG)fullCfg[0x16] << 16) | ((ULONG)fullCfg[0x17] << 24);
+                }
+                if ((rawBar0 & 0x01u) == 0u && phys0 != 0u && bar0Hi == 0u) {
+                    UCHAR irqLine = fullCfg[0x3C];
+                    PACCESS_RANGE r0 = &((*ConfigInfo->AccessRanges)[0]);
+                    ConfigInfo->SlotNumber = slot;
+                    r0->RangeStart.LowPart = phys0;
+                    r0->RangeStart.HighPart = 0;
+                    r0->RangeLength = 0x1000u;
+                    r0->RangeInMemory = TRUE;
+                    if (irqLine > 0u && irqLine < 0xFFu) {
+                        ConfigInfo->BusInterruptLevel = irqLine;
+                        ConfigInfo->InterruptMode = LevelSensitive;
+                    }
+                    scan->NextDevFn = devFn + 1u;
+                    *Again = TRUE;
+                    found = TRUE;
+                    break;
+                }
+            }
+            if (fn == 0u && (fullCfg[0x0E] & 0x80u) == 0u) {
+                devFn |= 7u;
+            }
+        }
+        if (!found) {
+            scan->NextDevFn = 256u;
+            return SP_RETURN_NOT_FOUND;
+        }
     }
+#else
+    UNREFERENCED_PARAMETER(Context);
 #endif
 
-    /* Inspect PCI Vendor/Device ID and ensure Memory Space, Bus Master, and INTx are enabled */
+    range = &((*ConfigInfo->AccessRanges)[0]);
+    if (!range->RangeInMemory || range->RangeLength == 0u) {
+        return SP_RETURN_NOT_FOUND;
+    }
+
+    /* Validate PCI Vendor/Device ID, enable Bus Master + Memory + INTx, and disable MSI/MSI-X */
     {
         ULONG quirks = SDHCI_QUIRK_INTEL_EMMC | SDHCI_QUIRK_ASYNC_DEFER_READY;
         if (ScsiPortGetBusData(HwDeviceExtension,
@@ -281,24 +392,58 @@ static ULONG NTAPI HwFindAdapter(
                                sizeof(pciHdr)) == sizeof(pciHdr)) {
             USHORT vid = pciHdr[0];
             USHORT did = pciHdr[1];
-            USHORT pciCmd = pciHdr[2];
-            USHORT want = (USHORT)((pciCmd | 0x0006u) & (USHORT)~0x0400u);
-            if (vid == 0x8086u && did != 0x31CCu && did != 0x31CAu && did != 0x54C4u) {
+            if (vid == 0xFFFFu || (vid == 0x8086u && !EmmcIsSupportedDevice(vid, did))) {
                 return SP_RETURN_NOT_FOUND;
             }
             if (vid == 0x8086u && did == 0x31CAu) {
                 quirks = SDHCI_QUIRK_SD_CARD | SDHCI_QUIRK_ASYNC_DEFER_READY;
-            }
-            if (want != pciCmd) {
-                ScsiPortSetBusDataByOffset(HwDeviceExtension,
-                                           PCIConfiguration,
-                                           ConfigInfo->SystemIoBusNumber,
-                                           ConfigInfo->SlotNumber,
-                                           &want,
-                                           4,
-                                           sizeof(want));
+            } else if (vid == 0x8086u && did == 0x54C4u) {
+                /* Linux glk_emmc_probe_slot(): CNP+/ADL-N supports HS400 Enhanced Strobe */
+                quirks |= SDHCI_QUIRK_INTEL_HS400_ES;
             }
         }
+        EmmcConfigurePciAndDisableMsi(HwDeviceExtension,
+                                      ConfigInfo->SystemIoBusNumber,
+                                      ConfigInfo->SlotNumber);
+
+        e->MmioBase = (PUCHAR)ScsiPortGetDeviceBase(
+            HwDeviceExtension,
+            ConfigInfo->AdapterInterfaceType,
+            ConfigInfo->SystemIoBusNumber,
+            range->RangeStart,
+            range->RangeLength,
+            (BOOLEAN)!range->RangeInMemory);
+        if (!e->MmioBase) {
+            return SP_RETURN_ERROR;
+        }
+
+        /*
+         * Windows 98 SE SCSIPORT.PDR returns IoAddress.LowPart verbatim from
+         * ScsiPortGetDeviceBase without mapping high PCI MMIO BARs into linear
+         * address space. Map BAR0 via VMM _MapPhysToLinear (0x0001006C).
+         * On 64-bit XP x64, ScsiPortGetDeviceBase maps >4 GiB BARs natively.
+         */
+#ifndef _WIN64
+        if (range->RangeInMemory && range->RangeStart.HighPart != 0) {
+            return SP_RETURN_ERROR; /* 64-bit BAR placed above 4 GiB on 32-bit OS */
+        }
+#endif
+#ifdef WIN2K
+        e->BusNumber = ConfigInfo->SystemIoBusNumber;
+        e->SlotNumber = ConfigInfo->SlotNumber;
+#else
+        if (range->RangeInMemory &&
+            range->RangeStart.HighPart == 0 &&
+            (ULONG_PTR)e->MmioBase == (ULONG_PTR)range->RangeStart.LowPart &&
+            range->RangeStart.LowPart >= 0x00100000u) {
+            ULONG mapLen = (range->RangeLength < 0x1000u) ? 0x1000u : range->RangeLength;
+            PUCHAR mapped = (PUCHAR)EmmcMapPhysLinear(e, range->RangeStart.LowPart, mapLen);
+            if (!mapped) {
+                return SP_RETURN_ERROR;
+            }
+            e->MmioBase = mapped;
+        }
+#endif
 
         ConfigInfo->NumberOfBuses = 1;
         ConfigInfo->MaximumNumberOfTargets = 1;
@@ -313,7 +458,11 @@ static ULONG NTAPI HwFindAdapter(
         ConfigInfo->ScatterGather = TRUE;
         ConfigInfo->NeedPhysicalAddresses = TRUE;
         ConfigInfo->MapBuffers = TRUE; /* Needed for INQUIRY/CAPACITY/MODE_SENSE and PIO fallback */
+#ifdef WIN2K
+        ConfigInfo->CachesData = TRUE;
+#else
         ConfigInfo->CachesData = FALSE;
+#endif
         ConfigInfo->AlignmentMask = 0x3u; /* 4-byte alignment hint for ADMA2 */
 
         sdhci_host_setup(&e->Host, e->MmioBase, quirks);
@@ -355,19 +504,25 @@ static BOOLEAN NTAPI HwInitialize(PVOID HwDeviceExtension) {
     return TRUE;
 }
 
-static VOID EmmcResetControllerState(PEMMC_DEV_EXT e) {
+static VOID EmmcResetControllerState(PVOID HwDeviceExtension, PEMMC_DEV_EXT e) {
+    ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
     sdhci_abort_async(&e->Host);
     e->ActiveSrb = NULL;
     e->ErrPending = FALSE;
     e->PioMode = FALSE;
     e->PioDoneBlocks = 0u;
-    (void)sdhci_init(&e->Host);
+    e->WdTicks = 0u;
+    /* Prefer fast (<1 ms) CMD/DATA line + CMD13 recovery; only run full 25+ ms
+     * cold sdhci_init() if the card is not ready or failed to return to TRAN. */
+    if (!e->Host.card_ready || sdhci_wait_card_ready(&e->Host, 50u) != SDHCI_OK) {
+        (void)sdhci_init(&e->Host);
+    }
 }
 
 static BOOLEAN NTAPI HwResetBus(PVOID HwDeviceExtension, ULONG PathId) {
     PEMMC_DEV_EXT e = (PEMMC_DEV_EXT)HwDeviceExtension;
 
-    EmmcResetControllerState(e);
+    EmmcResetControllerState(HwDeviceExtension, e);
 
     ScsiPortCompleteRequest(HwDeviceExtension, (UCHAR)PathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
     ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
@@ -386,7 +541,11 @@ static BOOLEAN NTAPI HwInterrupt(PVOID HwDeviceExtension);
 #define EMMC_WD_MAX_TICKS       100u
 #define EMMC_RDY_PERIOD_US      2000u
 #define EMMC_RDY_MAX_TICKS      1250u
+#ifdef WIN2K
+#define EMMC_PIO_CHUNK_BLOCKS   32u
+#else
 #define EMMC_PIO_CHUNK_BLOCKS   8u
+#endif
 #define EMMC_PIO_TICK_US        100u
 
 static VOID EmmcStartPioFallback(
@@ -483,7 +642,7 @@ static VOID NTAPI EmmcPioTimer(PVOID HwDeviceExtension) {
 static VOID NTAPI EmmcWatchdog(PVOID HwDeviceExtension) {
     PEMMC_DEV_EXT e = (PEMMC_DEV_EXT)HwDeviceExtension;
 
-    if (e->ActiveSrb == NULL || e->PioMode) {
+    if (e->ActiveSrb == NULL || e->PioMode || e->ErrPending) {
         return;
     }
 
@@ -508,9 +667,9 @@ static VOID NTAPI EmmcWatchdog(PVOID HwDeviceExtension) {
         return;
     }
 
-    /* Complete via the normal ISR path if the controller has finished. */
+    /* Complete via the normal ISR path if the controller has finished without an IRQ. */
     (void)HwInterrupt(HwDeviceExtension);
-    if (e->ActiveSrb == NULL || e->ErrPending || e->Host.async_wait_ready) {
+    if (e->ActiveSrb == NULL || e->ErrPending || e->PioMode || e->Host.async_wait_ready) {
         return;
     }
 
@@ -620,15 +779,22 @@ static BOOLEAN EmmcHandleReadWrite(
         ULONG sgCount = 0u;
 
         if (EmmcBuildSgList(HwDeviceExtension, Srb, totalBytes, e->SgBuf, EMMC_ADMA_DESCS, &sgCount)) {
+            /* Arm state BEFORE kicking SDHCI_COMMAND so an immediate ISR never misses
+             * ActiveSrb and never gets its error/write-ready timer overwritten. */
             e->ActiveSrb = Srb;
             e->ActiveLba = lba;
             e->ActiveBlocks = blocks;
             e->ActiveIsWrite = isWrite;
+            e->WdTicks = 0u;
+            e->ErrPending = FALSE;
+            e->PioMode = FALSE;
 
             if (sdhci_start_adma_sg(&e->Host, isWrite ? 1 : 0, lba, blocks, e->SgBuf, sgCount) == SDHCI_OK) {
-                /* Transfer is in flight; HwInterrupt (or the watchdog) completes it */
-                e->WdTicks = 0u;
-                ScsiPortNotification(RequestTimerCall, HwDeviceExtension, EmmcWatchdog, EMMC_WD_PERIOD_US);
+                /* Only arm the 20 ms watchdog if HwInterrupt has not already completed
+                 * this SRB or armed EmmcErrorTimer / 2 ms async_wait_ready polling. */
+                if (e->ActiveSrb == Srb && !e->ErrPending && !e->PioMode && !e->Host.async_wait_ready) {
+                    ScsiPortNotification(RequestTimerCall, HwDeviceExtension, EmmcWatchdog, EMMC_WD_PERIOD_US);
+                }
                 return TRUE;
             }
             e->ActiveSrb = NULL;
@@ -646,7 +812,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 
     if (Srb->Function == SRB_FUNCTION_RESET_BUS) {
         PSCSI_REQUEST_BLOCK aborted = e->ActiveSrb;
-        EmmcResetControllerState(e);
+        EmmcResetControllerState(HwDeviceExtension, e);
         if (aborted != NULL && aborted != Srb) {
             aborted->SrbStatus = SRB_STATUS_BUS_RESET;
             ScsiPortNotification(RequestComplete, HwDeviceExtension, aborted);
@@ -672,7 +838,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else if (Srb->Function == SRB_FUNCTION_RESET_DEVICE ||
                    Srb->Function == SRB_FUNCTION_RESET_LOGICAL_UNIT) {
-            EmmcResetControllerState(e);
+            EmmcResetControllerState(HwDeviceExtension, e);
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else if (Srb->Function == SRB_FUNCTION_ABORT_COMMAND) {
             Srb->SrbStatus = SRB_STATUS_ABORT_FAILED;
@@ -705,7 +871,9 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             'G','e','m','i','n','i','L','a','k','e',' ','S','D',' ',' ',' ',
             '2','.','0',' '
         };
-        const UCHAR *inq = e->Host.is_sd ? inqSd : inqEmmc;
+        UCHAR inqBuf[36];
+        const UCHAR *src = e->Host.is_sd ? inqSd : inqEmmc;
+        ULONG k;
         if (!e->Host.card_ready) {
             Srb->SrbStatus = SRB_STATUS_SELECTION_TIMEOUT;
             ScsiPortNotification(RequestComplete, HwDeviceExtension, Srb);
@@ -718,9 +886,29 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             EmmcSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_INVALID_CDB_FIELD, 0u);
             break;
         }
+        for (k = 0u; k < sizeof(inqBuf); k++) {
+            inqBuf[k] = src[k];
+        }
+        if (!e->Host.is_sd) {
+            /* Report negotiated bus timing in the 4-char SCSI revision field */
+            const CHAR *rev = "BC25";
+            if (e->Host.timing == SDHCI_TIMING_MMC_HS400) {
+                rev = e->Host.enhanced_strobe ? "H4ES" : "H400";
+            } else if (e->Host.timing == SDHCI_TIMING_MMC_HS200) {
+                rev = "H200";
+            } else if (e->Host.timing == SDHCI_TIMING_MMC_DDR52) {
+                rev = "DD52";
+            } else if (e->Host.timing == SDHCI_TIMING_MMC_HS) {
+                rev = "HS52";
+            }
+            inqBuf[32] = (UCHAR)rev[0];
+            inqBuf[33] = (UCHAR)rev[1];
+            inqBuf[34] = (UCHAR)rev[2];
+            inqBuf[35] = (UCHAR)rev[3];
+        }
         if (Srb->DataBuffer && Srb->DataTransferLength > 0) {
-            ULONG n = Srb->DataTransferLength < sizeof(inqEmmc) ? Srb->DataTransferLength : sizeof(inqEmmc);
-            ScsiPortMoveMemory(Srb->DataBuffer, (PVOID)inq, n);
+            ULONG n = Srb->DataTransferLength < sizeof(inqBuf) ? Srb->DataTransferLength : sizeof(inqBuf);
+            ScsiPortMoveMemory(Srb->DataBuffer, inqBuf, n);
             Srb->DataTransferLength = n;
         }
         EmmcSetSense(e, SENSE_NO_SENSE, ASC_NO_ASC, 0u);
@@ -872,21 +1060,10 @@ static SCSI_ADAPTER_CONTROL_STATUS NTAPI EmmcAdapterControl(
         e->ErrPending = FALSE;
         e->PioMode = FALSE;
         return ScsiAdapterControlSuccess;
-    case ScsiRestartAdapter: {
-        USHORT pciHdr[4] = { 0, 0, 0, 0 };
-        if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
-                               e->BusNumber, e->SlotNumber,
-                               pciHdr, sizeof(pciHdr)) == sizeof(pciHdr)) {
-            USHORT want = (USHORT)((pciHdr[2] | 0x0006u) & (USHORT)~0x0400u);
-            if (want != pciHdr[2]) {
-                ScsiPortSetBusDataByOffset(HwDeviceExtension, PCIConfiguration,
-                                           e->BusNumber, e->SlotNumber,
-                                           &want, 4u, sizeof(want));
-            }
-        }
+    case ScsiRestartAdapter:
+        EmmcConfigurePciAndDisableMsi(HwDeviceExtension, e->BusNumber, e->SlotNumber);
         (void)sdhci_init(&e->Host);
         return ScsiAdapterControlSuccess;
-    }
     default:
         return ScsiAdapterControlUnsuccessful;
     }
@@ -895,12 +1072,17 @@ static SCSI_ADAPTER_CONTROL_STATUS NTAPI EmmcAdapterControl(
 
 ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     HW_INITIALIZATION_DATA hwInit;
+    ULONG i;
+    PUCHAR p = (PUCHAR)&hwInit;
+#ifdef WINNT4
+    static EMMC_NT4_SCAN s_nt4Scan;
+#else
     UCHAR ven[5] = "8086";
     UCHAR devEmmc[5] = "31CC";
     UCHAR devSd[5] = "31CA";
     UCHAR devAdln[5] = "54C4";
-    ULONG i, rc1, rc2, rc3;
-    PUCHAR p = (PUCHAR)&hwInit;
+    ULONG rc1, rc2, rc3;
+#endif
 
     for (i = 0u; i < sizeof(hwInit); i++) p[i] = 0;
 
@@ -922,6 +1104,14 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     hwInit.MapBuffers = TRUE;
     hwInit.NeedPhysicalAddresses = TRUE;
     hwInit.AutoRequestSense = TRUE;
+
+#ifdef WINNT4
+    hwInit.VendorIdLength = 0;
+    hwInit.DeviceIdLength = 0;
+    s_nt4Scan.LastBus = 0xFFFFFFFFu;
+    s_nt4Scan.NextDevFn = 0u;
+    return ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, &s_nt4Scan);
+#else
     hwInit.VendorId = ven;
     hwInit.VendorIdLength = 4;
     hwInit.DeviceId = devEmmc;
@@ -933,4 +1123,5 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     hwInit.DeviceId = devAdln;
     rc3 = ScsiPortInitialize(DriverObject, RegistryPath, &hwInit, NULL);
     return (rc1 == 0u || rc2 == 0u || rc3 == 0u) ? 0u : rc1;
+#endif
 }

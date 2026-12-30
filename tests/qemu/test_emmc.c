@@ -108,14 +108,15 @@ void test_main(void) {
                 host.sector_count, EXPECTED_SECTORS);
     TEST_ASSERT(host.bus_width == 8u,
                 "expected 8-bit bus width, got %u", host.bus_width);
-    TEST_ASSERT(host.high_speed == 1u && host.cur_clk_hz > 25000000u,
-                "expected High Speed >25MHz, got hs=%u clk=%u",
-                host.high_speed, host.cur_clk_hz);
+    TEST_ASSERT(host.high_speed == 1u && host.timing >= SDHCI_TIMING_MMC_HS &&
+                host.cur_clk_hz > 25000000u,
+                "expected High Speed >25MHz, got hs=%u timing=%u clk=%u",
+                host.high_speed, host.timing, host.cur_clk_hz);
     kprintf("emmc: [OK] init, High-Capacity sector mode, EXT_CSD capacity (%u), 8-bit bus, HS %u Hz\n",
             host.sector_count, host.cur_clk_hz);
 
-    buf_a = (uint8_t *)dma_alloc(65536u + 4096u, 4096u);
-    buf_b = (uint8_t *)dma_alloc(65536u + 4096u, 4096u);
+    buf_a = (uint8_t *)dma_alloc(131072u + 4096u, 4096u);
+    buf_b = (uint8_t *)dma_alloc(131072u + 4096u, 4096u);
     TEST_ASSERT(buf_a != NULL && buf_b != NULL, "dma_alloc failed");
 
     /* 4. Single-block ADMA2 reads of pre-filled pattern */
@@ -230,7 +231,20 @@ void test_main(void) {
         rc = sdhci_rw_adma_sg(&host, 0, 800u, 128u, &sg64, 1u);
         TEST_ASSERT(rc == SDHCI_OK, "64KB single-desc ADMA2 read failed: %d", rc);
         TEST_ASSERT(memcmp(buf_a, buf_b, 65536u) == 0, "64KB ADMA2 data mismatch");
-        kprintf("emmc: [OK] 64 KiB single-descriptor ADMA2 write + read-back\n");
+
+        /* Full 128 KiB (256-sector, NT4/2K/XP max SRB size) multi-desc ADMA2 transfer */
+        fill_test_pattern(buf_a, 131072u, 0xA7u);
+        sg64.phys_addr = (uint32_t)(uintptr_t)buf_a;
+        sg64.len = 131072u;
+        rc = sdhci_rw_adma_sg(&host, 1, 1600u, 256u, &sg64, 1u);
+        TEST_ASSERT(rc == SDHCI_OK, "128KB ADMA2 write failed: %d", rc);
+        memset(buf_b, 0x44, 131072u);
+        sg64.phys_addr = (uint32_t)(uintptr_t)buf_b;
+        sg64.len = 131072u;
+        rc = sdhci_rw_adma_sg(&host, 0, 1600u, 256u, &sg64, 1u);
+        TEST_ASSERT(rc == SDHCI_OK && memcmp(buf_a, buf_b, 131072u) == 0,
+                    "128KB ADMA2 read-back mismatch: %d", rc);
+        kprintf("emmc: [OK] 64 KiB & 128 KiB ADMA2 write + read-back\n");
     }
 
     /* 9. Async ADMA2 path (sdhci_start_adma_sg + sdhci_handle_irq) */
@@ -291,9 +305,12 @@ void test_main(void) {
     rc = sdhci_rw_adma(&host, 0, EXPECTED_SECTORS, 1u, buf_a);
     TEST_ASSERT(rc == SDHCI_ERR_PARAM, "expected SDHCI_ERR_PARAM for OOB LBA, got %d", rc);
 
-    /* 12. Verify SDHCI_QUIRK_INTEL_EMMC re-init path (power cycle + SDR25 + HS400_ES clear) */
+    /* 12. Verify SDHCI_QUIRK_INTEL_EMMC | SDHCI_QUIRK_ASYNC_DEFER_READY (exact X2L NT4/2K/98 path):
+     *     power cycle + 1.8V signaling + SDR25 + HS400_ES clear + async single/multi-block write
+     *     (DAT0 + CMD13 poll + AUTO_CMD12 RESPONSE[3] check) + fast abort/ready recovery + flush. */
     sdhci_shutdown(&host);
-    sdhci_host_setup(&host, (volatile void *)(uintptr_t)dev.bar[0], SDHCI_QUIRK_INTEL_EMMC);
+    sdhci_host_setup(&host, (volatile void *)(uintptr_t)dev.bar[0],
+                     SDHCI_QUIRK_INTEL_EMMC | SDHCI_QUIRK_ASYNC_DEFER_READY);
     rc = sdhci_init(&host);
     TEST_ASSERT(rc == SDHCI_OK && host.sector_count == EXPECTED_SECTORS &&
                 host.bus_width == 8u && host.high_speed == 1u,
@@ -302,7 +319,45 @@ void test_main(void) {
     rc = sdhci_rw_adma(&host, 0, HIGH_LBA, 1u, buf_a);
     TEST_ASSERT(rc == SDHCI_OK, "post-reinit ADMA2 read failed: %d", rc);
     verify_prefilled_sectors(buf_a, HIGH_LBA, 1u);
-    kprintf("emmc: [OK] Intel quirk re-init + high-LBA read\n");
+
+    {
+        sdhci_sg_entry_t sg_q;
+        uint32_t wloops;
+        int completed = 0, st = SDHCI_OK;
+
+        fill_test_pattern(buf_a, 8u * 512u, 0xE7u);
+        sg_q.phys_addr = (uint32_t)(uintptr_t)buf_a;
+        sg_q.len = 8u * 512u;
+        rc = sdhci_start_adma_sg(&host, 1, 1200u, 8u, &sg_q, 1u);
+        TEST_ASSERT(rc == SDHCI_OK, "defer-ready async write start failed: %d", rc);
+        for (wloops = 0u; wloops < 500000u; wloops++) {
+            if (sdhci_handle_irq(&host, &completed, &st)) {
+                if (completed) break;
+                if (host.async_wait_ready) {
+                    int rdy = sdhci_poll_card_ready_once(&host);
+                    TEST_ASSERT(rdy >= 0, "poll_card_ready_once error: %d", rdy);
+                    if (rdy == 1) {
+                        host.async_wait_ready = 0u;
+                        completed = 1;
+                        st = SDHCI_OK;
+                        break;
+                    }
+                }
+            }
+            udelay(5u);
+        }
+        TEST_ASSERT(completed && st == SDHCI_OK, "defer-ready async write failed: comp=%d st=%d", completed, st);
+
+        TEST_ASSERT(sdhci_flush_cache(&host) == SDHCI_OK, "sdhci_flush_cache failed");
+        sdhci_abort_async(&host);
+        TEST_ASSERT(sdhci_wait_card_ready(&host, 50u) == SDHCI_OK, "fast soft-reset recovery failed");
+
+        memset(buf_b, 0x00, 8u * 512u);
+        rc = sdhci_rw_adma(&host, 0, 1200u, 8u, buf_b);
+        TEST_ASSERT(rc == SDHCI_OK && memcmp(buf_a, buf_b, 8u * 512u) == 0,
+                    "defer-ready async write read-back mismatch");
+    }
+    kprintf("emmc: [OK] Intel quirk + defer-ready async write + soft recovery + high-LBA read\n");
 
     sdhci_shutdown(&host);
     test_pass("emmc");

@@ -186,6 +186,10 @@ def build_entries() -> list[dict]:
         "clang", "-O2", "-g", "-Wall", "-Wextra", "-D__IGFXGL_HOST_TEST__=1",
         f"-I{ROOT}/drivers/opengl_nt4",
     ])
+    add("tests/host/test_sdhci_hs.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra", "-DOSAL_MOCK_MMIO",
+        f"-I{ROOT}/common/hwcore",
+    ])
     add("tests/host/test_vmhal9x.c", [
         "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
         "-Wno-unused-parameter", "-march=i586", "-D_X86_=1",

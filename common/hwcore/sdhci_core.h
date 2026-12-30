@@ -128,7 +128,18 @@
 #define  SDHCI_CTRL_UHS_MASK        0x0007u
 #define  SDHCI_CTRL_UHS_SDR12       0x0000u
 #define  SDHCI_CTRL_UHS_SDR25       0x0001u
+#define  SDHCI_CTRL_UHS_SDR50       0x0002u
+#define  SDHCI_CTRL_UHS_SDR104      0x0003u
+#define  SDHCI_CTRL_UHS_DDR50       0x0004u
+#define  SDHCI_CTRL_HS400           0x0005u /* Non-standard (Intel/Synopsys eMMC HS400) */
 #define  SDHCI_CTRL_VDD_180         0x0008u
+#define  SDHCI_CTRL_DRV_TYPE_MASK   0x0030u
+#define  SDHCI_CTRL_DRV_TYPE_B      0x0000u /* 50 ohm default (eMMC Driver Type 0) */
+#define  SDHCI_CTRL_DRV_TYPE_A      0x0010u
+#define  SDHCI_CTRL_DRV_TYPE_C      0x0020u
+#define  SDHCI_CTRL_DRV_TYPE_D      0x0030u
+#define  SDHCI_CTRL_EXEC_TUNING     0x0040u
+#define  SDHCI_CTRL_TUNED_CLK       0x0080u
 #define  SDHCI_CTRL_V4_MODE         0x1000u
 #define  SDHCI_CTRL_64BIT_ADDR      0x2000u
 #define  SDHCI_CTRL_PRESET_VAL_EN   0x8000u
@@ -143,6 +154,11 @@
 #define  SDHCI_CAN_VDD_180          0x04000000u
 
 #define SDHCI_CAPABILITIES_1        0x44u
+#define  SDHCI_SUPPORT_SDR50        0x00000001u
+#define  SDHCI_SUPPORT_SDR104       0x00000002u
+#define  SDHCI_SUPPORT_DDR50        0x00000004u
+#define  SDHCI_USE_SDR50_TUNING     0x00002000u
+#define  SDHCI_SUPPORT_HS400        0x80000000u /* Bit 63 of 64-bit CAPABILITIES */
 #define SDHCI_ADMA_ERROR            0x54u
 #define SDHCI_ADMA_ADDRESS          0x58u
 #define SDHCI_ADMA_ADDRESS_HI       0x5Cu
@@ -172,9 +188,13 @@
 #define MMC_SET_BLOCKLEN            16u
 #define MMC_READ_SINGLE_BLOCK       17u
 #define MMC_READ_MULTIPLE_BLOCK     18u
+#define MMC_SEND_TUNING_BLOCK       19u
+#define MMC_SEND_TUNING_BLOCK_HS200 21u
 #define MMC_SET_BLOCK_COUNT         23u
 #define MMC_WRITE_BLOCK             24u
 #define MMC_WRITE_MULTIPLE_BLOCK    25u
+
+#define SDHCI_MAX_TUNING_LOOP       40u
 
 /* SD-specific commands */
 #define SD_SEND_IF_COND             8u
@@ -204,22 +224,55 @@
 
 /* EXT_CSD indices & values */
 #define EXT_CSD_FLUSH_CACHE         32u
+#define EXT_CSD_CACHE_CTRL          33u
 #define EXT_CSD_BUS_WIDTH           183u
+#define EXT_CSD_STROBE_SUPPORT      184u
 #define EXT_CSD_HS_TIMING           185u
+#define EXT_CSD_POWER_CLASS         187u
 #define EXT_CSD_REV                 192u
 #define EXT_CSD_CARD_TYPE           196u
+#define EXT_CSD_DRIVER_STRENGTH     197u
+#define EXT_CSD_PWR_CL_52_195       200u
+#define EXT_CSD_PWR_CL_26_195       201u
+#define EXT_CSD_PWR_CL_52_360       202u
+#define EXT_CSD_PWR_CL_26_360       203u
 #define EXT_CSD_SEC_CNT             212u
+#define EXT_CSD_PWR_CL_200_195      236u
+#define EXT_CSD_PWR_CL_200_360      237u
+#define EXT_CSD_PWR_CL_DDR_52_195   238u
+#define EXT_CSD_PWR_CL_DDR_52_360   239u
 #define EXT_CSD_GENERIC_CMD6_TIME   248u
+#define EXT_CSD_CACHE_SIZE          249u
+#define EXT_CSD_PWR_CL_DDR_200_360  253u
 
 #define EXT_CSD_BUS_WIDTH_1         0u
 #define EXT_CSD_BUS_WIDTH_4         1u
 #define EXT_CSD_BUS_WIDTH_8         2u
+#define EXT_CSD_DDR_BUS_WIDTH_4     5u
+#define EXT_CSD_DDR_BUS_WIDTH_8     6u
+#define EXT_CSD_BUS_WIDTH_STROBE    0x80u
 
 #define EXT_CSD_TIMING_BC           0u
 #define EXT_CSD_TIMING_HS           1u
+#define EXT_CSD_TIMING_HS200        2u
+#define EXT_CSD_TIMING_HS400        3u
+#define EXT_CSD_DRV_STR_SHIFT       4u
 
-#define EXT_CSD_CARD_TYPE_HS_26     (1u << 0)
-#define EXT_CSD_CARD_TYPE_HS_52     (1u << 1)
+#define EXT_CSD_CARD_TYPE_HS_26      (1u << 0)
+#define EXT_CSD_CARD_TYPE_HS_52      (1u << 1)
+#define EXT_CSD_CARD_TYPE_DDR_1_8V   (1u << 2)
+#define EXT_CSD_CARD_TYPE_DDR_1_2V   (1u << 3)
+#define EXT_CSD_CARD_TYPE_HS200_1_8V (1u << 4)
+#define EXT_CSD_CARD_TYPE_HS200_1_2V (1u << 5)
+#define EXT_CSD_CARD_TYPE_HS400_1_8V (1u << 6)
+#define EXT_CSD_CARD_TYPE_HS400_1_2V (1u << 7)
+
+/* Negotiated bus timing modes (sdhci_host_t.timing) */
+#define SDHCI_TIMING_LEGACY         0u /* <= 26 MHz SDR */
+#define SDHCI_TIMING_MMC_HS         1u /* <= 52 MHz SDR (52 MB/s @ 8-bit) */
+#define SDHCI_TIMING_MMC_DDR52      2u /* <= 52 MHz DDR (104 MB/s @ 8-bit) */
+#define SDHCI_TIMING_MMC_HS200      3u /* <= 200 MHz SDR (200 MB/s @ 8-bit) */
+#define SDHCI_TIMING_MMC_HS400      4u /* <= 200 MHz DDR (400 MB/s @ 8-bit) */
 
 /* CMD6 SWITCH access mode: Write Byte = 3 */
 #define MMC_SWITCH_MODE_WRITE_BYTE  3u
@@ -250,9 +303,10 @@ typedef struct sdhci_sg_entry {
 } sdhci_sg_entry_t;
 
 /* ---- Quirk flags -------------------------------------------------------- */
-#define SDHCI_QUIRK_INTEL_EMMC       (1u << 0) /* Intel GLK/ADL-N power retry, SDR25 for HS, HS400_ES clear */
+#define SDHCI_QUIRK_INTEL_EMMC       (1u << 0) /* Intel GLK/ADL-N power retry, SDR25 for HS, CAPS1 bit 63 HS400 */
 #define SDHCI_QUIRK_ASYNC_DEFER_READY (1u << 1) /* Defer write CMD13 busy polling & error recovery out of IRQ */
 #define SDHCI_QUIRK_SD_CARD          (1u << 2) /* Prefer 3.3V VDD & SD/SDHC/SDXC init (CMD8/ACMD41) */
+#define SDHCI_QUIRK_INTEL_HS400_ES   (1u << 3) /* Intel CNP+/ADL-N HS400 Enhanced Strobe (0x78 bit 0; not GLK) */
 
 /* ---- Error codes -------------------------------------------------------- */
 #define SDHCI_OK                    0
@@ -277,8 +331,11 @@ typedef struct sdhci_host {
     uint32_t            cur_clk_hz;
 
     uint8_t             bus_width;      /* 1, 4, or 8 */
-    uint8_t             high_speed;     /* 0 = BC (<=26MHz), 1 = HS (up to 52MHz) */
+    uint8_t             high_speed;     /* 0 = BC (<=26MHz), 1 = HS/DDR52/HS200/HS400 */
+    uint8_t             timing;         /* SDHCI_TIMING_* negotiated mode */
+    uint8_t             enhanced_strobe;/* 1 if HS400 Enhanced Strobe (HS400ES) active */
     uint8_t             use_adma2;      /* 1 if ADMA2 descriptor table ready & supported */
+    uint8_t             use_auto_cmd23; /* 1 if SDHCI v3.00+ hardware Auto-CMD23 enabled */
     uint8_t             high_capacity;  /* 1 if OCR bit 30 (sector addressing) */
     uint8_t             is_sd;          /* 1 if SD/SDHC/SDXC card, 0 if eMMC */
     uint8_t             card_ready;     /* 1 after successful init */
@@ -300,6 +357,7 @@ typedef struct sdhci_host {
     /* Async transfer state (used by sdhci_start_adma_sg / sdhci_handle_irq) */
     uint8_t             async_active;
     uint8_t             async_is_write;
+    uint8_t             async_used_acmd12;
     uint8_t             async_wait_ready;
     uint8_t             async_need_recovery;
     uint16_t            async_blocks;
