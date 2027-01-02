@@ -27,6 +27,7 @@ GROUP_MAP = {
 
 DEST_MAP = {
     "INF":         0,
+    "STAGE":       1,
     "SYS_DRIVERS": 2,
     "IOSUBSYS":    3,
     "SYSTEM":      4,
@@ -38,7 +39,7 @@ BOOT_KIND_MAP = {
     "usbsto_boot": 2,
 }
 
-STAGE_CLEAN_EXTS = {".inf", ".oem", ".sys", ".mpd", ".drv", ".vxd", ".pdr", ".dll", ".pci"}
+STAGE_CLEAN_EXTS = {".inf", ".oem", ".sys", ".mpd", ".drv", ".vxd", ".pdr", ".dll", ".pci", ".exe"}
 HWID_TOKEN_RE = re.compile(r"(?:(?:PCI|USB|ACPI|LPUSBSTOR)\\[A-Z0-9&_]+|\*PNP[0-9A-F]{4})", re.IGNORECASE)
 
 
@@ -172,7 +173,9 @@ def main() -> int:
 
     os_cfg = get_os_cfg(board, target_os)
     win98_exe = board["os"]["win98"]["exe_name"]
+    nt4_exe = board["os"]["nt4"]["exe_name"]
     win2k_exe = board["os"]["win2k"]["exe_name"]
+    winxp64_exe = board["os"]["winxp64"]["exe_name"]
 
     hdr_name = os.path.basename(out_h)
     guard = re.sub(r"[^A-Za-z0-9]", "_", hdr_name).upper()
@@ -184,7 +187,7 @@ def main() -> int:
         for existing in os.listdir(stage_dist):
             ext = os.path.splitext(existing)[1].lower()
             p = os.path.join(stage_dist, existing)
-            if ext in STAGE_CLEAN_EXTS and os.path.isfile(p):
+            if (ext in STAGE_CLEAN_EXTS or existing.lower() == "winsinfo.exe") and os.path.isfile(p):
                 os.remove(p)
 
     payload_rows = []
@@ -247,7 +250,9 @@ def main() -> int:
         f"#define BOARD_SOC            {c_str(board['soc'])}",
         f"#define BOARD_EXE_NAME       {c_str(os_cfg['exe_name'])}",
         f"#define BOARD_WIN98_EXE_NAME {c_str(win98_exe)}",
+        f"#define BOARD_NT4_EXE_NAME   {c_str(nt4_exe)}",
         f"#define BOARD_WIN2K_EXE_NAME {c_str(win2k_exe)}",
+        f"#define BOARD_WINXP64_EXE_NAME {c_str(winxp64_exe)}",
         f"#define BOARD_STAGE_DIR      {c_str(os_cfg['stage_dir'])}",
         f"#define BOARD_CLASS_NAME     {c_str(os_cfg['class_name'])}",
         f"#define BOARD_TITLE          {c_str(os_cfg['title'])}",
@@ -320,6 +325,7 @@ def main() -> int:
         "#define GRP_ALL       0x7Fu",
         "",
         "#define DEST_INF         0u",
+        "#define DEST_STAGE       1u",
         "#define DEST_SYS_DRIVERS 2u",
         "#define DEST_IOSUBSYS    3u",
         "#define DEST_SYSTEM      4u",

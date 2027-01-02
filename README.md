@@ -1,11 +1,11 @@
-# ReBIOS Retro Drivers (Windows NT 4.0, Windows 98 SE, Windows 2000 SP4, Windows XP x86 & XP x64)
+# ReBIOS Retro Drivers (Windows NT 4.0, Windows 98 / 98SE / Me, Windows 2000 SP4, Windows XP x86 & XP x64)
 
-Combined-source, per-board-target single-file retro driver packs for modern Intel SBCs running under **stock [ReBIOS](https://github.com/ReBIOS-Project/ReBIOS)**. Every shared driver, unified INF, and installer is maintained in one codebase and compiled once per OS, then packaged into separate self-contained board installers:
+Combined-source, per-board-target single-file retro driver packs for modern Intel SBCs running under **stock [ReBIOS](https://github.com/ReBIOS-Project/ReBIOS)**. Every shared driver, unified INF, and installer is maintained in one codebase, compiled once per OS, and packaged into **one universal multi-OS installer `.exe` per board** that automatically detects Windows 98 / 98SE / Me, Windows NT 4.0, Windows 2000 SP4 / XP (32-bit), or Windows XP x64 Edition (AMD64):
 
-| Board | SoC | Windows NT 4.0 (x86) | Windows 98 / 98SE | Windows 2000 SP4 & XP (32-bit) | Windows XP x64 (AMD64) |
-|---|---|---|---|---|---|
-| **Radxa X2L** | Intel Celeron J4125 (Gemini Lake) | `dist/x2l/nt4/x2lnt4.exe` | `dist/x2l/win98/x2l98.exe` | `dist/x2l/win2k/x2l2k.exe` | `dist/x2l/winxp64/x2lxp64.exe` |
-| **LattePanda Iota** | Intel N150 (Alder Lake-N) | `dist/lpiota/nt4/lpiotant4.exe` | `dist/lpiota/win98/lpiota98.exe` | `dist/lpiota/win2k/lpiota2k.exe` | `dist/lpiota/winxp64/lpiotaxp64.exe` |
+| Board | SoC | Universal Multi-OS Installer (Win98 / Me / NT4 / Win2k / XP x86 / XP x64) | Unpacked Driver Directories |
+|---|---|---|---|
+| **Radxa X2L** | Intel Celeron J4125 (Gemini Lake) | `dist/x2l/x2l.exe` | `dist/x2l/{nt4,win98,win2k,winxp64}/` |
+| **LattePanda Iota** | Intel N150 (Alder Lake-N) | `dist/lpiota/lpiota.exe` | `dist/lpiota/{nt4,win98,win2k,winxp64}/` |
 
 > **Real-hardware status (stock ReBIOS):**
 > - **Radxa X2L (UEFI HPET = Disabled):** Windows 98 SE, Windows 2000 SP4, and Windows XP x64 all verified working on real hardware — NVMe/AHCI/eMMC storage, Realtek GbE, display (WC MTRR + fast 2D WRAM blits + DirectDraw + Direct3D 7/8/9 HAL), HDMI + analog audio, and platform drivers with zero Device Manager conflicts.
@@ -13,9 +13,10 @@ Combined-source, per-board-target single-file retro driver packs for modern Inte
 
 ## Included Shared Drivers
 
-| Device | Hardware IDs (GLK / ADL-N) | Windows 98 SE | Win2k / XP x86 / XP x64 |
+| Device | Hardware IDs (GLK / ADL-N) | Windows 98 / 98SE / Me | Win2k / XP x86 / XP x64 |
 |---|---|---|---|
-| Intel Integrated Graphics (VBE/GOP) | `8086:3185` (GLK), `8086:46D4` (ADL-N) | `igfx98.drv` + `igfx98.vxd` + `vmhal9x.dll` (WC MTRR + DDraw 2D HAL + fast SW D3D 7/8/9 HAL) | `igfx2k.sys` + `igfx2kd.dll` (WC MTRR + DDraw 2D HAL + SW D3D 7/8/9 HAL) |
+| CPU SIMD Enabler & Context Guard (`WINSIMD`) | Intel x86 / x86-64 (`SSE..SSE4.2`, `AVX`/`AVX2`) | `winsimd.vxd` + `winsinfo.exe` (enables & guards `XMM`/`YMM` across threads) | `winsimdnt4.sys` (NT 4.0) / `winsimd2k.sys` (Win2k/XP/XP x64) + `winsinfo.exe` |
+| Intel Integrated Graphics (VBE/GOP) | `8086:3185` (GLK), `8086:46D4` (ADL-N) | `igfx98.drv` + `igfx98.vxd` + `vmhal9x.dll` + `igfxgl98.dll` (WC MTRR + DDraw 2D HAL + fast SW D3D 7/8/9 HAL + OpenGL ICD) | `igfx2k.sys` + `igfx2kd.dll` + `igfxgl2k.dll` (NT 4.0: `igfxnt4.sys` + `igfxnt4d.dll` + `igfxglnt4.dll`) |
 | NVMe SSD (X2L) | `8086:F1A5`, `PCI\CC_010802` | `nvme98.mpd` | `nvme2k.sys` (`Start=0` boot-capable, strictly ordered QD=1, 32-bit DMA) |
 | SATA AHCI (X2L) | `8086:31E3`, `PCI\CC_010601` | `ahci98.mpd` | `ahci2k.sys` (`Start=0` boot-capable) |
 | Intel SDHCI eMMC & SD Card | `8086:31CC`, `31CA` (GLK), `8086:54C4` (ADL-N) | `emmc98.mpd` | `emmc2k.sys` (`Start=0` boot-capable) |
@@ -42,16 +43,16 @@ In UEFI setup:
 
 Use an **MBR (`msdos`)** partition table with two primary partitions:
 - **Partition 1 (`0xEF`, 64 MiB FAT32):** EFI System Partition holding stock `rebios.efi` at `/EFI/BOOT/BOOTX64.EFI`.
-- **Partition 2 (`0x0C`, bootable, <= 128 GiB):** OS partition (FAT32 for Windows 98 SE; NTFS or FAT32 for Windows 2000 / XP / XP x64).
+- **Partition 2 (`0x0C`, bootable, <= 128 GiB):** OS partition (FAT32 for Windows 98 SE / Me; NTFS or FAT32 for Windows 2000 / XP / XP x64).
 
-## How to Install Windows 98 SE
+## How to Install Windows 98 SE / Windows Me
 
-1. Attach the prepared disk (NVMe, USB, or eMMC) to a VM and run Part 1 of [`win98-quickinstall`](https://github.com/oerg866/win98-quickinstall) onto Partition 2.
-2. Copy the board's installer (`dist/x2l/win98/x2l98.exe` or `dist/lpiota/win98/lpiota98.exe`) onto the disk. (The extracted directory `dist/<board>/win98/` or `/EXTRACT:<dir>` can also be used directly with `win98-quickinstall`'s `drivers/` folder.)
-3. Move the disk to the target board and boot under **stock ReBIOS** to complete Windows 98 SE setup.
-4. Once on the desktop, run `x2l98.exe` (or `lpiota98.exe`) and reboot (automatically applies `MaxPhysPage=20000` / `MaxFileCache=65536` to `SYSTEM.INI`). Leave **Enable xHCI full USB 3.x takeover** *unchecked* when booting from USB; check it when booting from internal NVMe/eMMC.
+1. Attach the prepared disk (NVMe, USB, or eMMC) to a VM and run Part 1 of [`win98-quickinstall`](https://github.com/oerg866/win98-quickinstall) (or copy Windows Me `\WIN9X` setup files) onto Partition 2.
+2. Copy the board's universal installer (`dist/x2l/x2l.exe` or `dist/lpiota/lpiota.exe`) onto the disk. (The extracted directory `dist/<board>/win98/` or `/EXTRACT:<dir>` can also be used directly with `win98-quickinstall`'s `drivers/` folder.)
+3. Move the disk to the target board and boot under **stock ReBIOS** to complete Windows 98 SE / Windows Me setup. *(On Radxa X2L, keep HPET disabled in UEFI when running Windows Me in ACPI mode as well.)*
+4. Once on the desktop, run `x2l.exe` (or `lpiota.exe`) and reboot (automatically applies `MaxPhysPage=20000` / `MaxFileCache=65536` to `SYSTEM.INI` and 64 KB VFAT `ReadAheadThreshold`). Leave **Enable xHCI full USB 3.x takeover** *unchecked* when booting from USB; check it when booting from internal NVMe/eMMC.
 
-- **CLI flags:** `/S` (`/SILENT`), `/NOREBOOT`, `/NOIGFX`, `/XHCITAKEOVER`, `/NORAMLIMIT`, `/REINSTALL`, `/EXTRACT:<dir>`, `/?` (`/H`).
+- **CLI flags (case-insensitive):** `/S` (`/SILENT`), `/NOREBOOT`, `/NOIGFX`, `/XHCITAKEOVER`, `/NORAMLIMIT`, `/REINSTALL`, `/TRIM[:<ALL|Drive:|MiB>]` (zero-write FAT16/FAT32 NVMe SSD TRIM), `/EXTRACT:<dir>`, `/?` (`/H`).
 - **Entering MS-DOS mode when booting from NVMe (Radxa X2L):** Once `nvme98.mpd` initializes the NVMe controller, it replaces SeaBIOS's real-mode NVMe queues, so a warm **Start → Shut Down → Restart in MS-DOS mode** (which exits protected mode without rebooting through BIOS) will hang or fail to read `COMMAND.COM`. To enter real-mode MS-DOS cleanly:
   - Hold `Ctrl` (or press `F8`) at boot and select **Command prompt only** (or set `BootGUI=0` in `C:\MSDOS.SYS` and launch Windows manually with `win`), **or**
   - Edit `C:\WINDOWS\Exit to Dos.pif` (or any DOS `.pif` shortcut) → **Properties → Program → Advanced → MS-DOS mode → Specify a new MS-DOS configuration** so Windows 98 performs a full reboot through SeaBIOS when switching to/from MS-DOS mode.
@@ -60,15 +61,15 @@ Use an **MBR (`msdos`)** partition table with two primary partitions:
 ## How to Install Windows 2000 SP4 / Windows XP (32-bit) / XP x64
 
 1. Attach the prepared disk to a VM (QEMU/KVM or VirtualBox) and complete **both Part 1 (text mode) and Part 2 (GUI mode)** of Windows 2000 SP4, Windows XP (32-bit), or Windows XP x64 Setup inside the VM.
-2. Inside the VM desktop, copy your board's installer (`x2l2k.exe` / `x2lxp64.exe` for Radxa X2L, or `lpiota2k.exe` / `lpiotaxp64.exe` for LattePanda Iota) onto the disk and run boot-only prep:
+2. Inside the VM desktop, copy your board's universal installer (`x2l.exe` for Radxa X2L, or `lpiota.exe` for LattePanda Iota) onto the disk and run boot-only prep:
    ```cmd
-   x2l2k.exe /PREPAREBOOT
+   x2l.exe /PREPAREBOOT
    ```
    *(or check **Prepare boot-only storage drivers ... (run inside VM)** and click **Prepare Boot** in the GUI)*. `/PREPAREBOOT` stages **only** that board's boot-storage drivers & INFs (`nvme2k`, `ahci2k`, `emmc2k`, `xhci2k`, `usbsto2k` on X2L; `emmc2k`, `xhci2k`, `usbsto2k` on Iota) as `Start=0` + `CriticalDeviceDatabase` + `SafeBoot`, without registering non-boot INFs or modifying VM devices.
 3. Shut down the VM, move the disk to the target board, and boot under **stock ReBIOS**.
 4. On first boot on real hardware, close/cancel any **Found New Hardware** wizards and run the installer normally (without `/PREPAREBOOT`) to register and install all remaining drivers, then reboot.
 
-- **CLI flags:** `/S` (`/SILENT`), `/NOREBOOT`, `/NOIGFX`, `/XHCITAKEOVER`, `/PREPAREBOOT` (boot-storage only, for VM→HW prep), `/EXTRACT:<dir>`, `/?` (`/H`).
+- **CLI flags (case-insensitive):** `/S` (`/SILENT`), `/NOREBOOT`, `/NOIGFX`, `/XHCITAKEOVER`, `/PREPAREBOOT` (boot-storage only, for VM→HW prep), `/TRIM[:<ALL|Drive:|MiB>]` (zero-write NTFS/FAT32/FAT16 NVMe SSD TRIM), `/EXTRACT:<dir>`, `/?` (`/H`).
 
 ## How to Install Windows NT 4.0 (SP6a)
 
@@ -78,16 +79,16 @@ cpuid_limit = true
 ```
 
 1. Install **Windows NT 4.0** (apply SP6a for >4 GiB / >7.8 GiB partition support) inside a VM of your choice onto a prepared MBR disk.
-2. Inside the VM, run boot-only prep:
+2. Inside the VM, run boot-only prep using the board's universal installer:
    ```cmd
-   x2lnt4.exe /PREPAREBOOT
+   x2l.exe /PREPAREBOOT
    ```
-   *(or `lpiotant4.exe /PREPAREBOOT` for LattePanda Iota)*. This installs the board's boot-start (`Start=0`, `SCSI miniport`) storage drivers (`nvment4.sys`, `ahcint4.sys`, `emmcnt4.sys` on X2L; `emmcnt4.sys` on Iota) without touching VM video or network drivers.
+   *(or `lpiota.exe /PREPAREBOOT` for LattePanda Iota)*. This installs the board's boot-start (`Start=0`, `SCSI miniport`) storage drivers (`nvment4.sys`, `ahcint4.sys`, `emmcnt4.sys` on X2L; `emmcnt4.sys` on Iota) without touching VM video or network drivers.
 3. Shut down the VM, move/clone the disk to the target board, and boot under **stock ReBIOS** (`cpuid_limit = true`).
-4. On the NT 4.0 desktop, run `x2lnt4.exe` (or `lpiotant4.exe`) normally to install the ReBIOS VBE/GOP + WC MTRR display miniport (`igfxnt4.sys` paired with NT 4.0's in-box `framebuf.dll`), the Intel HD Audio driver (see below), and stage the Realtek RTL8111/8168h NDIS 4.0 network driver (`r8168nt4.sys` + `oemsetup.inf`) into `%SystemRoot%\X2LNT4` (or `LPIOTANT4`).
+4. On the NT 4.0 desktop, run `x2l.exe` (or `lpiota.exe`) normally to install the ReBIOS VBE/GOP + WC MTRR + 2D shadow + OpenGL ICD display stack (`igfxnt4.sys` + `igfxnt4d.dll` + `igfxglnt4.dll`), the CPU SIMD guard (`winsimdnt4.sys`), the Intel HD Audio driver (see below), and stage the Realtek RTL8111/8168h NDIS 4.0 network driver (`r8168nt4.sys` + `oemsetup.inf`) into `%SystemRoot%\X2LNT4` (or `LPIOTANT4`).
 5. Click **Open Network CPL** → **Adapters** → **Add** → **Have Disk** → point to `%SystemRoot%\X2LNT4` (or `LPIOTANT4`) to bind TCP/IP to Realtek GbE, then reboot.
 
-- **CLI flags:** `/PREPAREBOOT`, `/SILENT`, `/UNPACK [dir]` (also includes `TXTSETUP.OEM` for F6 setup), `/HELP` (`/?`).
+- **CLI flags (case-insensitive):** `/PREPAREBOOT`, `/SILENT`, `/TRIM[:<ALL|Drive:|MiB>]` (zero-write NTFS/FAT32/FAT16 NVMe SSD TRIM), `/UNPACK [dir]` (also includes `TXTSETUP.OEM` for F6 setup), `/HELP` (`/?`).
 
 ### NT 4.0 Audio (`hdant4.sys` + `hdant4.dll`)
 
@@ -105,7 +106,7 @@ NT 4.0 has no WDM/PortCls, so audio is the classic two-piece multimedia driver: 
 ## Building from Source
 
 ```bash
-make -j4 all       # Build shared drivers once, then package & verify all 8 installers (x2l + lpiota)
+make -j4 all       # Build shared drivers once, then package & verify dist/x2l/x2l.exe + dist/lpiota/lpiota.exe
 make x2l           # Build & verify Radxa X2L packs only (dist/x2l/*)
 make lpiota        # Build & verify LattePanda Iota packs only (dist/lpiota/*)
 make nt4           # Build & verify Windows NT 4.0 packs for both boards
@@ -118,3 +119,12 @@ make analyze       # Run clang-tidy + Clang Static Analyzer across all C sources
 Per-board, per-OS targets are also available: `make x2l-nt4`, `make x2l-win98`, `make x2l-win2k`, `make x2l-winxp64`, `make lpiota-nt4`, `make lpiota-win98`, `make lpiota-win2k`, `make lpiota-winxp64`.
 
 Requires `i686-w64-mingw32-gcc`, `x86_64-w64-mingw32-gcc`, Open Watcom v2 (`/opt/watcom`), `qemu-system-i386`, and Python 3. Adding a new Intel ReBIOS board only requires a manifest under `boards/<board>.json` and adding its HWIDs to the shared INFs. See [DEVELOPMENT.md](DEVELOPMENT.md) for technical architecture and verification notes.
+
+## License & Acknowledgments
+
+This repository distributes standalone driver binaries, utilities, and installers under their respective open-source licenses (see [LICENSE](LICENSE), [drivers/display_igfx/LICENSE](drivers/display_igfx/LICENSE), and [drivers/cpu_simd/LICENSE](drivers/cpu_simd/LICENSE)):
+
+- **CPU SIMD Enabler & Context Guard (`drivers/cpu_simd/`, `GPL-3.0`):** Adapted from **[`ages2001/WINSIMD`](https://github.com/ages2001/WINSIMD)** by **`ages2001`**, whose architectural lazy `#NM` (`CR0.TS`) + SMP Local APIC NMI context-guard design unlocks thread-safe `SSE..SSE4.2` and `AVX`/`AVX2` across Windows 9x, Windows NT 4.0, Windows 2000, and Windows XP. Built as strictly isolated standalone binaries under `GPL-3.0`.
+- **Hardware Cores & Kernel Miniports (`common/hwcore/`, `drivers/*`, `GPL-2.0-only`):** Derived from and thanking the **Linux Kernel Contributors** (`r8169`, `hda`, `sdhci`, `xhci`, `usb-storage`, `i2c-designware`, `i2c-i801`, `pxa2xx-spi`, `intel-spi`, `mei`).
+- **Windows 98 VBE/DIBENG Display Driver (`drivers/display_igfx/`, `MIT` / `BSD-3-Clause`):** Derived from **[`VMDisp9x`](https://github.com/JHRobotics/vmdisp9x)** — special thanks to **Jaroslav Hensl (`JHRobotics`)**, **Michal Necasek (`OS/2 Museum`)**, **Philip Kelley**, and **Andy Ritger**.
+- **Legacy BIOS/CSM Firmware:** Designed for and tested with **[ReBIOS](https://github.com/ReBIOS-Project/ReBIOS)** on UEFI Class 3 Intel SBCs.

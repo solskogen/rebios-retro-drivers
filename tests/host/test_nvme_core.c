@@ -56,6 +56,13 @@ typedef struct mock_nvme_ctrl {
     int      num_queues_seen;
     uint32_t sq1_qprio;
     uint32_t flush_count;
+    uint32_t dsm_count;
+    uint64_t last_dsm_slba;
+    uint32_t last_dsm_nlb;
+    uint32_t last_dsm_nr;
+    uint32_t dsm_total_ranges;
+    uint32_t delete_sq_count;
+    uint32_t delete_cq_count;
     uint32_t shutdown_count;
 } mock_nvme_ctrl_t;
 
@@ -254,7 +261,9 @@ static void mock_process_admin_sq(mock_nvme_ctrl_t *m, uint16_t new_tail) {
                 memcpy(buf + 24u, "ReBIOS Mock NVMe SSD                    ", 40u);
                 memcpy(buf + 64u, "FW1.4   ", 8u);
                 buf[77] = m->id_mdts;
+                wr_le32(buf + 272u, 16384u); /* hmpre = 64 MiB (16384 x 4K) */
                 wr_le32(buf + 516u, m->id_nn);
+                buf[520] = 0x04u; /* ONCS bit 2: DSM (Deallocate/TRIM) supported */
                 buf[525] = m->id_vwc;
             } else if (cns == 0u) {
                 if (sqe.nsid == 1u) {
@@ -281,6 +290,21 @@ static void mock_process_admin_sq(mock_nvme_ctrl_t *m, uint16_t new_tail) {
             }
             break;
         }
+        case NVME_ADMIN_GET_LOG_PAGE: {
+            uint8_t *buf = mock_phys_ptr(sqe.prp1, 512u);
+            uint32_t lid = sqe.cdw10 & 0xFFu;
+            if (!buf || lid != NVME_LOG_SMART || sqe.nsid != 0xFFFFFFFFu) {
+                sc = 1u;
+                break;
+            }
+            memset(buf, 0, 512u);
+            buf[0] = 0x04u;          /* critical_warning */
+            wr_le16(buf + 1u, 318u); /* 45 C */
+            buf[3] = 100u;           /* avail_spare */
+            buf[5] = 42u;            /* percent_used */
+            wr_le64(buf + 48u, 2097152ULL); /* ~1000 GiB */
+            break;
+        }
         case NVME_ADMIN_SET_FEATURES: {
             uint32_t fid = sqe.cdw10 & 0xFFu;
             if (fid == NVME_FEAT_VOLATILE_WC) {
@@ -291,6 +315,22 @@ static void mock_process_admin_sq(mock_nvme_ctrl_t *m, uint16_t new_tail) {
             }
             break;
         }
+        case NVME_ADMIN_DELETE_SQ:
+            if ((sqe.cdw10 & 0xFFFFu) == 1u) {
+                m->iosq_pa = 0u;
+                m->delete_sq_count++;
+            } else {
+                sc = 1u;
+            }
+            break;
+        case NVME_ADMIN_DELETE_CQ:
+            if ((sqe.cdw10 & 0xFFFFu) == 1u && m->iosq_pa == 0u) {
+                m->iocq_pa = 0u;
+                m->delete_cq_count++;
+            } else {
+                sc = 1u;
+            }
+            break;
         case NVME_ADMIN_CREATE_CQ:
             m->iocq_pa = sqe.prp1;
             m->io_q_depth = (uint16_t)(((sqe.cdw10 >> 16) & 0xFFFFu) + 1u);
@@ -324,6 +364,19 @@ static void mock_process_io_sq(mock_nvme_ctrl_t *m, uint16_t new_tail) {
 
         if (sqe.opcode == NVME_CMD_FLUSH) {
             m->flush_count++;
+        } else if (sqe.opcode == NVME_CMD_DSM) {
+            uint32_t nr = (sqe.cdw10 & 0xFFu) + 1u;
+            uint8_t *rng = mock_phys_ptr(sqe.prp1, (size_t)nr * 16u);
+            if (!rng || (sqe.cdw11 & NVME_DSMGMT_AD) == 0u || (sqe.cdw10 >> 8) != 0u) {
+                sc = 2u;
+            } else {
+                const uint8_t *last_r = rng + (size_t)(nr - 1u) * 16u;
+                m->dsm_count++;
+                m->last_dsm_nr = nr;
+                m->dsm_total_ranges += nr;
+                m->last_dsm_nlb = rd_le32(last_r + 4u);
+                m->last_dsm_slba = rd_le64(last_r + 8u);
+            }
         } else if (sqe.opcode == NVME_CMD_READ || sqe.opcode == NVME_CMD_WRITE) {
             uint64_t lba = (uint64_t)sqe.cdw10 | ((uint64_t)sqe.cdw11 << 32);
             uint32_t blks = (sqe.cdw12 & 0xFFFFu) + 1u;
@@ -572,9 +625,11 @@ int main(void) {
         rc = nvme_flush_sync(&dev);
         CHECK(rc == NVME_OK && g_ctrl.flush_count == 2u, "nvme_flush_sync failed");
 
-        /* 7. Shutdown (sets CC.SHN_NORMAL) followed by in-place nvme_init() re-init */
+        /* 7. Shutdown (deletes I/O SQ1/CQ1, then sets CC.SHN_NORMAL) followed by in-place nvme_init() re-init */
         nvme_shutdown(&dev);
-        CHECK(dev.ready == 0u && g_ctrl.shutdown_count == 1u, "shutdown did not complete");
+        CHECK(dev.ready == 0u && g_ctrl.shutdown_count == 1u &&
+              g_ctrl.delete_sq_count == 1u && g_ctrl.delete_cq_count == 1u,
+              "shutdown did not delete I/O queues and complete");
         rc = nvme_init(&dev, 1);
         CHECK(rc == NVME_OK && !g_ctrl.shn_hazard_seen,
               "post-shutdown nvme_init failed or triggered CC.SHN hazard");
@@ -582,6 +637,61 @@ int main(void) {
         rc = nvme_rw_sync(&dev, 0, 1200u, 1024u, rx);
         CHECK(rc == NVME_OK && memcmp(tx + 512u, rx, 524288u) == 0,
               "post-shutdown re-init read-back mismatch");
+
+        /* 8. SMART log 0x02, DSM Deallocate (TRIM), and slot >= 16 second PRP page */
+        {
+            nvme_smart_info_t smart;
+            uint16_t doneSlot = 0xFFFFu;
+            int slotSt = -1;
+            nvme_sg_entry_t sge;
+
+            CHECK(dev.dsm_supported == 1u && dev.hmpre == 16384u,
+                  "expected dsm_supported=1 and hmpre=16384");
+            rc = nvme_get_smart_info(&dev, &smart);
+            CHECK(rc == NVME_OK && smart.valid == 1u && smart.critical_warning == 0x04u &&
+                  smart.temp_kelvin == 318u && smart.avail_spare == 100u &&
+                  smart.percent_used == 42u && smart.data_written_gib == 1000u,
+                  "nvme_get_smart_info mismatch");
+
+            rc = nvme_deallocate_sync(&dev, 2048u, 512u);
+            CHECK(rc == NVME_OK && g_ctrl.dsm_count == 1u &&
+                  g_ctrl.last_dsm_nr == 1u && g_ctrl.dsm_total_ranges == 1u &&
+                  g_ctrl.last_dsm_slba == 2048u && g_ctrl.last_dsm_nlb == 512u,
+                  "nvme_deallocate_sync mismatch");
+
+            {
+                nvme_dsm_range_t batch[NVME_DSM_MAX_RANGES];
+                uint32_t r;
+                for (r = 0u; r < NVME_DSM_MAX_RANGES; r++) {
+                    batch[r].cattr = 0u;
+                    batch[r].nlb   = 4u;
+                    batch[r].slba  = 64ULL + (uint64_t)r * 8ULL;
+                }
+                rc = nvme_deallocate_ranges_sync(&dev, batch, NVME_DSM_MAX_RANGES);
+                CHECK(rc == NVME_OK && g_ctrl.dsm_count == 2u &&
+                      g_ctrl.last_dsm_nr == NVME_DSM_MAX_RANGES &&
+                      g_ctrl.dsm_total_ranges == (1u + NVME_DSM_MAX_RANGES) &&
+                      g_ctrl.last_dsm_slba == (64ULL + 255ULL * 8ULL) &&
+                      g_ctrl.last_dsm_nlb == 4u,
+                      "nvme_deallocate_ranges_sync 256-range batch mismatch");
+
+                /* Out-of-bounds range must be rejected before issuing SQE */
+                batch[0].slba = dev.total_blocks;
+                batch[0].nlb  = 8u;
+                rc = nvme_deallocate_ranges_sync(&dev, batch, 1u);
+                CHECK(rc == NVME_ERR_PARAM && g_ctrl.dsm_count == 2u,
+                      "nvme_deallocate_ranges_sync failed to reject out-of-bounds range");
+            }
+
+            sge.phys_addr = pa_rx;
+            sge.len = 4096u;
+            rc = nvme_submit_io_slot_ex(&dev, 24u, 0, 64u, 8u, &sge, 1u, 1);
+            CHECK(rc == NVME_OK, "slot 24 submit via second PRP page failed");
+            CHECK(nvme_poll_cqe(&dev, &doneSlot, &slotSt) == 1 &&
+                  doneSlot == 24u && slotSt == NVME_OK,
+                  "slot 24 CQE completion mismatch");
+            nvme_commit_cq(&dev);
+        }
     }
     nvme_shutdown(&dev);
 

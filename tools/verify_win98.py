@@ -174,23 +174,32 @@ WIN98_USER_WHITELIST = {
         "FindClose",
         "FindFirstFileA",
         "FindNextFileA",
+        "FlushFileBuffers",
+        "FreeLibrary",
         "GetCommandLineA",
+        "GetCurrentProcess",
         "GetCurrentProcessId",
         "GetCurrentThreadId",
+        "GetExitCodeProcess",
         "GetFileSize",
         "GetLastError",
+        "GetModuleFileNameA",
         "GetModuleHandleA",
         "GetPrivateProfileStringA",
+        "GetProcAddress",
         "GetProcessHeap",
         "GetShortPathNameA",
         "GetSystemInfo",
+        "GetTempPathA",
         "GetTickCount",
+        "GetVersion",
         "GetWindowsDirectoryA",
         "HeapAlloc",
         "HeapFree",
         "HeapReAlloc",
         "InitializeCriticalSection",
         "LeaveCriticalSection",
+        "LoadLibraryA",
         "MoveFileA",
         "QueryPerformanceCounter",
         "QueryPerformanceFrequency",
@@ -206,6 +215,8 @@ WIN98_USER_WHITELIST = {
         "TlsFree",
         "TlsGetValue",
         "TlsSetValue",
+        "VirtualAlloc",
+        "VirtualFree",
         "WaitForSingleObject",
         "WriteFile",
         "WritePrivateProfileStringA",
@@ -213,30 +224,37 @@ WIN98_USER_WHITELIST = {
         "lstrcmpiA",
     },
     "user32.dll": {
+        "BeginPaint",
         "ClientToScreen",
         "CreateWindowExA",
         "DefWindowProcA",
         "DestroyWindow",
         "DispatchMessageA",
         "EnableWindow",
+        "EndPaint",
         "ExitWindowsEx",
+        "FillRect",
         "GetClientRect",
         "GetDlgItem",
         "GetMessageA",
         "GetSysColor",
         "GetSysColorBrush",
         "GetSystemMetrics",
+        "InvalidateRect",
         "IsDialogMessageA",
         "IsIconic",
         "IsWindowVisible",
+        "KillTimer",
         "LoadCursorA",
         "LoadIconA",
         "MessageBoxA",
         "PeekMessageA",
+        "PostMessageA",
         "PostQuitMessage",
         "RegisterClassA",
         "SendMessageA",
         "SetFocus",
+        "SetTimer",
         "SetWindowTextA",
         "ShowWindow",
         "TranslateMessage",
@@ -247,8 +265,11 @@ WIN98_USER_WHITELIST = {
         "BitBlt",
         "CreateCompatibleDC",
         "CreateDIBSection",
+        "CreateFontA",
+        "CreateSolidBrush",
         "DeleteDC",
         "DeleteObject",
+        "Ellipse",
         "ExtEscape",
         "GetClipBox",
         "GetDCOrgEx",
@@ -258,12 +279,15 @@ WIN98_USER_WHITELIST = {
         "SetBkColor",
         "SetBkMode",
         "SetDIBitsToDevice",
+        "SetTextColor",
+        "TextOutA",
     },
     "advapi32.dll": {
         "RegCloseKey",
         "RegCreateKeyExA",
         "RegDeleteValueA",
         "RegEnumKeyExA",
+        "RegFlushKey",
         "RegOpenKeyExA",
         "RegQueryValueExA",
         "RegSetValueExA",
@@ -718,6 +742,7 @@ def verify_ne(path):
 EXPECTED_LE_DDB_NAMES = {
     "igfx98.vxd": b"IGFX98  ",
     "usbmsc98.pdr": b"USBMSC98",
+    "winsimd.vxd": b"WINSIMD ",
 }
 
 
@@ -741,6 +766,8 @@ def verify_le(path):
     fpag_off = struct.unpack_from("<I", data, le_off + 0x68)[0]
     imp_cnt = struct.unpack_from("<I", data, le_off + 0x74)[0]
     dp_off = struct.unpack_from("<I", data, le_off + 0x80)[0]
+    npreload = struct.unpack_from("<I", data, le_off + 0x84)[0]
+    num_pages = struct.unpack_from("<I", data, le_off + 0x14)[0]
 
     if os_type != 4:
         errors.append(f"LE OS type {os_type} != Windows 386 (4)")
@@ -752,6 +779,14 @@ def verify_le(path):
         errors.append("LE module has no objects")
     if page_sz == 0:
         errors.append("LE page size is 0")
+    if os.path.basename(path).lower() == "winsimd.vxd":
+        # Static boot VxDs loaded by VMM32's real-mode loader must have 1 preloaded LCOD object
+        if obj_cnt != 1:
+            errors.append(f"Static VxD must have exactly 1 LCOD object (got {obj_cnt})")
+        if npreload != num_pages or npreload == 0:
+            errors.append(f"Static VxD npreload ({npreload}) != num_pages ({num_pages})")
+        if (dp_off % 0x200) != 0:
+            errors.append(f"Static VxD data_pages_off 0x{dp_off:x} is not 0x200-aligned")
 
     # Object Table checks
     objs = []
@@ -895,7 +930,7 @@ INBOX_COVERED_HWIDS = [
 
 INBOX_DRIVER_FILES = {"serial.vxd"}
 
-HWID_RE = re.compile(r"\b(?:PCI|USB|ACPI)\\[A-Z0-9&_]+", re.IGNORECASE)
+HWID_RE = re.compile(r"\b(?:PCI|USB|ACPI|LPUSBSTOR)\\[A-Z0-9&_]+", re.IGNORECASE)
 DOS_83_PART_RE = re.compile(r"^[A-Za-z0-9_$~-]+$")
 
 
@@ -1023,14 +1058,44 @@ def verify_infs(dist_dir, required_hwids=None):
 def main():
     args = sys.argv[1:]
     board_path = None
-    if len(args) >= 2 and args[0] == "--board":
-        board_path = args[1]
-        args = args[2:]
-    if len(args) != 1:
-        print("Usage: verify_win98.py [--board <boards/x.json>] <dist_dir>", file=sys.stderr)
+    installer_override = None
+    exe_only = False
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--board" and i + 1 < len(args):
+            board_path = args[i + 1]
+            i += 2
+        elif args[i] == "--installer" and i + 1 < len(args):
+            installer_override = args[i + 1]
+            i += 2
+        elif args[i] == "--exe-only":
+            exe_only = True
+            i += 1
+        else:
+            pos.append(args[i])
+            i += 1
+
+    if len(pos) != 1:
+        print(
+            "Usage: verify_win98.py [--board <boards/x.json>] [--installer <inst.exe>] [--exe-only] <path>",
+            file=sys.stderr,
+        )
         return 1
 
-    dist_dir = args[0]
+    if exe_only:
+        exe_target = pos[0]
+        errs = []
+        if not is_valid_dos_83(exe_target):
+            errs.append(f"{os.path.basename(exe_target)}: Binary filename violates strict DOS 8.3")
+        errs.extend(verify_exe(exe_target))
+        if errs:
+            for e in errs:
+                print(f"  [FAIL] {e}", file=sys.stderr)
+            return 1
+        return 0
+
+    dist_dir = pos[0]
     required_hwids = REQUIRED_HWIDS
     expected_exe = None
     board_label = ""
@@ -1095,7 +1160,13 @@ def main():
         for e in errs:
             all_errors.append(f"{os.path.basename(path)}: {e}")
 
-    if expected_exe and not os.path.isfile(os.path.join(dist_dir, expected_exe)):
+    if installer_override:
+        if not os.path.isfile(installer_override):
+            all_errors.append(f"Missing installer: {installer_override}")
+        else:
+            for e in verify_exe(installer_override):
+                all_errors.append(f"{os.path.basename(installer_override)}: {e}")
+    elif expected_exe and not os.path.isfile(os.path.join(dist_dir, expected_exe)):
         all_errors.append(f"Missing expected installer: {os.path.join(dist_dir, expected_exe)}")
 
     all_errors.extend(verify_infs(dist_dir, required_hwids))

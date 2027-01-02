@@ -2,19 +2,20 @@
   "id": "lpiota",
   "name": "LattePanda Iota",
   "soc": "Intel N150 (Alder Lake-N)",
+  "exe_name": "lpiota.exe",
   "os": {
     "win98": {
-      "exe_name": "lpiota98.exe",
+      "exe_name": "lpiota.exe",
       "stage_dir": "LPIOTA98",
       "class_name": "LattePandaIotaWin98Setup",
-      "title": "LattePanda Iota Windows 98 / 98SE Driver Pack Installer",
-      "short_name": "LattePanda Iota Win98 Installer",
-      "banner": "=== LattePanda Iota Win98 / 98SE Driver Pack Installer ===",
-      "intro": "Installs all Windows 98 / 98SE drivers for LattePanda Iota (Intel N150) to %WINDIR%\\LPIOTA98 and configures Windows 98 Plug && Play.",
+      "title": "LattePanda Iota Windows 98 / 98SE / Me Driver Pack Installer",
+      "short_name": "LattePanda Iota Win98/Me Installer",
+      "banner": "=== LattePanda Iota Win98 / 98SE / Me Driver Pack Installer ===",
+      "intro": "Installs all Windows 98 / 98SE / Me drivers for LattePanda Iota (Intel N150) to %WINDIR%\\LPIOTA98 and configures Plug && Play.",
       "xhci_label": "Enable xHCI full USB 3.2 takeover (internal eMMC boot only, NOT USB)",
       "xhci_help": "Enable xHCI full USB 3.2 takeover (internal eMMC boot only)",
       "group_labels": [
-        "Chipset / PCIe bridges / 16550 UART / ACPI stubs (3 INFs)",
+        "Chipset / CPU SIMD (winsimd, SSE..AVX2) / PCIe bridges / UART / ACPI stubs",
         "Intel eMMC SDHCI controller (emmc98.mpd)",
         "Intel xHCI USB 3.2 + USB Mass Storage (xhci98 / usbsto98 / usbmsc98)",
         "Intel HD Audio + Realtek ALC269VC + HDMI (hda98.sys)",
@@ -28,6 +29,8 @@
       ],
       "payload": [
         ["rebios_chipset.inf",    "CHIPSET",  "INF"],
+        ["winsimd.vxd",           "CHIPSET",  "SYSTEM"],
+        ["winsinfo.exe",          "CHIPSET",  "STAGE"],
         ["rebios_ports.inf",      "CHIPSET",  "INF"],
         ["rebios_acpi.inf",       "CHIPSET",  "INF"],
         ["emmc98.inf",            "EMMC",     "INF"],
@@ -97,7 +100,7 @@
       ]
     },
     "win2k": {
-      "exe_name": "lpiota2k.exe",
+      "exe_name": "lpiota.exe",
       "stage_dir": "LPIOTA2K",
       "class_name": "LPIOTA2K_INSTALLER",
       "title": "LattePanda Iota - Windows 2000 SP4 / XP (32-bit) Driver Installer",
@@ -109,7 +112,7 @@
       "prep_status": "Boot-only prep mode (eMMC/USB). Click Prepare Boot.",
       "prep_help": "Stage boot-only eMMC/USB Start=0 drivers & CDDB (for VM->HW)",
       "group_labels": [
-        "Chipset / PCIe bridges / ACPI stubs (2 INFs)",
+        "Chipset / CPU SIMD (winsimd2k, AVX2 + winsinfo) / PCIe bridges / ACPI stubs",
         "Intel eMMC SDHCI controller (emmc2k.sys)",
         "Intel xHCI USB 3.2 (xhci2k.sys + usbsto2k.sys boot BOT)",
         "Intel HD Audio + Realtek ALC269VC + HDMI (hda2k.sys)",
@@ -120,6 +123,8 @@
       "payload": [
         ["rebios_chipset2k.inf",    "CHIPSET",  "INF",         false],
         ["rebios_acpi2k.inf",       "CHIPSET",  "INF",         false],
+        ["winsimd2k.sys",           "CHIPSET",  "SYS_DRIVERS", false],
+        ["winsinfo.exe",            "CHIPSET",  "STAGE",       false],
         ["emmc2k.inf",              "EMMC",     "INF",         true],
         ["emmc2k.sys",              "EMMC",     "SYS_DRIVERS", true],
         ["xhci2k.inf",              "USB",      "INF",         true],
@@ -183,7 +188,7 @@
       ]
     },
     "winxp64": {
-      "exe_name": "lpiotaxp64.exe",
+      "exe_name": "lpiota.exe",
       "stage_dir": "LPIOTAXP64",
       "class_name": "LPIOTAXP64_INSTALLER",
       "title": "LattePanda Iota - Windows XP x64 (64-bit) Driver Installer",
@@ -191,7 +196,7 @@
       "banner": "=== LattePanda Iota Windows XP x64 (64-bit) Driver Installer ==="
     },
     "nt4": {
-      "exe_name": "lpiotant4.exe",
+      "exe_name": "lpiota.exe",
       "stage_dir": "LPIOTANT4",
       "class_name": "LPIOTANT4_INSTALLER",
       "title": "LattePanda Iota - Windows NT 4.0 (x86) Driver Installer",
@@ -203,7 +208,7 @@
       "prep_status": "Boot-only prep mode (eMMC Start=0). Click Prepare Boot.",
       "prep_help": "Install boot-only eMMC Start=0 SCSI miniport (for VM->HW)",
       "group_labels": [
-        "",
+        "CPU SIMD: SSE..SSE4.2 + AVX2 Enabler & Context Guard (winsimdnt4.sys + winsinfo.exe)",
         "Boot Storage: Intel SDHCI eMMC controller (emmcnt4.sys)",
         "",
         "Audio: Intel HD Audio + Realtek ALC269VC + HDMI (hdant4.sys + hdant4.dll)",
@@ -212,6 +217,8 @@
         ""
       ],
       "payload": [
+        ["winsimdnt4.sys","CHIPSET", "SYS_DRIVERS", false],
+        ["winsinfo.exe",  "CHIPSET", "STAGE",       false],
         ["emmcnt4.sys",  "EMMC",    "SYS_DRIVERS", true],
         ["hdant4.sys",   "AUDIO",   "SYS_DRIVERS", false],
         ["hdant4.dll",   "AUDIO",   "SYSTEM",      false],

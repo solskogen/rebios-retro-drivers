@@ -26,6 +26,8 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include "payload_data.h"
+#include "cli_parse.h"
+#include "nt_trim.h"
 
 void *memcpy(void *dst, const void *src, size_t n);
 void *memset(void *dst, int c, size_t n);
@@ -88,15 +90,18 @@ static void s_u32(char *dst, size_t cap, DWORD v) {
 #define IDC_CHK_NET      103
 #define IDC_CHK_PREP     104
 #define IDC_CHK_AUDIO    105
+#define IDC_CHK_SIMD     106
 #define IDC_BTN_INSTALL  201
 #define IDC_BTN_NCPA     202
 #define IDC_BTN_CLOSE    203
+#define IDC_BTN_TRIM     204
 #define IDC_EDIT_LOG     301
 #define IDC_STATIC_STAT  302
 
 static HWND    g_hWnd = NULL;
 static HWND    g_hLog = NULL;
 static HWND    g_hStat = NULL;
+static HWND    g_hChkSimd = NULL;
 static HWND    g_hChkStorage = NULL;
 static HWND    g_hChkAudio = NULL;
 static HWND    g_hChkDisplay = NULL;
@@ -104,12 +109,17 @@ static HWND    g_hChkNet = NULL;
 static HWND    g_hChkPrep = NULL;
 static HWND    g_hBtnInstall = NULL;
 static HWND    g_hBtnNcpa = NULL;
+static HWND    g_hBtnTrim = NULL;
 static HWND    g_hBtnClose = NULL;
 
-static BOOL    g_Silent = FALSE;
-static BOOL    g_PrepareBoot = FALSE;
-static BOOL    g_UnpackOnly = FALSE;
-static BOOL    g_Done = FALSE;
+static BOOL     g_Silent = FALSE;
+static BOOL     g_PrepareBoot = FALSE;
+static BOOL     g_NoIgfx = FALSE;
+static BOOL     g_UnpackOnly = FALSE;
+static BOOL     g_RunTrim = FALSE;
+static char     g_TrimDrive = '\0';
+static uint32_t g_TrimMib = 0u;
+static BOOL     g_Done = FALSE;
 static char    g_UnpackDir[MAX_PATH];
 static char    g_WinDir[MAX_PATH];
 static char    g_SysDir[MAX_PATH];
@@ -145,13 +155,36 @@ static void set_status(const char *s) {
     if (g_hStat) SetWindowTextA(g_hStat, s);
 }
 
+static void pump_messages(void) {
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+static BOOL run_nvme_trim(BOOL showModal) {
+    nt_trim_callbacks_t cb;
+    cb.hWnd       = g_hWnd;
+    cb.silent     = g_Silent;
+    cb.title      = BOARD_SHORT_NAME;
+    cb.winDir     = g_WinDir;
+    cb.drvSysName = "nvment4.sys";
+    cb.logLine    = log_append;
+    cb.setStatus  = set_status;
+    cb.pumpMsgs   = pump_messages;
+    return nt_trim_run(&cb, g_TrimDrive, g_TrimMib, showModal);
+}
+
 /* ---- File & Registry helpers -------------------------------------------- */
 
 static void ensure_dir(const char *path) {
     char tmp[MAX_PATH];
-    size_t i;
+    size_t i, len;
+    memset(tmp, 0, sizeof(tmp));
     s_copy(tmp, sizeof(tmp), path);
-    for (i = 3; tmp[i]; i++) {
+    len = s_len(tmp);
+    for (i = 3; i < len; i++) {
         if (tmp[i] == '\\') {
             tmp[i] = '\0';
             CreateDirectoryA(tmp, NULL);
@@ -283,6 +316,42 @@ static BOOL install_boot_storage_services(void) {
         log_kv("  [OK] Boot-Start SCSI miniport registered: ", bs->service_name);
     }
     return allOk;
+}
+
+static BOOL install_simd_driver(void) {
+    const PAYLOAD_ENTRY *pSys = find_payload("winsimdnt4.sys");
+    char dstSys[MAX_PATH];
+    HKEY hSvc = NULL;
+    DWORD disp = 0;
+
+    log_append("--- Installing NT 4.0 CPU SIMD Enabler & Context Guard (winsimdnt4.sys) ---");
+    if (!pSys) {
+        log_append("  [ERROR] missing winsimdnt4.sys payload.");
+        return FALSE;
+    }
+
+    s_copy(dstSys, sizeof(dstSys), g_DrvDir);
+    s_cat(dstSys, sizeof(dstSys), "\\winsimdnt4.sys");
+    if (!write_file_blob(dstSys, pSys->data, pSys->size)) {
+        log_kv("  [ERROR] failed to write ", dstSys);
+        return FALSE;
+    }
+
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                        "SYSTEM\\CurrentControlSet\\Services\\winsimd",
+                        0, NULL, 0, KEY_ALL_ACCESS, NULL, &hSvc, &disp) != ERROR_SUCCESS) {
+        log_append("  [ERROR] failed to create Services\\winsimd key.");
+        return FALSE;
+    }
+    reg_set_dword(hSvc, "Type", 1u);         /* SERVICE_KERNEL_DRIVER */
+    reg_set_dword(hSvc, "Start", 1u);        /* SERVICE_SYSTEM_START */
+    reg_set_dword(hSvc, "ErrorControl", 1u); /* SERVICE_ERROR_NORMAL */
+    reg_set_sz(hSvc, "Group", "Base");       /* loads before Video (igfxnt4) */
+    reg_set_expand_sz(hSvc, "ImagePath", "System32\\Drivers\\winsimdnt4.sys");
+    RegCloseKey(hSvc);
+
+    log_append("  [OK] winsimdnt4.sys (Start=1, Group=Base) installed; winsinfo.exe staged.");
+    return TRUE;
 }
 
 static BOOL install_display_driver(void) {
@@ -505,16 +574,18 @@ static BOOL stage_all_files(const char *dir, unsigned int groupMask) {
     return allOk;
 }
 
-static void run_install(BOOL doStorage, BOOL doAudio, BOOL doDisplay, BOOL doNet, BOOL prepOnly) {
+static void run_install(BOOL doSimd, BOOL doStorage, BOOL doAudio, BOOL doDisplay, BOOL doNet, BOOL prepOnly) {
     BOOL ok = TRUE;
     unsigned int stageMask = 0u;
 
     if (prepOnly) {
+        doSimd = FALSE;
         doStorage = TRUE;
         doAudio = FALSE;
         doDisplay = FALSE;
         doNet = FALSE;
     }
+    if (doSimd)    stageMask |= GRP_CHIPSET;
     if (doStorage) stageMask |= GRP_EMMC;
     if (doAudio)   stageMask |= GRP_AUDIO;
     if (doDisplay) stageMask |= GRP_DISPLAY;
@@ -528,6 +599,9 @@ static void run_install(BOOL doStorage, BOOL doAudio, BOOL doDisplay, BOOL doNet
         ok = FALSE;
     }
 
+    if (doSimd) {
+        if (!install_simd_driver()) ok = FALSE;
+    }
     if (doStorage) {
         if (!install_boot_storage_services()) ok = FALSE;
     }
@@ -562,44 +636,44 @@ static void run_install(BOOL doStorage, BOOL doAudio, BOOL doDisplay, BOOL doNet
 /* ---- Command-line parsing ----------------------------------------------- */
 
 static void parse_cmdline(const char *cmd) {
-    const char *p = cmd;
-    BOOL first = TRUE;
+    const char *p = cli_skip_argv0(cmd);
+    char tok[MAX_PATH];
 
-    while (*p) {
-        char tok[MAX_PATH];
-        size_t n = 0;
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-        if (*p == '"') {
-            p++;
-            while (*p && *p != '"' && n + 1 < sizeof(tok)) tok[n++] = *p++;
-            if (*p == '"') p++;
-        } else {
-            while (*p && *p != ' ' && *p != '\t' && n + 1 < sizeof(tok)) tok[n++] = *p++;
-        }
-        tok[n] = '\0';
-        if (first) {
-            first = FALSE;
-            continue;
-        }
-        if (s_icmp(tok, "/SILENT") == 0 || s_icmp(tok, "-SILENT") == 0) {
+    while (cli_next_token(&p, tok, sizeof(tok))) {
+        const char *val = NULL;
+        if (cli_match_switch(tok, "S") || cli_match_switch(tok, "SILENT")) {
             g_Silent = TRUE;
-        } else if (s_icmp(tok, "/PREPAREBOOT") == 0 || s_icmp(tok, "-PREPAREBOOT") == 0) {
+        } else if (cli_match_switch(tok, "NOREBOOT") ||
+                   nt_trim_parse_switch(tok, &g_RunTrim, &g_TrimDrive, &g_TrimMib)) {
+            /* NOREBOOT is a no-op on NT4; /TRIM[:...] is recorded by nt_trim_parse_switch */
+        } else if (cli_match_switch(tok, "NOIGFX")) {
+            g_NoIgfx = TRUE;
+        } else if (cli_match_switch(tok, "PREPAREBOOT")) {
             g_PrepareBoot = TRUE;
-        } else if (s_icmp(tok, "/UNPACK") == 0 || s_icmp(tok, "-UNPACK") == 0) {
+        } else if (cli_match_switch_val(tok, "EXTRACT", &val) ||
+                   cli_match_switch_val(tok, "UNPACK", &val)) {
             g_UnpackOnly = TRUE;
-        } else if (s_icmp(tok, "/HELP") == 0 || s_icmp(tok, "/?") == 0 || s_icmp(tok, "-H") == 0) {
+            if (val && val[0]) {
+                s_copy(g_UnpackDir, sizeof(g_UnpackDir), val);
+            }
+        } else if (cli_match_switch(tok, "UNPACK") || cli_match_switch(tok, "EXTRACT")) {
+            g_UnpackOnly = TRUE;
+        } else if (cli_match_switch(tok, "HELP") ||
+                   cli_match_switch(tok, "?") ||
+                   cli_match_switch(tok, "H")) {
             MessageBoxA(NULL,
                 BOARD_TITLE "\n\n"
-                "Switches:\n"
-                "  /PREPAREBOOT   Install boot-only Start=0 storage drivers (run inside VM)\n"
-                "  /SILENT        Run unattended without dialogs\n"
-                "  /UNPACK [dir]  Extract all embedded NT4 files (incl. TXTSETUP.OEM) and exit\n"
-                "  /HELP, /?      Show this help\n\n"
+                "Switches (case-insensitive):\n"
+                "  /PREPAREBOOT           Install boot-only Start=0 storage drivers (run inside VM)\n"
+                "  /S, /SILENT            Run unattended without dialogs\n"
+                "  /NOIGFX                Skip igfxnt4 display driver\n"
+                "  /TRIM[:<ALL|Drv:|MiB>] Deallocate unused NTFS/FAT16/FAT32 NVMe blocks (0 bulk writes)\n"
+                "  /EXTRACT:<dir>         Extract all embedded NT4 files (incl. TXTSETUP.OEM) and exit\n"
+                "  /?, /H, /HELP          Show this help\n\n"
                 "Note: Set cpuid_limit = true in rebios.ini for Windows NT 4.0.",
                 BOARD_SHORT_NAME, MB_OK | MB_ICONINFORMATION);
             ExitProcess(0);
-        } else if (g_UnpackOnly && g_UnpackDir[0] == '\0') {
+        } else if (g_UnpackOnly && cli_strip_switch_prefix(tok) == NULL && g_UnpackDir[0] == '\0') {
             s_copy(g_UnpackDir, sizeof(g_UnpackDir), tok);
         }
     }
@@ -609,11 +683,13 @@ static void parse_cmdline(const char *cmd) {
 
 static void sync_prep_checkboxes(void) {
     BOOL prep = (SendMessageA(g_hChkPrep, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    EnableWindow(g_hChkSimd, !prep);
     EnableWindow(g_hChkStorage, !prep);
     EnableWindow(g_hChkAudio, !prep);
     EnableWindow(g_hChkDisplay, !prep);
     EnableWindow(g_hChkNet, !prep);
     if (prep) {
+        SendMessageA(g_hChkSimd, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageA(g_hChkStorage, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(g_hChkAudio, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageA(g_hChkDisplay, BM_SETCHECK, BST_UNCHECKED, 0);
@@ -621,6 +697,7 @@ static void sync_prep_checkboxes(void) {
         SetWindowTextA(g_hBtnInstall, "Prepare Boot");
         set_status(BOARD_PREP_STATUS);
     } else {
+        SendMessageA(g_hChkSimd, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(g_hChkStorage, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(g_hChkAudio, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(g_hChkDisplay, BM_SETCHECK, BST_CHECKED, 0);
@@ -643,32 +720,37 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_hChkPrep = CreateWindowA("BUTTON", BOARD_PREP_LABEL,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            14, 38, 560, 22, hWnd, (HMENU)IDC_CHK_PREP, NULL, NULL);
+            14, 36, 560, 22, hWnd, (HMENU)IDC_CHK_PREP, NULL, NULL);
         SendMessageA(g_hChkPrep, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+        g_hChkSimd = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_0,
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            26, 62, 548, 20, hWnd, (HMENU)IDC_CHK_SIMD, NULL, NULL);
+        SendMessageA(g_hChkSimd, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hChkStorage = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_1,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            26, 66, 548, 22, hWnd, (HMENU)IDC_CHK_STORAGE, NULL, NULL);
+            26, 84, 548, 20, hWnd, (HMENU)IDC_CHK_STORAGE, NULL, NULL);
         SendMessageA(g_hChkStorage, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hChkAudio = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_3,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            26, 90, 548, 22, hWnd, (HMENU)IDC_CHK_AUDIO, NULL, NULL);
+            26, 106, 548, 20, hWnd, (HMENU)IDC_CHK_AUDIO, NULL, NULL);
         SendMessageA(g_hChkAudio, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hChkDisplay = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_4,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            26, 114, 548, 22, hWnd, (HMENU)IDC_CHK_DISPLAY, NULL, NULL);
+            26, 128, 548, 20, hWnd, (HMENU)IDC_CHK_DISPLAY, NULL, NULL);
         SendMessageA(g_hChkDisplay, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hChkNet = CreateWindowA("BUTTON", BOARD_GROUP_LABEL_5,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            26, 138, 548, 22, hWnd, (HMENU)IDC_CHK_NET, NULL, NULL);
+            26, 150, 548, 20, hWnd, (HMENU)IDC_CHK_NET, NULL, NULL);
         SendMessageA(g_hChkNet, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hLog = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-            14, 168, 562, 180, hWnd, (HMENU)IDC_EDIT_LOG, NULL, NULL);
+            14, 176, 562, 172, hWnd, (HMENU)IDC_EDIT_LOG, NULL, NULL);
         SendMessageA(g_hLog, WM_SETFONT, (WPARAM)GetStockObject(ANSI_FIXED_FONT), TRUE);
 
         g_hStat = CreateWindowA("STATIC", "Ready.",
@@ -684,6 +766,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             146, 384, 140, 28, hWnd, (HMENU)IDC_BTN_NCPA, NULL, NULL);
         SendMessageA(g_hBtnNcpa, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+        g_hBtnTrim = CreateWindowA("BUTTON", "&TRIM SSD",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            298, 384, 100, 28, hWnd, (HMENU)IDC_BTN_TRIM, NULL, NULL);
+        SendMessageA(g_hBtnTrim, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         g_hBtnClose = CreateWindowA("BUTTON", "Close",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
@@ -703,15 +790,25 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_BTN_INSTALL: {
             BOOL prep = (SendMessageA(g_hChkPrep, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            BOOL doSmd = (SendMessageA(g_hChkSimd, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL doSto = (SendMessageA(g_hChkStorage, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL doAud = (SendMessageA(g_hChkAudio, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL doDsp = (SendMessageA(g_hChkDisplay, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL doNet = (SendMessageA(g_hChkNet, BM_GETCHECK, 0, 0) == BST_CHECKED);
             EnableWindow(g_hBtnInstall, FALSE);
-            run_install(doSto, doAud, doDsp, doNet, prep);
+            if (g_hBtnTrim) EnableWindow(g_hBtnTrim, FALSE);
+            run_install(doSmd, doSto, doAud, doDsp, doNet, prep);
             EnableWindow(g_hBtnInstall, TRUE);
+            if (g_hBtnTrim) EnableWindow(g_hBtnTrim, TRUE);
             return 0;
         }
+        case IDC_BTN_TRIM:
+            EnableWindow(g_hBtnInstall, FALSE);
+            EnableWindow(g_hBtnTrim, FALSE);
+            (void)run_nvme_trim(TRUE);
+            EnableWindow(g_hBtnInstall, TRUE);
+            EnableWindow(g_hBtnTrim, TRUE);
+            return 0;
         case IDC_BTN_NCPA: {
             STARTUPINFOA si;
             PROCESS_INFORMATION pi;
@@ -745,23 +842,26 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 void WINAPI WinMainCRTStartup(void) {
     HINSTANCE hInst = GetModuleHandleA(NULL);
+    DWORD ver = GetVersion();
     WNDCLASSA wc;
     MSG msg;
     char num[16];
 
-    GetWindowsDirectoryA(g_WinDir, sizeof(g_WinDir));
-    GetSystemDirectoryA(g_SysDir, sizeof(g_SysDir));
-    s_copy(g_DrvDir, sizeof(g_DrvDir), g_SysDir);
-    s_cat(g_DrvDir, sizeof(g_DrvDir), "\\drivers");
-    s_copy(g_StageDir, sizeof(g_StageDir), g_WinDir);
-    s_cat(g_StageDir, sizeof(g_StageDir), "\\");
-    s_cat(g_StageDir, sizeof(g_StageDir), BOARD_STAGE_DIR);
-
     parse_cmdline(GetCommandLineA());
 
     if (g_UnpackOnly) {
-        const char *dir = g_UnpackDir[0] ? g_UnpackDir : g_StageDir;
-        BOOL ok = stage_all_files(dir, GRP_ALL);
+        const char *dir;
+        BOOL ok;
+        if (!g_UnpackDir[0]) {
+            GetWindowsDirectoryA(g_WinDir, sizeof(g_WinDir));
+            s_copy(g_StageDir, sizeof(g_StageDir), g_WinDir);
+            s_cat(g_StageDir, sizeof(g_StageDir), "\\");
+            s_cat(g_StageDir, sizeof(g_StageDir), BOARD_STAGE_DIR);
+            dir = g_StageDir;
+        } else {
+            dir = g_UnpackDir;
+        }
+        ok = stage_all_files(dir, GRP_ALL);
         if (!g_Silent) {
             char msgBuf[512];
             s_u32(num, sizeof(num), PAYLOAD_COUNT);
@@ -775,8 +875,44 @@ void WINAPI WinMainCRTStartup(void) {
         ExitProcess(ok ? 0 : 1);
     }
 
+    /* Strict OS gate: refuse to start on Win9x/Me or Win2k/XP before opening GUI or touching disk */
+    if ((ver & 0x80000000u) != 0u) {
+        if (!g_Silent) {
+            MessageBoxA(NULL,
+                "This installer (" BOARD_EXE_NAME ") is for Windows NT 4.0 only.\n\n"
+                "You are running Windows 9x/Me. Please run " BOARD_WIN98_EXE_NAME " instead.",
+                BOARD_SHORT_NAME, MB_OK | MB_ICONERROR);
+        }
+        ExitProcess(1);
+    }
+    if ((ver & 0xFFu) != 4u) {
+        if (!g_Silent) {
+            MessageBoxA(NULL,
+                "This installer (" BOARD_EXE_NAME ") is for Windows NT 4.0 only.\n\n"
+                "On Windows 2000 / XP (32-bit), run " BOARD_WIN2K_EXE_NAME ".\n"
+                "On Windows XP x64 Edition, run " BOARD_WINXP64_EXE_NAME ".",
+                BOARD_SHORT_NAME, MB_OK | MB_ICONERROR);
+        }
+        ExitProcess(1);
+    }
+
+    GetWindowsDirectoryA(g_WinDir, sizeof(g_WinDir));
+    GetSystemDirectoryA(g_SysDir, sizeof(g_SysDir));
+    s_copy(g_DrvDir, sizeof(g_DrvDir), g_SysDir);
+    s_cat(g_DrvDir, sizeof(g_DrvDir), "\\drivers");
+    s_copy(g_StageDir, sizeof(g_StageDir), g_WinDir);
+    s_cat(g_StageDir, sizeof(g_StageDir), "\\");
+    s_cat(g_StageDir, sizeof(g_StageDir), BOARD_STAGE_DIR);
+
+    if (g_RunTrim) {
+        BOOL ok = run_nvme_trim(!g_Silent);
+        ExitProcess(ok ? 0u : 1u);
+    }
+
     if (g_Silent) {
-        run_install(TRUE, !g_PrepareBoot, !g_PrepareBoot, !g_PrepareBoot, g_PrepareBoot);
+        run_install(!g_PrepareBoot, TRUE, !g_PrepareBoot,
+                    (!g_PrepareBoot && !g_NoIgfx) ? TRUE : FALSE,
+                    !g_PrepareBoot, g_PrepareBoot);
         ExitProcess(0);
     }
 

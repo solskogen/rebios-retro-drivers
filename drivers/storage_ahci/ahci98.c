@@ -36,6 +36,7 @@
 typedef struct _AHCI_DEV_EXT {
     PUCHAR              MmioBase;
     ahci_hba_t          Hba;
+    BOOLEAN             WasShutdown;
 
     PSCSI_REQUEST_BLOCK ActiveSrb;
     ULONG               WdTicks;
@@ -409,6 +410,7 @@ static ULONG NTAPI HwFindAdapter(
     ConfigInfo->AlignmentMask = 0x1u;
 
     ahci_setup(&e->Hba, e->MmioBase);
+    e->WasShutdown = FALSE;
     e->ActiveSrb = NULL;
     AhciSetSense(e, SENSE_NO_SENSE, ASC_NO_ASC, 0u);
 
@@ -482,14 +484,23 @@ static ULONG NTAPI HwFindAdapter(
     return SP_RETURN_FOUND;
 }
 
+static VOID AhciEnsureReadyAfterShutdown(PAHCI_DEV_EXT e) {
+    if (e->WasShutdown) {
+        e->WasShutdown = FALSE;
+        (void)ahci_init(&e->Hba, 1);
+    }
+}
+
 static BOOLEAN NTAPI HwInitialize(PVOID HwDeviceExtension) {
     PAHCI_DEV_EXT e = (PAHCI_DEV_EXT)HwDeviceExtension;
+    e->WasShutdown = FALSE;
     e->ActiveSrb = NULL;
     return (ahci_init(&e->Hba, 1) == AHCI_OK) ? TRUE : FALSE;
 }
 
 static BOOLEAN NTAPI HwResetBus(PVOID HwDeviceExtension, ULONG PathId) {
     PAHCI_DEV_EXT e = (PAHCI_DEV_EXT)HwDeviceExtension;
+    e->WasShutdown = FALSE;
     e->ActiveSrb = NULL;
     (void)ahci_init(&e->Hba, 1);
     ScsiPortCompleteRequest(HwDeviceExtension, (UCHAR)PathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
@@ -548,6 +559,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 
     if (Srb->Function == SRB_FUNCTION_RESET_BUS) {
         PSCSI_REQUEST_BLOCK aborted = e->ActiveSrb;
+        e->WasShutdown = FALSE;
         e->ActiveSrb = NULL;
         (void)ahci_init(&e->Hba, 1);
         if (aborted && aborted != Srb) {
@@ -567,12 +579,37 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     }
 
     if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI) {
-        if (Srb->Function == SRB_FUNCTION_FLUSH || Srb->Function == SRB_FUNCTION_SHUTDOWN) {
+        if (Srb->Function == SRB_FUNCTION_FLUSH) {
             uint8_t p;
+            AhciEnsureReadyAfterShutdown(e);
+            if (e->Hba.mmio) {
+                osal_w32(e->Hba.mmio, AHCI_REG_GHC, AHCI_GHC_AE);
+                (void)osal_r32(e->Hba.mmio, AHCI_REG_GHC);
+            }
             for (p = 0u; p < AHCI_MAX_PORTS; p++) {
                 if (e->Hba.ports[p].present) {
                     (void)ahci_flush_sync(&e->Hba, p);
                 }
+            }
+            if (e->Hba.mmio) {
+                osal_w32(e->Hba.mmio, AHCI_REG_GHC, AHCI_GHC_AE | AHCI_GHC_IE);
+            }
+            Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        } else if (Srb->Function == SRB_FUNCTION_SHUTDOWN) {
+            uint8_t p;
+            ScsiPortNotification(RequestTimerCall, HwDeviceExtension, NULL, 0);
+            if (!e->WasShutdown) {
+                if (e->Hba.mmio) {
+                    osal_w32(e->Hba.mmio, AHCI_REG_GHC, AHCI_GHC_AE);
+                    (void)osal_r32(e->Hba.mmio, AHCI_REG_GHC);
+                }
+                for (p = 0u; p < AHCI_MAX_PORTS; p++) {
+                    if (e->Hba.ports[p].present) {
+                        (void)ahci_flush_sync(&e->Hba, p);
+                    }
+                }
+                ahci_shutdown(&e->Hba);
+                e->WasShutdown = TRUE;
             }
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else if (Srb->Function == SRB_FUNCTION_RESET_DEVICE ||
@@ -587,6 +624,8 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         ScsiPortNotification(NextRequest, HwDeviceExtension, NULL);
         return TRUE;
     }
+
+    AhciEnsureReadyAfterShutdown(e);
 
     if (Srb->PathId != 0 || Srb->Lun != 0 || Srb->TargetId >= AHCI_MAX_PORTS ||
         !e->Hba.ports[Srb->TargetId].present) {
@@ -736,11 +775,13 @@ static SCSI_ADAPTER_CONTROL_STATUS NTAPI AhciAdapterControl(
             }
         }
         ahci_shutdown(&e->Hba);
+        e->WasShutdown = TRUE;
         e->ActiveSrb = NULL;
         return ScsiAdapterControlSuccess;
     }
     case ScsiRestartAdapter: {
         USHORT pciHdr[4] = { 0, 0, 0, 0 };
+        e->WasShutdown = FALSE;
         if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
                                e->BusNumber, e->SlotNumber,
                                pciHdr, sizeof(pciHdr)) == sizeof(pciHdr)) {

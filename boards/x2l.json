@@ -2,19 +2,20 @@
   "id": "x2l",
   "name": "Radxa X2L",
   "soc": "Intel Celeron J4125 (Gemini Lake)",
+  "exe_name": "x2l.exe",
   "os": {
     "win98": {
-      "exe_name": "x2l98.exe",
+      "exe_name": "x2l.exe",
       "stage_dir": "X2L98",
       "class_name": "RadxaX2LWin98Setup",
-      "title": "Radxa X2L Windows 98 / 98SE Driver Pack Installer",
-      "short_name": "Radxa X2L Win98 Installer",
-      "banner": "=== Radxa X2L Win98 / 98SE Driver Pack Installer ===",
-      "intro": "Installs all Windows 98 / 98SE drivers for Radxa X2L (Intel J4125) to %WINDIR%\\X2L98 and configures Windows 98 Plug && Play.",
+      "title": "Radxa X2L Windows 98 / 98SE / Me Driver Pack Installer",
+      "short_name": "Radxa X2L Win98/Me Installer",
+      "banner": "=== Radxa X2L Win98 / 98SE / Me Driver Pack Installer ===",
+      "intro": "Installs all Windows 98 / 98SE / Me drivers for Radxa X2L (Intel J4125) to %WINDIR%\\X2L98 and configures Plug && Play.",
       "xhci_label": "Enable xHCI full USB 3.0 takeover (internal NVMe/eMMC boot only, NOT USB)",
       "xhci_help": "Enable xHCI full USB 3.0 takeover (internal NVMe/eMMC boot only)",
       "group_labels": [
-        "Chipset / Win98 PCI IRQ Steering miniport / UART / ACPI stubs",
+        "Chipset / CPU SIMD (winsimd) / Win98 PCI IRQ Steering / UART / ACPI stubs",
         "Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvme98 / ahci98 / emmc98)",
         "Intel xHCI USB 3.0 + USB Mass Storage (xhci98 / usbsto98 / usbmsc98)",
         "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda98.sys)",
@@ -35,6 +36,8 @@
       "payload": [
         ["rebios_chipset.inf",    "CHIPSET",  "INF"],
         ["x2lirq98.pci",          "CHIPSET",  "SYSTEM"],
+        ["winsimd.vxd",           "CHIPSET",  "SYSTEM"],
+        ["winsinfo.exe",          "CHIPSET",  "STAGE"],
         ["rebios_ports.inf",      "CHIPSET",  "INF"],
         ["rebios_acpi.inf",       "CHIPSET",  "INF"],
         ["nvme98.inf",            "EMMC",     "INF"],
@@ -127,7 +130,7 @@
       ]
     },
     "win2k": {
-      "exe_name": "x2l2k.exe",
+      "exe_name": "x2l.exe",
       "stage_dir": "X2L2K",
       "class_name": "X2L2K_INSTALLER",
       "title": "Radxa X2L - Windows 2000 SP4 / XP (32-bit) Driver Installer",
@@ -139,7 +142,7 @@
       "prep_status": "Boot-only prep mode (NVMe/AHCI/eMMC/USB). Click Prepare Boot.",
       "prep_help": "Stage boot-only NVMe/AHCI/eMMC/USB Start=0 drivers & CDDB (for VM->HW)",
       "group_labels": [
-        "Chipset / PCIe bridges / ACPI stubs (2 INFs)",
+        "Chipset / CPU SIMD (winsimd2k + winsinfo) / PCIe bridges / ACPI stubs",
         "Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvme2k / ahci2k / emmc2k)",
         "Intel xHCI USB 3.0 (xhci2k.sys + usbsto2k.sys boot BOT)",
         "Intel HD Audio + Realtek ALC269VC + GLK HDMI (hda2k.sys)",
@@ -150,6 +153,8 @@
       "payload": [
         ["rebios_chipset2k.inf",    "CHIPSET",  "INF",         false],
         ["rebios_acpi2k.inf",       "CHIPSET",  "INF",         false],
+        ["winsimd2k.sys",           "CHIPSET",  "SYS_DRIVERS", false],
+        ["winsinfo.exe",            "CHIPSET",  "STAGE",       false],
         ["nvme2k.inf",              "EMMC",     "INF",         true],
         ["nvme2k.sys",              "EMMC",     "SYS_DRIVERS", true],
         ["ahci2k.inf",              "EMMC",     "INF",         true],
@@ -244,7 +249,7 @@
       ]
     },
     "winxp64": {
-      "exe_name": "x2lxp64.exe",
+      "exe_name": "x2l.exe",
       "stage_dir": "X2LXP64",
       "class_name": "X2LXP64_INSTALLER",
       "title": "Radxa X2L - Windows XP x64 (64-bit) Driver Installer",
@@ -252,7 +257,7 @@
       "banner": "=== Radxa X2L Windows XP x64 (64-bit) Driver Installer ==="
     },
     "nt4": {
-      "exe_name": "x2lnt4.exe",
+      "exe_name": "x2l.exe",
       "stage_dir": "X2LNT4",
       "class_name": "X2LNT4_INSTALLER",
       "title": "Radxa X2L - Windows NT 4.0 (x86) Driver Installer",
@@ -264,7 +269,7 @@
       "prep_status": "Boot-only prep mode (NVMe/AHCI/eMMC Start=0). Click Prepare Boot.",
       "prep_help": "Install boot-only NVMe/AHCI/eMMC Start=0 SCSI miniports (for VM->HW)",
       "group_labels": [
-        "",
+        "CPU SIMD: SSE..SSE4.2 Enabler & Context Guard (winsimdnt4.sys + winsinfo.exe)",
         "Boot Storage: NVMe + SATA AHCI + Intel eMMC/SD (nvment4 / ahcint4 / emmcnt4)",
         "",
         "Audio: Intel HD Audio + Realtek ALC269VC + GLK HDMI (hdant4.sys + hdant4.dll)",
@@ -273,6 +278,8 @@
         ""
       ],
       "payload": [
+        ["winsimdnt4.sys","CHIPSET", "SYS_DRIVERS", false],
+        ["winsinfo.exe",  "CHIPSET", "STAGE",       false],
         ["nvment4.sys",  "EMMC",    "SYS_DRIVERS", true],
         ["ahcint4.sys",  "EMMC",    "SYS_DRIVERS", true],
         ["emmcnt4.sys",  "EMMC",    "SYS_DRIVERS", true],

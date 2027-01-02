@@ -736,20 +736,58 @@ DHGLRC APIENTRY DrvCreateLayerContext(HDC hdc, INT iLayerPlane) {
     /* Lazy worker-pool creation (safe outside DllMain loader lock) */
     igfxgl_mt_init();
 #if defined(WINNT4)
-    if (igfxgl_mt_sse2_pin_ok()) {
+    {
         DWORD sse2Cap = 0u;
         int escRet = ExtEscape(hdc, 0x49474653, 0, NULL, (int)sizeof(DWORD), (LPSTR)&sse2Cap);
-        igfxgl_set_nt4_sse2_enabled((escRet > 0 && sse2Cap == 0x53534532u) ? 1 : 0);
-    } else {
-        igfxgl_set_nt4_sse2_enabled(0);
+        if (escRet > 0 && sse2Cap == 0x53534547u) { /* 'SSEG': OS-wide XMM guard active */
+            igfxgl_mt_set_os_xmm_guarded(1);
+            igfxgl_set_nt4_sse2_enabled(1);
+        } else if (escRet > 0 && sse2Cap == 0x53534532u && igfxgl_mt_sse2_pin_ok()) {
+            igfxgl_mt_set_os_xmm_guarded(0);
+            igfxgl_set_nt4_sse2_enabled(1);
+        } else {
+            igfxgl_set_nt4_sse2_enabled(0);
+        }
     }
 #elif defined(WIN98)
-    if (igfxgl_mt_sse2_pin_ok()) {
+    {
         FBHDA_t *hda98 = icd_win98_get_hda();
-        igfxgl_set_nt4_sse2_enabled(
-            (hda98 != NULL && (hda98->res0 & FBHDA_RES0_OSFXSR) != 0u) ? 1 : 0);
-    } else {
-        igfxgl_set_nt4_sse2_enabled(0);
+        int osGuarded = 0;
+        if (hda98 != NULL && (hda98->res0 & FBHDA_RES0_OSFXSR) != 0u) {
+            /* Check if WINSIMD.VXD confirms OS-managed or active XMM guard */
+            HANDLE hWs = CreateFileA("\\\\.\\WINSIMD", 0u, 0u, NULL, 0u, 0u, NULL);
+            if (hWs == INVALID_HANDLE_VALUE) {
+                hWs = CreateFileA("\\\\.\\WINSIMD", 0u, 0u, NULL, OPEN_EXISTING, 0u, NULL);
+            }
+            if (hWs == INVALID_HANDLE_VALUE) {
+                hWs = CreateFileA("\\\\.\\WINSIMD.VXD", 0u, 0u, NULL, OPEN_EXISTING, 0u, NULL);
+            }
+            if (hWs != INVALID_HANDLE_VALUE) {
+                DWORD cgBuf[16];
+                DWORD got = 0u;
+                icd_zero(cgBuf, sizeof(cgBuf));
+                if (DeviceIoControl(hWs, 2u /* ILF_IOCTL_GET_GUARD */,
+                                    NULL, 0u, cgBuf, sizeof(cgBuf), &got, NULL) &&
+                    got >= 36u && cgBuf[1] == 0x44475357u) {
+                    /* CG_NOT_NEEDED (1) = Win98 SE native FXSAVE; flags & 3 == 3 = Win98 FE XMM guard */
+                    if (cgBuf[8] == 1u || (cgBuf[3] & 0x3u) == 0x3u) {
+                        osGuarded = 1;
+                    }
+                }
+                CloseHandle(hWs);
+            }
+            if (osGuarded) {
+                igfxgl_mt_set_os_xmm_guarded(1);
+                igfxgl_set_nt4_sse2_enabled(1);
+            } else if (igfxgl_mt_sse2_pin_ok()) {
+                igfxgl_mt_set_os_xmm_guarded(0);
+                igfxgl_set_nt4_sse2_enabled(1);
+            } else {
+                igfxgl_set_nt4_sse2_enabled(0);
+            }
+        } else {
+            igfxgl_set_nt4_sse2_enabled(0);
+        }
     }
 #endif
 #ifndef WIN98

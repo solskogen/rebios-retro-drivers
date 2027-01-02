@@ -1,6 +1,7 @@
-; usbstor98.inf - Windows 98 / 98SE Generic USB Mass Storage (BOT) + IOS PDR INF
-; Binds to generic USB Bulk-Only Mass Storage devices (USB\Class_08&SubClass_06&Prot_50)
-; and installs both usbsto98.sys (WDM BOT driver) and usbmsc98.pdr (IOS Port Driver).
+; usbstor98.inf - Windows 98 / 98SE / Me Generic USB Mass Storage (BOT) + IOS PDR INF
+; Binds to xHCI BOT HardwareID (LPUSBSTOR\BOT, outranking WinMe's WHQL-signed
+; inbox USBSTOR.INF CompatibleID match) as well as generic USB\Class_08&SubClass_06&Prot_50,
+; installing both usbsto98.sys (WDM BOT driver) and usbmsc98.pdr (IOS Port Driver).
 
 [Version]
 Signature="$CHICAGO$"
@@ -24,6 +25,7 @@ usbmsc98.pdr=1
 %Mfg%=UsbStorGeneric
 
 [UsbStorGeneric]
+%USB\Class_08&SubClass_06&Prot_50.DeviceDesc%=UsbStor98.Install,LPUSBSTOR\BOT
 %USB\Class_08&SubClass_06&Prot_50.DeviceDesc%=UsbStor98.Install,USB\Class_08&SubClass_06&Prot_50
 
 [UsbStor98.Install]

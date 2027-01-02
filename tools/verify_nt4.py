@@ -41,6 +41,7 @@ NT4_KERNEL_WHITELIST = {
         "IoRegisterShutdownNotification",
         "IoUnregisterShutdownNotification",
         "KeCancelTimer",
+        "KeGetCurrentThread",
         "KeInitializeDpc",
         "KeInitializeMutex",
         "KeInitializeSpinLock",
@@ -58,9 +59,11 @@ NT4_KERNEL_WHITELIST = {
         "MmGetPhysicalAddress",
         "MmMapIoSpace",
         "MmUnmapIoSpace",
+        "PsSetCreateThreadNotifyRoutine",
         "RtlInitUnicodeString",
         "ZwClose",
         "ZwCreateKey",
+        "ZwOpenKey",
         "ZwQueryValueKey",
         "ZwSetValueKey",
     },
@@ -352,17 +355,37 @@ def verify_pe32_nt4(
 def main() -> int:
     args = sys.argv[1:]
     board_path = None
+    installer_override = None
+    exe_only = False
     pos = []
     i = 0
     while i < len(args):
         if args[i] == "--board" and i + 1 < len(args):
             board_path = args[i + 1]
             i += 2
+        elif args[i] == "--installer" and i + 1 < len(args):
+            installer_override = args[i + 1]
+            i += 2
+        elif args[i] == "--exe-only":
+            exe_only = True
+            i += 1
         else:
             pos.append(args[i])
             i += 1
+
+    if exe_only and len(pos) == 1:
+        errs = verify_pe32_nt4(pos[0], is_exe=True)
+        if errs:
+            for e in errs:
+                print(f"  [FAIL] {e}", file=sys.stderr)
+            return 1
+        return 0
+
     if not board_path or len(pos) != 1:
-        print("Usage: verify_nt4.py --board <boards/x.json> <dist_nt4_dir>", file=sys.stderr)
+        print(
+            "Usage: verify_nt4.py --board <boards/x.json> [--installer <inst.exe>] <dist_nt4_dir>",
+            file=sys.stderr,
+        )
         return 1
 
     dist_dir = pos[0]
@@ -382,6 +405,8 @@ def main() -> int:
         ext = os.path.splitext(fname)[1].lower()
         if ext == ".sys":
             errs.extend(verify_pe32_nt4(full, is_exe=False))
+        elif ext == ".exe":
+            errs.extend(verify_pe32_nt4(full, is_exe=True))
         elif ext == ".dll":
             low = fname.lower()
             if low == "igfxnt4d.dll":
@@ -391,7 +416,7 @@ def main() -> int:
             else:
                 errs.extend(verify_pe32_nt4(full, is_winmm_dll=True))
 
-    exe_path = os.path.join(dist_dir, nt4["exe_name"])
+    exe_path = installer_override if installer_override else os.path.join(dist_dir, nt4["exe_name"])
     if not os.path.isfile(exe_path):
         errs.append(f"Missing NT4 installer EXE: {exe_path}")
     else:

@@ -40,6 +40,7 @@ typedef struct _IGFXGL_MT_STATE {
     DWORD_PTR        cpuMasks[IGFXGL_MAX_WORKERS];
     HANDLE           sse2Mutex;
     int              sse2PinOk;
+    int              osXmmGuarded;
     volatile DWORD   pinnedTid;
 
     IGFXGL_PIPELINE       *pipe;
@@ -543,6 +544,7 @@ void igfxgl_mt_shutdown(void) {
         g_mt.sse2Mutex = NULL;
     }
     g_mt.sse2PinOk = 0;
+    g_mt.osXmmGuarded = 0;
     g_mt.pinnedTid = 0u;
     g_mt.numWorkers = 1;
     g_mt.initialized = 0;
@@ -553,15 +555,25 @@ void igfxgl_mt_shutdown(void) {
 
 int igfxgl_mt_sse2_pin_ok(void) {
 #if defined(WINNT4) || defined(WIN98)
+    if (g_mt.osXmmGuarded) return 1;
     return g_mt.initialized ? g_mt.sse2PinOk : 0;
 #else
     return 1;
 #endif
 }
 
+void igfxgl_mt_set_os_xmm_guarded(int guarded) {
+    g_mt.osXmmGuarded = guarded ? 1 : 0;
+}
+
 void igfxgl_mt_pin_caller(DWORD_PTR *ioSavedMask) {
 #ifdef WINNT4
     DWORD_PTR oldMask;
+    if (g_mt.osXmmGuarded) {
+        (void)ioSavedMask;
+        igfxgl_sse2_init_mxcsr();
+        return;
+    }
     if (!g_mt.initialized || !g_mt.sse2PinOk || !ioSavedMask || *ioSavedMask != 0) {
         return;
     }
@@ -608,6 +620,10 @@ static void igfxgl_sse2_enter(
     if (!p || !fb || !fb->useSse2) {
         return;
     }
+    if (g_mt.osXmmGuarded) {
+        /* OS-wide XMM context guard (WINSIMD) is active: zero mutex or CPU pinning needed! */
+        return;
+    }
     if (!g_mt.sse2PinOk || !g_mt.sse2Mutex) {
         p->useSse2 = 0;
         fb->useSse2 = 0;
@@ -636,6 +652,9 @@ static void igfxgl_sse2_enter(
     *outOldMask = 0;
     *outSavedUse = 0;
     if (!p || !fb || !fb->useSse2) {
+        return;
+    }
+    if (g_mt.osXmmGuarded) {
         return;
     }
     if (!g_mt.sse2PinOk || !g_mt.sse2Mutex) {

@@ -101,7 +101,8 @@
 #define OPENGL_GETINFO_DRVNAME    0UL
 #endif
 #define IGFX_ESC_QUERY_SSE2       0x49474653UL /* 'IGFS' */
-#define IGFX_SSE2_CAP_MAGIC       0x53534532UL /* 'SSE2' */
+#define IGFX_SSE2_CAP_MAGIC       0x53534532UL /* 'SSE2' (legacy pinned/mutex mode) */
+#define IGFX_SSE2_GUARDED_MAGIC   0x53534547UL /* 'SSEG' (OS-wide XMM context guard active) */
 #define IGFX_ESC_QUERY_PROF       0x49474650UL /* 'IGFP' */
 #define IGFX_PROF_CAP_MAGIC       0x50524F46UL /* 'PROF' */
 
@@ -210,7 +211,7 @@ typedef struct _IGFX_NT4_PDEV {
     ULONG         cjShadow;
     BOOLEAN       bShadowActive;
     BOOLEAN       bEnableOpenGLICD;
-    BOOLEAN       bEnableSse2;
+    ULONG         ulSse2Mode; /* 0=off, 1='SSE2', 2='SSEG' */
     BOOLEAN       bEnableProfile;
 
     ULONG         diagHookReports;
@@ -924,7 +925,7 @@ static HSURF APIENTRY IgfxNt4EnableSurface(DHPDEV dhpdev) {
         returned = 0;
     }
     ppdev->bEnableOpenGLICD = (cfg.EnableOpenGLICD != 0UL) ? TRUE : FALSE;
-    ppdev->bEnableSse2 = (returned >= 3UL * sizeof(ULONG) && cfg.EnableSse2 != 0UL) ? TRUE : FALSE;
+    ppdev->ulSse2Mode = (returned >= 3UL * sizeof(ULONG)) ? cfg.EnableSse2 : 0UL;
     ppdev->bEnableProfile = (returned >= sizeof(IGFX_NT4_CONFIG) && cfg.EnableProfile != 0UL) ? TRUE : FALSE;
 #if IGFXNT4_ENABLE_SHADOW_HOOKS
     ppdev->diag.ShadowMode = cfg.ShadowMode;
@@ -2293,7 +2294,7 @@ static ULONG APIENTRY IgfxNt4Escape(
                 nt4_note_hook(ppdev, NT4_HOOK_BIT_ESC_QUERY);
                 return 1UL;
             }
-            if (query == IGFX_ESC_QUERY_SSE2 && ppdev->bEnableSse2) {
+            if (query == IGFX_ESC_QUERY_SSE2 && ppdev->ulSse2Mode != 0UL) {
                 return 1UL;
             }
             if (query == IGFX_ESC_QUERY_PROF && ppdev->bEnableProfile) {
@@ -2304,8 +2305,10 @@ static ULONG APIENTRY IgfxNt4Escape(
     }
 
     if (iEsc == IGFX_ESC_QUERY_SSE2) {
-        if (ppdev->bEnableSse2 && pvOut && cjOut >= sizeof(ULONG)) {
-            *(ULONG *)pvOut = IGFX_SSE2_CAP_MAGIC;
+        if (ppdev->ulSse2Mode != 0UL && pvOut && cjOut >= sizeof(ULONG)) {
+            *(ULONG *)pvOut = (ppdev->ulSse2Mode == 2UL)
+                              ? IGFX_SSE2_GUARDED_MAGIC
+                              : IGFX_SSE2_CAP_MAGIC;
             return 1UL;
         }
         return 0UL;

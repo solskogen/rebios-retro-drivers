@@ -1786,16 +1786,21 @@ static PVOID XhciBuildQueryId(PXHCI_PDO_EXT pdo, BUS_QUERY_ID_TYPE idType) {
             pos = W98AppendHex(tmp, pos, 240, pdo->InterfaceNumber, 2);
         }
         tmp[pos++] = L'\0';
-#ifdef WIN2K
         {
             UCHAR cls = (pdo->IsComposite || pdo->DevClass == 0) ? pdo->IfClass : pdo->DevClass;
             UCHAR pro = (pdo->IsComposite || pdo->DevClass == 0) ? pdo->IfProtocol : pdo->DevProtocol;
+#ifdef WIN2K
             if (pdo->Common.Fdo->BootUsbStorage && cls == 0x08u && pro == 0x50u) {
+#else
+            /* On Win98/98SE/Me, emit LPUSBSTOR\BOT as secondary HardwareID so
+             * usbstor98.inf (usbsto98.sys + usbmsc98.pdr) outranks Windows ME's
+             * WHQL-signed inbox USBSTOR.INF CompatibleID match on xHCI ports. */
+            if (cls == 0x08u && pro == 0x50u) {
+#endif
                 pos = W98AppendWStr(tmp, pos, 240, L"LPUSBSTOR\\BOT");
                 tmp[pos++] = L'\0';
             }
         }
-#endif
         tmp[pos++] = L'\0';
         bytes = pos * sizeof(WCHAR);
         break;

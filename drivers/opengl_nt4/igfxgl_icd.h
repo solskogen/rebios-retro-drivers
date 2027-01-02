@@ -226,6 +226,7 @@ typedef struct _IGFXGL_CTX {
 void igfxgl_mt_init(void);
 void igfxgl_mt_shutdown(void);
 int  igfxgl_mt_sse2_pin_ok(void);
+void igfxgl_mt_set_os_xmm_guarded(int guarded);
 void igfxgl_mt_pin_caller(DWORD_PTR *ioSavedMask);
 void igfxgl_mt_unpin_caller(DWORD_PTR *ioSavedMask);
 void igfxgl_mt_clear_fb(IGFXGL_PIPELINE *p, IGFXGL_FB *fb, uint32_t mask);

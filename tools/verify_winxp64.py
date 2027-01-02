@@ -70,6 +70,7 @@ XP64_KERNEL_WHITELIST = {
         "PoStartNextPowerIrp",
         "PoSetPowerState",
         "PsCreateSystemThread",
+        "PsSetCreateThreadNotifyRoutine",
         "PsTerminateSystemThread",
         "ObReferenceObjectByHandle",
         "ObfDereferenceObject",
@@ -105,8 +106,10 @@ XP64_KERNEL_WHITELIST = {
         "RtlWriteRegistryValue",
         "RtlDeleteRegistryValue",
         "ZwClose",
+        "ZwCreateKey",
         "ZwOpenKey",
         "ZwQueryValueKey",
+        "ZwSetValueKey",
     },
     "hal.dll": {
         "KeStallExecutionProcessor",
@@ -503,10 +506,20 @@ def verify_infs_xp64(dist_dir: str, required_hwids=None) -> list[str]:
 def main() -> int:
     args = sys.argv[1:]
     board_path = None
-    if len(args) >= 2 and args[0] == "--board":
-        board_path = args[1]
-        args = args[2:]
-    dist_dir = args[0] if args else "dist/x2l/winxp64"
+    installer_override = None
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--board" and i + 1 < len(args):
+            board_path = args[i + 1]
+            i += 2
+        elif args[i] == "--installer" and i + 1 < len(args):
+            installer_override = args[i + 1]
+            i += 2
+        else:
+            pos.append(args[i])
+            i += 1
+    dist_dir = pos[0] if pos else "dist/x2l/winxp64"
 
     required_hwids = REQUIRED_HWIDS_XP64
     exe_name = "x2lxp64.exe"
@@ -535,11 +548,15 @@ def main() -> int:
         else:
             all_errs.extend(verify_pe_xp64(dll_path, is_exe=False, is_dll=True))
 
-    exe_path = os.path.join(dist_dir, exe_name)
+    exe_path = installer_override if installer_override else os.path.join(dist_dir, exe_name)
     if os.path.isfile(exe_path):
         all_errs.extend(verify_pe_xp64(exe_path, is_exe=True, is_dll=False))
     else:
         all_errs.append(f"Missing installer: {exe_path}")
+
+    for util_exe in sorted(glob.glob(os.path.join(dist_dir, "*.exe"))):
+        if os.path.basename(util_exe).lower() != exe_name.lower():
+            all_errs.extend(verify_pe_xp64(util_exe, is_exe=True, is_dll=False))
 
     all_errs.extend(verify_infs_xp64(dist_dir, required_hwids))
 

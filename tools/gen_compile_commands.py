@@ -57,7 +57,7 @@ X86_WIN98_COMMON = [
     f"-I{ROOT}/common/hwcore",
 ]
 
-# Open Watcom 16-bit files (not parseable by Clang)
+# Open Watcom 16-bit / VxD files (not parseable by Clang)
 WATCOM_EXCLUDES = {
     "drivers/usb_storage/usbmsc98.c",
 }
@@ -139,6 +139,34 @@ def build_entries() -> list[dict]:
             elif rel == "drivers/opengl_nt4/igfxgl_mmx.c":
                 flags.extend(["-mmmx", "-mno-sse", "-mno-sse2"])
             add(rel, flags)
+        elif rel.startswith("drivers/cpu_simd/"):
+            if rel == "drivers/cpu_simd/winsinfo.c":
+                add(rel, [
+                    "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
+                    "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
+                    "-D_X86_=1",
+                    "-isystem", "/usr/i686-w64-mingw32/include",
+                    f"-I{ROOT}/drivers/cpu_simd",
+                ])
+            elif rel == "drivers/cpu_simd/winsimd_vxd.c":
+                add(rel, [
+                    "clang", "--target=i686-w64-mingw32", "-std=gnu23", "-O2", "-Wall", "-Wextra",
+                    "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
+                    "-mno-mmx", "-mno-sse", "-mno-sse2", "-mno-80387",
+                    "-D_X86_=1", "-DWINSIMD_VXD=1",
+                    "-isystem", "/usr/i686-w64-mingw32/include",
+                    f"-I{ROOT}/drivers/cpu_simd",
+                ])
+            else:
+                add(rel, [
+                    "clang", "--target=i686-w64-mingw32", "-std=gnu23", "-O2", "-Wall", "-Wextra",
+                    "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
+                    "-mno-mmx", "-mno-sse", "-mno-sse2", "-mno-80387",
+                    "-D_X86_=1", "-DWIN2K", "-DWINNT4",
+                    "-isystem", "/usr/i686-w64-mingw32/include/ddk",
+                    "-isystem", "/usr/i686-w64-mingw32/include",
+                    f"-I{ROOT}/drivers/cpu_simd",
+                ])
         elif rel.startswith("drivers/display_igfx2k/"):
             add(rel, XP64_COMMON + [f"-I{ROOT}/drivers/display_igfx2k/inc"])
         else:
@@ -157,6 +185,8 @@ def build_entries() -> list[dict]:
         "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding",
         "-D_AMD64_=1", "-D_WIN64", "-DWINXP64",
         "-isystem", "/usr/x86_64-w64-mingw32/include",
+        f"-I{ROOT}/common",
+        f"-I{ROOT}/installer",
         f"-I{ROOT}/build/boards/x2l/winxp64",
     ])
     add("installer/instnt4.c", [
@@ -164,7 +194,17 @@ def build_entries() -> list[dict]:
         "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
         "-D_X86_=1",
         "-isystem", "/usr/i686-w64-mingw32/include",
+        f"-I{ROOT}/common",
+        f"-I{ROOT}/installer",
         f"-I{ROOT}/build/boards/x2l/nt4",
+    ])
+    add("installer/inst_universal.c", [
+        "clang", "--target=i686-w64-mingw32", "-O2", "-Wall", "-Wextra",
+        "-Wno-unused-parameter", "-fno-builtin", "-ffreestanding", "-march=i586",
+        "-D_X86_=1",
+        "-isystem", "/usr/i686-w64-mingw32/include",
+        f"-I{ROOT}/installer",
+        f"-I{ROOT}/build/boards/x2l/universal",
     ])
 
     # Host tests
@@ -201,6 +241,23 @@ def build_entries() -> list[dict]:
         "-isystem", "/usr/i686-w64-mingw32/include",
         f"-I{ROOT}/drivers/display_igfx",
         f"-I{ROOT}/drivers/display_igfx2k",
+    ])
+    add("tests/host/test_winsimd_core.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra", "-DILF_HOST_TEST=1",
+        f"-I{ROOT}/drivers/cpu_simd",
+    ])
+    add("tests/host/test_unilz.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra",
+        f"-I{ROOT}/installer",
+        f"-I{ROOT}/build/boards/x2l/universal",
+    ])
+    add("tests/host/test_cli_parse.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra",
+        f"-I{ROOT}/installer",
+    ])
+    add("tests/host/test_fat_trim.c", [
+        "clang", "-O2", "-g", "-Wall", "-Wextra",
+        f"-I{ROOT}/common",
     ])
 
     return entries

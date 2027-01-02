@@ -42,6 +42,7 @@
 #define NVME_CC_AMS_RR          (0u << 11)
 #define NVME_CC_SHN_NONE        (0u << 14)
 #define NVME_CC_SHN_NORMAL      (1u << 14)
+#define NVME_CC_SHN_MASK        (3u << 14)
 #define NVME_CC_IOSQES          (6u << 16) /* 64 bytes */
 #define NVME_CC_IOCQES          (4u << 20) /* 16 bytes */
 
@@ -52,18 +53,37 @@
 #define NVME_CSTS_SHST_CMPLT    (2u << 2)
 
 /* Admin opcodes & Feature IDs */
+#define NVME_ADMIN_DELETE_SQ    0x00u
 #define NVME_ADMIN_CREATE_SQ    0x01u
+#define NVME_ADMIN_GET_LOG_PAGE 0x02u
+#define NVME_ADMIN_DELETE_CQ    0x04u
 #define NVME_ADMIN_CREATE_CQ    0x05u
 #define NVME_ADMIN_IDENTIFY     0x06u
 #define NVME_ADMIN_SET_FEATURES 0x09u
+#define NVME_ADMIN_GET_FEATURES 0x0Au
 
+#define NVME_LOG_SMART          0x02u
+
+#define NVME_FEAT_POWER_MGMT    0x02u
 #define NVME_FEAT_VOLATILE_WC   0x06u
 #define NVME_FEAT_NUM_QUEUES    0x07u
+#define NVME_FEAT_AUTO_PST      0x0Cu
 
 /* NVM I/O opcodes */
 #define NVME_CMD_FLUSH          0x00u
 #define NVME_CMD_WRITE          0x01u
 #define NVME_CMD_READ           0x02u
+#define NVME_CMD_DSM            0x09u
+
+/* Dataset Management (TRIM / Deallocate) attributes & range descriptor */
+#define NVME_DSMGMT_AD          (1u << 2)
+#define NVME_DSM_MAX_RANGES     256u   /* 256 x 16B = 4096B (fits 1 scratch page) */
+
+typedef struct nvme_dsm_range {
+    uint32_t cattr;
+    uint32_t nlb;
+    uint64_t slba;
+} nvme_dsm_range_t;
 
 /* Geometry & queue constants */
 #define NVME_PAGE_SIZE          4096u
@@ -140,6 +160,7 @@ typedef struct nvme_dev {
     nvme_cqe_t    *iocq;
     uint8_t       *scratch_va;
     uint64_t      *prp_list_va;
+    uint64_t      *prp_list2_va;
 
     uint64_t       asq_phys;
     uint64_t       acq_phys;
@@ -147,6 +168,7 @@ typedef struct nvme_dev {
     uint64_t       iocq_phys;
     uint64_t       scratch_phys;
     uint64_t       prp_list_phys;
+    uint64_t       prp_list2_phys;
 
     uint16_t       asq_tail;
     uint16_t       acq_head;
@@ -156,9 +178,14 @@ typedef struct nvme_dev {
     uint8_t        iocq_phase;
     uint16_t       next_cid;
 
-    /* Namespace 1 geometry & cache capabilities */
+    /* Namespace 1 geometry & cache/power capabilities */
     uint8_t        ready;
     uint8_t        vwc_present;   /* 1 if Volatile Write Cache present & enabled */
+    uint8_t        dsm_supported; /* 1 if Dataset Management (TRIM/Deallocate) supported */
+    uint8_t        npss;          /* Number of Power States Support (0-based max PS) */
+    uint8_t        apsta;         /* 1 if Autonomous Power State Transitions supported */
+    uint8_t        power_state;   /* Active Power State reported by GET_FEATURES(0x02) */
+    uint32_t       hmpre;         /* Host Memory Buffer Preferred Size (4 KiB units) */
     uint32_t       nsid;
     uint64_t       total_blocks;
     uint32_t       block_size;
@@ -175,6 +202,16 @@ typedef struct nvme_dev {
     uint8_t        cq_dirty;
 } nvme_dev_t;
 
+typedef struct nvme_smart_info {
+    uint8_t  critical_warning;
+    uint8_t  avail_spare;
+    uint8_t  percent_used;
+    uint8_t  valid;
+    uint16_t temp_kelvin;
+    uint16_t rsvd;
+    uint32_t data_written_gib;
+} nvme_smart_info_t;
+
 void nvme_setup(nvme_dev_t *dev, volatile void *mmio);
 void nvme_attach_dma(nvme_dev_t *dev, void *va_4k_aligned, uint64_t phys_4k_aligned);
 void nvme_attach_dma_pages(nvme_dev_t *dev,
@@ -185,13 +222,20 @@ void nvme_attach_dma_pages(nvme_dev_t *dev,
                            void *scratch_va, uint64_t scratch_pa,
                            void *prp_va, uint64_t prp_pa,
                            uint32_t prp_entries);
+void nvme_attach_second_prp_page(nvme_dev_t *dev, void *prp2_va, uint64_t prp2_pa);
 int  nvme_init(nvme_dev_t *dev, int enable_irq);
 void nvme_shutdown(nvme_dev_t *dev);
+int  nvme_get_smart_info(nvme_dev_t *dev, nvme_smart_info_t *out);
 
 /* Multi-slot tagged queuing API (slot 0..NVME_MAX_SLOTS-1, CID = slot + 1) */
+int  nvme_submit_io_slot_ex(nvme_dev_t *dev, uint16_t slot, int is_write,
+                            uint64_t lba, uint32_t blocks,
+                            const nvme_sg_entry_t *sg, uint32_t sg_count,
+                            int ring_db);
 int  nvme_submit_io_slot(nvme_dev_t *dev, uint16_t slot, int is_write,
                          uint64_t lba, uint32_t blocks,
                          const nvme_sg_entry_t *sg, uint32_t sg_count);
+void nvme_ring_iosq_doorbell(nvme_dev_t *dev);
 int  nvme_submit_flush_slot(nvme_dev_t *dev, uint16_t slot);
 int  nvme_poll_cqe(nvme_dev_t *dev, uint16_t *slot_out, int *status_out);
 void nvme_commit_cq(nvme_dev_t *dev);
@@ -206,5 +250,7 @@ int  nvme_rw_sg_sync(nvme_dev_t *dev, int is_write, uint64_t lba, uint32_t block
                      const nvme_sg_entry_t *sg, uint32_t sg_count);
 int  nvme_rw_sync(nvme_dev_t *dev, int is_write, uint64_t lba, uint32_t blocks, void *buf);
 int  nvme_flush_sync(nvme_dev_t *dev);
+int  nvme_deallocate_ranges_sync(nvme_dev_t *dev, const nvme_dsm_range_t *ranges, uint32_t count);
+int  nvme_deallocate_sync(nvme_dev_t *dev, uint64_t lba, uint32_t blocks);
 
 #endif /* HWCORE_NVME_CORE_H */

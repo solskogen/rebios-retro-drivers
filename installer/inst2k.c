@@ -16,6 +16,8 @@
 #include <newdev.h>
 #include <stddef.h>
 #include "payload_data.h"
+#include "cli_parse.h"
+#include "nt_trim.h"
 
 #ifndef INSTALLFLAG_FORCE
 #define INSTALLFLAG_FORCE 0x00000001u
@@ -45,6 +47,7 @@
 #define ID_BTN_EXTRACT       201
 #define ID_BTN_CLOSE         IDCANCEL
 #define ID_LBL_STATUS        202
+#define ID_BTN_TRIM          203
 
 #define NUM_GROUPS           7
 
@@ -71,6 +74,9 @@ static BOOL   g_bXhciTakeover = FALSE;
 static BOOL   g_bUsbBootMode  = FALSE;
 static BOOL   g_bPrepareBoot  = FALSE;
 static BOOL   g_bIsWinXP      = FALSE;
+static BOOL   g_bRunTrim      = FALSE;
+static char   g_TrimDrive     = '\0';
+static uint32_t g_TrimMib     = 0u;
 static char   g_ExtractArg[MAX_PATH];
 
 static char   g_WinDir[MAX_PATH];
@@ -137,13 +143,6 @@ static int s_cmp_ci(const char *a, const char *b) {
     return (int)(unsigned char)to_upper_ch(*a) - (int)(unsigned char)to_upper_ch(*b);
 }
 
-static BOOL s_starts_with_ci(const char *s, const char *prefix) {
-    while (*prefix) {
-        if (to_upper_ch(*s++) != to_upper_ch(*prefix++)) return FALSE;
-    }
-    return TRUE;
-}
-
 static void u32_to_hex(DWORD v, char *out) {
     static const char hex[] = "0123456789ABCDEF";
     int i;
@@ -188,6 +187,19 @@ static void set_status(const char *text) {
         SetWindowTextA(g_hLblStatus, text);
         pump_messages();
     }
+}
+
+static BOOL run_nvme_trim(BOOL showModal) {
+    nt_trim_callbacks_t cb;
+    cb.hWnd       = g_hMainWnd;
+    cb.silent     = g_bSilent;
+    cb.title      = BOARD_SHORT_NAME;
+    cb.winDir     = g_WinDir;
+    cb.drvSysName = "nvme2k.sys";
+    cb.logLine    = log_line;
+    cb.setStatus  = set_status;
+    cb.pumpMsgs   = pump_messages;
+    return nt_trim_run(&cb, g_TrimDrive, g_TrimMib, showModal);
 }
 
 static BOOL ensure_dir(const char *path) {
@@ -478,7 +490,7 @@ static BOOL reg_write_str(HKEY root, const char *subkey, const char *valName,
 }
 
 static BOOL copy_sys_to_drivers(const char *fileName) {
-    char dstDir[MAX_PATH], dstPath[MAX_PATH];
+    char dstDir[MAX_PATH], dstPath[MAX_PATH], tmpNew[MAX_PATH];
     s_join_path(g_TmpPath, sizeof(g_TmpPath), g_StageDir, fileName);
     s_join_path(dstDir, sizeof(dstDir), g_WinDir, "SYSTEM32\\DRIVERS");
     s_join_path(dstPath, sizeof(dstPath), dstDir, fileName);
@@ -487,6 +499,17 @@ static BOOL copy_sys_to_drivers(const char *fileName) {
         s_copy(g_LineBuf, sizeof(g_LineBuf), "  Copied ");
         s_cat(g_LineBuf, sizeof(g_LineBuf), fileName);
         s_cat(g_LineBuf, sizeof(g_LineBuf), " -> SYSTEM32\\DRIVERS");
+        log_line(g_LineBuf);
+        return TRUE;
+    }
+    /* If already loaded/locked in memory, queue atomic reboot replacement */
+    s_copy(tmpNew, sizeof(tmpNew), dstPath);
+    s_cat(tmpNew, sizeof(tmpNew), ".new");
+    SetFileAttributesA(tmpNew, FILE_ATTRIBUTE_NORMAL);
+    if (CopyFileA(g_TmpPath, tmpNew, FALSE) &&
+        MoveFileExA(tmpNew, dstPath, MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING)) {
+        s_copy(g_LineBuf, sizeof(g_LineBuf), "  Queued reboot update for ");
+        s_cat(g_LineBuf, sizeof(g_LineBuf), fileName);
         log_line(g_LineBuf);
         return TRUE;
     } else {
@@ -498,6 +521,36 @@ static BOOL copy_sys_to_drivers(const char *fileName) {
         s_cat(g_LineBuf, sizeof(g_LineBuf), hexBuf);
         log_line(g_LineBuf);
         return FALSE;
+    }
+}
+
+static void install_winsimd_service(BOOL *pNeedReboot) {
+    static const char kSvcKey[] = "SYSTEM\\CurrentControlSet\\Services\\winsimd";
+    unsigned int i;
+    BOOL hasWinsimd = FALSE;
+
+    for (i = 0; i < PAYLOAD_COUNT; i++) {
+        if (s_cmp_ci(g_PayloadEntries[i].name, "winsimd2k.sys") == 0) {
+            hasWinsimd = TRUE;
+            break;
+        }
+    }
+    if (!hasWinsimd) return;
+
+    log_line("--- Installing CPU SIMD Enabler & Context Guard (winsimd2k.sys) ---");
+    if (!copy_sys_to_drivers("winsimd2k.sys")) {
+        return;
+    }
+    if (reg_write_dword(HKEY_LOCAL_MACHINE, kSvcKey, "Type", 1u) &&
+        reg_write_dword(HKEY_LOCAL_MACHINE, kSvcKey, "Start", 1u) &&
+        reg_write_dword(HKEY_LOCAL_MACHINE, kSvcKey, "ErrorControl", 1u) &&
+        reg_write_str(HKEY_LOCAL_MACHINE, kSvcKey, "Group", REG_SZ, "Base") &&
+        reg_write_str(HKEY_LOCAL_MACHINE, kSvcKey, "ImagePath", REG_EXPAND_SZ,
+                      "system32\\drivers\\winsimd2k.sys")) {
+        if (pNeedReboot) *pNeedReboot = TRUE;
+        log_line("  OK: Services\\winsimd (Start=1, Base); winsinfo.exe staged");
+    } else {
+        log_line("  WARN: failed registering Services\\winsimd");
     }
 }
 
@@ -664,9 +717,10 @@ static BOOL run_install(unsigned int groupMask, BOOL xhciTakeover, BOOL prepareB
         register_safeboot_storage();
     }
 
-    /* Pass 1: Chipset & PCIe Root Ports (so secondary PCI buses enumerate first) */
+    /* Pass 1: Chipset, CPU SIMD & PCIe Root Ports (so secondary PCI buses enumerate first) */
     if (groupMask & GRP_CHIPSET) {
-        set_status("Installing chipset & PCIe bridges...");
+        set_status("Installing chipset, CPU SIMD & PCIe bridges...");
+        install_winsimd_service(&needReboot);
         install_pass(GRP_CHIPSET, &needReboot);
     }
 
@@ -754,7 +808,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                    16, y, 540, 150, hWnd, (HMENU)(UINT_PTR)ID_EDIT_LOG, NULL, NULL);
         y += 160;
         CreateWindowA("BUTTON", "Install", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                      256, y, 108, 26, hWnd, (HMENU)(UINT_PTR)ID_BTN_INSTALL, NULL, NULL);
+                      160, y, 104, 26, hWnd, (HMENU)(UINT_PTR)ID_BTN_INSTALL, NULL, NULL);
+        CreateWindowA("BUTTON", "&TRIM SSD", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      272, y, 92, 26, hWnd, (HMENU)(UINT_PTR)ID_BTN_TRIM, NULL, NULL);
         CreateWindowA("BUTTON", "Extract...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                       372, y, 88, 26, hWnd, (HMENU)(UINT_PTR)ID_BTN_EXTRACT, NULL, NULL);
         CreateWindowA("BUTTON", "Close", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
@@ -781,8 +837,20 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             g_bBusy = TRUE;
             EnableWindow(GetDlgItem(hWnd, ID_BTN_INSTALL), FALSE);
+            EnableWindow(GetDlgItem(hWnd, ID_BTN_TRIM), FALSE);
             run_install(mask, take, prep);
             EnableWindow(GetDlgItem(hWnd, ID_BTN_INSTALL), TRUE);
+            EnableWindow(GetDlgItem(hWnd, ID_BTN_TRIM), TRUE);
+            g_bBusy = FALSE;
+            return 0;
+        }
+        if (id == ID_BTN_TRIM) {
+            g_bBusy = TRUE;
+            EnableWindow(GetDlgItem(hWnd, ID_BTN_INSTALL), FALSE);
+            EnableWindow(GetDlgItem(hWnd, ID_BTN_TRIM), FALSE);
+            (void)run_nvme_trim(TRUE);
+            EnableWindow(GetDlgItem(hWnd, ID_BTN_INSTALL), TRUE);
+            EnableWindow(GetDlgItem(hWnd, ID_BTN_TRIM), TRUE);
             g_bBusy = FALSE;
             return 0;
         }
@@ -812,44 +880,58 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 static void parse_cmdline(const char *cmd) {
-    const char *p = cmd;
-    while (*p) {
-        char tok[MAX_PATH];
-        size_t n = 0;
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-        if (*p == '"') {
-            p++;
-            while (*p && *p != '"' && n + 1 < sizeof(tok)) tok[n++] = *p++;
-            if (*p == '"') p++;
-        } else {
-            while (*p && *p != ' ' && *p != '\t' && n + 1 < sizeof(tok)) tok[n++] = *p++;
-        }
-        tok[n] = '\0';
-        if (s_cmp_ci(tok, "/S") == 0 || s_cmp_ci(tok, "/SILENT") == 0) {
+    const char *p = cli_skip_argv0(cmd);
+    char tok[MAX_PATH];
+    BOOL expectExtractDir = FALSE;
+
+    while (cli_next_token(&p, tok, sizeof(tok))) {
+        const char *val = NULL;
+        if (cli_match_switch(tok, "S") || cli_match_switch(tok, "SILENT")) {
             g_bSilent = TRUE;
-        } else if (s_cmp_ci(tok, "/NOREBOOT") == 0) {
+            expectExtractDir = FALSE;
+        } else if (cli_match_switch(tok, "NOREBOOT")) {
             g_bNoReboot = TRUE;
-        } else if (s_cmp_ci(tok, "/NOIGFX") == 0) {
+            expectExtractDir = FALSE;
+        } else if (cli_match_switch(tok, "NOIGFX")) {
             g_bNoIgfx = TRUE;
-        } else if (s_cmp_ci(tok, "/XHCITAKEOVER") == 0) {
+            expectExtractDir = FALSE;
+        } else if (cli_match_switch(tok, "XHCITAKEOVER")) {
             g_bXhciTakeover = TRUE;
-        } else if (s_cmp_ci(tok, "/PREPAREBOOT") == 0) {
+            expectExtractDir = FALSE;
+        } else if (cli_match_switch(tok, "PREPAREBOOT")) {
             g_bPrepareBoot = TRUE;
             g_bXhciTakeover = TRUE;
-        } else if (s_starts_with_ci(tok, "/EXTRACT:")) {
-            s_copy(g_ExtractArg, sizeof(g_ExtractArg), tok + 9);
-        } else if (s_cmp_ci(tok, "/?") == 0 || s_cmp_ci(tok, "/H") == 0) {
+            expectExtractDir = FALSE;
+        } else if (nt_trim_parse_switch(tok, &g_bRunTrim, &g_TrimDrive, &g_TrimMib)) {
+            expectExtractDir = FALSE;
+        } else if (cli_match_switch_val(tok, "EXTRACT", &val) ||
+                   cli_match_switch_val(tok, "UNPACK", &val)) {
+            if (val && val[0]) {
+                s_copy(g_ExtractArg, sizeof(g_ExtractArg), val);
+                expectExtractDir = FALSE;
+            } else {
+                expectExtractDir = TRUE;
+            }
+        } else if (cli_match_switch(tok, "EXTRACT") || cli_match_switch(tok, "UNPACK")) {
+            expectExtractDir = TRUE;
+        } else if (cli_match_switch(tok, "?") ||
+                   cli_match_switch(tok, "H") ||
+                   cli_match_switch(tok, "HELP")) {
             MessageBoxA(NULL,
                         BOARD_EXE_NAME " - " BOARD_TITLE "\n\n"
-                        "/S, /SILENT      Unattended install\n"
-                        "/NOREBOOT        Skip reboot prompt\n"
-                        "/NOIGFX          Skip Display driver (igfx2k.sys + igfx2kd.dll)\n"
-                        "/XHCITAKEOVER    " BOARD_XHCI_HELP "\n"
-                        "/PREPAREBOOT     " BOARD_PREP_HELP "\n"
-                        "/EXTRACT:<dir>   Extract embedded drivers & INFs only",
+                        "/S, /SILENT            Unattended install\n"
+                        "/NOREBOOT              Skip reboot prompt\n"
+                        "/NOIGFX                Skip Display driver (igfx2k.sys + igfx2kd.dll)\n"
+                        "/XHCITAKEOVER          " BOARD_XHCI_HELP "\n"
+                        "/PREPAREBOOT           " BOARD_PREP_HELP "\n"
+                        "/TRIM[:<ALL|Drv:|MiB>] Deallocate unused NTFS/FAT16/FAT32 NVMe blocks (0 bulk writes)\n"
+                        "/EXTRACT:<dir>         Extract embedded drivers & INFs only\n"
+                        "/?, /H, /HELP          Show this help (all switches are case-insensitive)",
                         "Usage", MB_ICONINFORMATION);
             ExitProcess(0);
+        } else if (expectExtractDir && cli_strip_switch_prefix(tok) == NULL && g_ExtractArg[0] == '\0') {
+            s_copy(g_ExtractArg, sizeof(g_ExtractArg), tok);
+            expectExtractDir = FALSE;
         }
     }
 }
@@ -860,32 +942,60 @@ void __stdcall WinMainCRTStartup(void) {
     MSG msg;
     char logPath[MAX_PATH];
 
+    parse_cmdline(GetCommandLineA());
+    if (g_ExtractArg[0]) {
+        BOOL ok = extract_payload(g_ExtractArg, GRP_ALL, g_bXhciTakeover, FALSE);
+        ExitProcess(ok ? 0 : 1);
+    }
+
     osv.dwOSVersionInfoSize = sizeof(osv);
 #ifdef WINXP64
     if (!GetVersionExA(&osv) || osv.dwPlatformId != VER_PLATFORM_WIN32_NT ||
         !(osv.dwMajorVersion > 5 || (osv.dwMajorVersion == 5 && osv.dwMinorVersion >= 2))) {
-        MessageBoxA(NULL,
-                    "This installer is for Windows XP Professional x64 Edition (NT 5.2+ AMD64).\n"
-                    "On 32-bit Windows 2000/XP, run " BOARD_WIN2K_EXE_NAME ". "
-                    "On Windows 98/98SE, run " BOARD_WIN98_EXE_NAME ".",
-                    BOARD_SHORT_NAME, MB_ICONERROR);
+        if (!g_bSilent) {
+            MessageBoxA(NULL,
+                        "This installer (" BOARD_EXE_NAME ") is for Windows XP Professional x64 Edition (NT 5.2+ AMD64).\n\n"
+                        "On 32-bit Windows 2000 / XP, run " BOARD_WIN2K_EXE_NAME ".\n"
+                        "On Windows NT 4.0, run " BOARD_NT4_EXE_NAME ".\n"
+                        "On Windows 98 / 98SE / Me, run " BOARD_WIN98_EXE_NAME ".",
+                        BOARD_SHORT_NAME, MB_ICONERROR);
+        }
         ExitProcess(1);
     }
     g_bIsWinXP = TRUE;
 #else
     if (!GetVersionExA(&osv) || osv.dwPlatformId != VER_PLATFORM_WIN32_NT || osv.dwMajorVersion < 5) {
-        MessageBoxA(NULL,
-                    "This installer is for Windows 2000 SP4 / Windows XP (32-bit, NT 5.0+).\n"
-                    "On Windows 98 / 98SE, please run " BOARD_WIN98_EXE_NAME " instead.",
-                    BOARD_SHORT_NAME, MB_ICONERROR);
+        if (!g_bSilent) {
+            MessageBoxA(NULL,
+                        "This installer (" BOARD_EXE_NAME ") is for Windows 2000 SP4 / Windows XP (32-bit, NT 5.0+).\n\n"
+                        "On Windows NT 4.0, please run " BOARD_NT4_EXE_NAME " instead.\n"
+                        "On Windows 98 / 98SE / Me, please run " BOARD_WIN98_EXE_NAME " instead.",
+                        BOARD_SHORT_NAME, MB_ICONERROR);
+        }
         ExitProcess(1);
+    }
+    {
+        typedef BOOL (WINAPI *PFN_ISWOW64PROCESS)(HANDLE, PBOOL);
+        HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+        PFN_ISWOW64PROCESS pIsWow64 = hK32
+            ? (PFN_ISWOW64PROCESS)(void *)GetProcAddress(hK32, "IsWow64Process")
+            : NULL;
+        BOOL isWow64 = FALSE;
+        if (pIsWow64 && pIsWow64(GetCurrentProcess(), &isWow64) && isWow64) {
+            if (!g_bSilent) {
+                MessageBoxA(NULL,
+                            "This installer (" BOARD_EXE_NAME ") is for 32-bit Windows 2000 / XP only.\n\n"
+                            "You are running 64-bit Windows XP x64 Edition. Please run " BOARD_WINXP64_EXE_NAME " instead.",
+                            BOARD_SHORT_NAME, MB_ICONERROR);
+            }
+            ExitProcess(1);
+        }
     }
     if (osv.dwMajorVersion > 5 || (osv.dwMajorVersion == 5 && osv.dwMinorVersion >= 1)) {
         g_bIsWinXP = TRUE;
     }
 #endif
 
-    parse_cmdline(GetCommandLineA());
     if (detect_usb_boot_mode()) {
         g_bUsbBootMode = TRUE;
         g_bXhciTakeover = TRUE;
@@ -895,14 +1005,15 @@ void __stdcall WinMainCRTStartup(void) {
     s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, BOARD_STAGE_DIR);
     ensure_dir(g_StageDir);
 
-    if (g_ExtractArg[0]) {
-        BOOL ok = extract_payload(g_ExtractArg, GRP_ALL, g_bXhciTakeover, FALSE);
-        ExitProcess(ok ? 0 : 1);
-    }
-
     s_join_path(logPath, sizeof(logPath), g_StageDir, "INSTALL.LOG");
     g_hLogFile = CreateFileA(logPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    if (g_bRunTrim) {
+        BOOL ok = run_nvme_trim(!g_bSilent);
+        if (g_hLogFile != INVALID_HANDLE_VALUE) CloseHandle(g_hLogFile);
+        ExitProcess(ok ? 0u : 1u);
+    }
 
     if (g_bSilent) {
         unsigned int mask = GRP_ALL;

@@ -117,18 +117,11 @@ DIST_INFS2K   := $(addprefix $(DIST2K)/,$(notdir $(INF_SRCS2K)))
 DIST_INFSXP64 := $(addprefix $(DISTXP64)/,$(notdir $(INF_SRCSXP64)))
 DIST_INFSNT4  := $(addprefix $(DISTNT4)/,$(notdir $(INF_SRCSNT4)))
 
-# Board registry: <board_id> -> installer names (must match boards/<board_id>.json)
+# Board registry: <board_id> -> single universal multi-OS installer name (must match boards/<board_id>.json)
 BOARDS := x2l lpiota
 
-EXE98_x2l      := x2l98.exe
-EXE2K_x2l      := x2l2k.exe
-EXEXP64_x2l    := x2lxp64.exe
-EXENT4_x2l     := x2lnt4.exe
-
-EXE98_lpiota   := lpiota98.exe
-EXE2K_lpiota   := lpiota2k.exe
-EXEXP64_lpiota := lpiotaxp64.exe
-EXENT4_lpiota  := lpiotant4.exe
+EXE_x2l    := x2l.exe
+EXE_lpiota := lpiota.exe
 
 .PHONY: all drivers drivers-win98 drivers-win2k drivers-winxp64 drivers-nt4 \
         win98 win2k winxp64 nt4 clean dirs dirs2k dirsxp64 dirsnt4 \
@@ -240,18 +233,17 @@ $(BUILD)/boards/$(1)/win98/payload_data.c: boards/$(1).json $(TARGETS) $(DIST_IN
 $(BUILD)/boards/$(1)/win98/payload_data.o: $(BUILD)/boards/$(1)/win98/payload_data.c
 	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win98 -c $$< -o $$@
 
-$(BUILD)/boards/$(1)/win98/inst98.o: installer/inst98.c $(BUILD)/boards/$(1)/win98/payload_data.c
+$(BUILD)/boards/$(1)/win98/inst98.o: installer/inst98.c installer/cli_parse.h common/nvme98_prof.h common/fat_trim.h $(BUILD)/boards/$(1)/win98/payload_data.c
 	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win98 -c $$< -o $$@
 
-$(DIST_ROOT)/$(1)/win98/$(EXE98_$(1)): $(BUILD)/boards/$(1)/win98/inst98.o $(BUILD)/boards/$(1)/win98/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
-	@mkdir -p $(DIST_ROOT)/$(1)/win98
+$(BUILD)/boards/$(1)/win98/inst98.exe: $(BUILD)/boards/$(1)/win98/inst98.o $(BUILD)/boards/$(1)/win98/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
 	$(CC) -nostdlib -Wl,--subsystem,windows:4.0 -Wl,--entry,_WinMainCRTStartup@0 -Wl,--strip-debug \
 		$(BUILD)/boards/$(1)/win98/inst98.o $(BUILD)/boards/$(1)/win98/payload_data.o $(CRT_OBJ) \
 		-lkernel32 -luser32 -lgdi32 -ladvapi32 -o $$@
 	$(PYTHON) tools/pe_fixup.py --gui $$@
 
-$(1)-win98: drivers-win98 $(DIST_ROOT)/$(1)/win98/$(EXE98_$(1))
-	$(PYTHON) tools/verify_win98.py --board boards/$(1).json $(DIST_ROOT)/$(1)/win98
+$(1)-win98: drivers-win98 $(BUILD)/boards/$(1)/win98/inst98.exe
+	$(PYTHON) tools/verify_win98.py --board boards/$(1).json --installer $(BUILD)/boards/$(1)/win98/inst98.exe $(DIST_ROOT)/$(1)/win98
 
 $(BUILD)/boards/$(1)/win2k/payload_data.c: boards/$(1).json $(TARGETS2K) $(DIST_INFS2K) installer/pack_payload.py | dirs2k
 	@mkdir -p $(BUILD)/boards/$(1)/win2k $(DIST_ROOT)/$(1)/win2k
@@ -260,18 +252,17 @@ $(BUILD)/boards/$(1)/win2k/payload_data.c: boards/$(1).json $(TARGETS2K) $(DIST_
 $(BUILD)/boards/$(1)/win2k/payload_data.o: $(BUILD)/boards/$(1)/win2k/payload_data.c
 	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win2k -c $$< -o $$@
 
-$(BUILD)/boards/$(1)/win2k/inst2k.o: installer/inst2k.c $(BUILD)/boards/$(1)/win2k/payload_data.c
-	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/win2k -c $$< -o $$@
+$(BUILD)/boards/$(1)/win2k/inst2k.o: installer/inst2k.c installer/cli_parse.h installer/nt_trim.h common/fat_trim.h $(BUILD)/boards/$(1)/win2k/payload_data.c
+	$(CC) $(CFLAGS_APP) -Icommon -Iinstaller -I$(BUILD)/boards/$(1)/win2k -c $$< -o $$@
 
-$(DIST_ROOT)/$(1)/win2k/$(EXE2K_$(1)): $(BUILD)/boards/$(1)/win2k/inst2k.o $(BUILD)/boards/$(1)/win2k/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
-	@mkdir -p $(DIST_ROOT)/$(1)/win2k
+$(BUILD)/boards/$(1)/win2k/inst2k.exe: $(BUILD)/boards/$(1)/win2k/inst2k.o $(BUILD)/boards/$(1)/win2k/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
 	$(CC) -nostdlib -Wl,--subsystem,windows:5.0 -Wl,--entry,_WinMainCRTStartup@0 -Wl,--strip-debug \
 		$(BUILD)/boards/$(1)/win2k/inst2k.o $(BUILD)/boards/$(1)/win2k/payload_data.o $(CRT_OBJ) \
 		-lkernel32 -luser32 -lgdi32 -ladvapi32 -lsetupapi -lnewdev -o $$@
 	$(PYTHON) tools/pe_fixup.py --win2k --gui $$@
 
-$(1)-win2k: drivers-win2k $(DIST_ROOT)/$(1)/win2k/$(EXE2K_$(1))
-	$(PYTHON) tools/verify_win2k.py --board boards/$(1).json $(DIST_ROOT)/$(1)/win2k
+$(1)-win2k: drivers-win2k $(BUILD)/boards/$(1)/win2k/inst2k.exe
+	$(PYTHON) tools/verify_win2k.py --board boards/$(1).json --installer $(BUILD)/boards/$(1)/win2k/inst2k.exe $(DIST_ROOT)/$(1)/win2k
 
 $(BUILD)/boards/$(1)/winxp64/payload_data.c: boards/$(1).json $(TARGETSXP64) $(DIST_INFSXP64) installer/pack_payload.py | dirsxp64
 	@mkdir -p $(BUILD)/boards/$(1)/winxp64 $(DIST_ROOT)/$(1)/winxp64
@@ -280,18 +271,17 @@ $(BUILD)/boards/$(1)/winxp64/payload_data.c: boards/$(1).json $(TARGETSXP64) $(D
 $(BUILD)/boards/$(1)/winxp64/payload_data.o: $(BUILD)/boards/$(1)/winxp64/payload_data.c
 	$(CC64) $(CFLAGS_APPXP64) -I$(BUILD)/boards/$(1)/winxp64 -c $$< -o $$@
 
-$(BUILD)/boards/$(1)/winxp64/instxp64.o: installer/inst2k.c $(BUILD)/boards/$(1)/winxp64/payload_data.c
-	$(CC64) $(CFLAGS_APPXP64) -I$(BUILD)/boards/$(1)/winxp64 -c $$< -o $$@
+$(BUILD)/boards/$(1)/winxp64/instxp64.o: installer/inst2k.c installer/cli_parse.h installer/nt_trim.h common/fat_trim.h $(BUILD)/boards/$(1)/winxp64/payload_data.c
+	$(CC64) $(CFLAGS_APPXP64) -Icommon -Iinstaller -I$(BUILD)/boards/$(1)/winxp64 -c $$< -o $$@
 
-$(DIST_ROOT)/$(1)/winxp64/$(EXEXP64_$(1)): $(BUILD)/boards/$(1)/winxp64/instxp64.o $(BUILD)/boards/$(1)/winxp64/payload_data.o $(CRT_OBJ_XP64) tools/pe_fixup.py
-	@mkdir -p $(DIST_ROOT)/$(1)/winxp64
+$(BUILD)/boards/$(1)/winxp64/instxp64.exe: $(BUILD)/boards/$(1)/winxp64/instxp64.o $(BUILD)/boards/$(1)/winxp64/payload_data.o $(CRT_OBJ_XP64) tools/pe_fixup.py
 	$(CC64) -nostdlib -Wl,--subsystem,windows:5.2 -Wl,--entry,WinMainCRTStartup -Wl,--strip-debug \
 		$(BUILD)/boards/$(1)/winxp64/instxp64.o $(BUILD)/boards/$(1)/winxp64/payload_data.o $(CRT_OBJ_XP64) \
 		-lkernel32 -luser32 -lgdi32 -ladvapi32 -lsetupapi -lnewdev -o $$@
 	$(PYTHON) tools/pe_fixup.py --winxp64 --gui $$@
 
-$(1)-winxp64: drivers-winxp64 $(DIST_ROOT)/$(1)/winxp64/$(EXEXP64_$(1))
-	$(PYTHON) tools/verify_winxp64.py --board boards/$(1).json $(DIST_ROOT)/$(1)/winxp64
+$(1)-winxp64: drivers-winxp64 $(BUILD)/boards/$(1)/winxp64/instxp64.exe
+	$(PYTHON) tools/verify_winxp64.py --board boards/$(1).json --installer $(BUILD)/boards/$(1)/winxp64/instxp64.exe $(DIST_ROOT)/$(1)/winxp64
 
 $(BUILD)/boards/$(1)/nt4/payload_data.c: boards/$(1).json $(TARGETSNT4) $(DIST_INFSNT4) installer/pack_payload.py | dirsnt4
 	@mkdir -p $(BUILD)/boards/$(1)/nt4 $(DIST_ROOT)/$(1)/nt4
@@ -300,20 +290,43 @@ $(BUILD)/boards/$(1)/nt4/payload_data.c: boards/$(1).json $(TARGETSNT4) $(DIST_I
 $(BUILD)/boards/$(1)/nt4/payload_data.o: $(BUILD)/boards/$(1)/nt4/payload_data.c
 	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/nt4 -c $$< -o $$@
 
-$(BUILD)/boards/$(1)/nt4/instnt4.o: installer/instnt4.c $(BUILD)/boards/$(1)/nt4/payload_data.c
-	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/nt4 -c $$< -o $$@
+$(BUILD)/boards/$(1)/nt4/instnt4.o: installer/instnt4.c installer/cli_parse.h installer/nt_trim.h common/fat_trim.h $(BUILD)/boards/$(1)/nt4/payload_data.c
+	$(CC) $(CFLAGS_APP) -Icommon -Iinstaller -I$(BUILD)/boards/$(1)/nt4 -c $$< -o $$@
 
-$(DIST_ROOT)/$(1)/nt4/$(EXENT4_$(1)): $(BUILD)/boards/$(1)/nt4/instnt4.o $(BUILD)/boards/$(1)/nt4/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
-	@mkdir -p $(DIST_ROOT)/$(1)/nt4
+$(BUILD)/boards/$(1)/nt4/instnt4.exe: $(BUILD)/boards/$(1)/nt4/instnt4.o $(BUILD)/boards/$(1)/nt4/payload_data.o $(CRT_OBJ) tools/pe_fixup.py
 	$(CC) -nostdlib -Wl,--subsystem,windows:4.0 -Wl,--entry,_WinMainCRTStartup@0 -Wl,--strip-debug \
 		$(BUILD)/boards/$(1)/nt4/instnt4.o $(BUILD)/boards/$(1)/nt4/payload_data.o $(CRT_OBJ) \
 		-lkernel32 -luser32 -lgdi32 -ladvapi32 -o $$@
 	$(PYTHON) tools/pe_fixup.py --gui $$@
 
-$(1)-nt4: drivers-nt4 $(DIST_ROOT)/$(1)/nt4/$(EXENT4_$(1))
-	$(PYTHON) tools/verify_nt4.py --board boards/$(1).json $(DIST_ROOT)/$(1)/nt4
+$(1)-nt4: drivers-nt4 $(BUILD)/boards/$(1)/nt4/instnt4.exe
+	$(PYTHON) tools/verify_nt4.py --board boards/$(1).json --installer $(BUILD)/boards/$(1)/nt4/instnt4.exe $(DIST_ROOT)/$(1)/nt4
 
-$(1): $(1)-win98 $(1)-win2k $(1)-winxp64 $(1)-nt4
+$(BUILD)/boards/$(1)/universal/universal_payload.c: boards/$(1).json $(BUILD)/boards/$(1)/win98/inst98.exe $(BUILD)/boards/$(1)/nt4/instnt4.exe $(BUILD)/boards/$(1)/win2k/inst2k.exe $(BUILD)/boards/$(1)/winxp64/instxp64.exe installer/pack_universal.py
+	@mkdir -p $(BUILD)/boards/$(1)/universal
+	$(PYTHON) installer/pack_universal.py --board boards/$(1).json \
+		$(BUILD)/boards/$(1)/win98/inst98.exe \
+		$(BUILD)/boards/$(1)/nt4/instnt4.exe \
+		$(BUILD)/boards/$(1)/win2k/inst2k.exe \
+		$(BUILD)/boards/$(1)/winxp64/instxp64.exe \
+		$(BUILD)/boards/$(1)/universal/universal_payload.h $$@
+
+$(BUILD)/boards/$(1)/universal/universal_payload.o: $(BUILD)/boards/$(1)/universal/universal_payload.c
+	$(CC) $(CFLAGS_APP) -I$(BUILD)/boards/$(1)/universal -c $$< -o $$@
+
+$(BUILD)/boards/$(1)/universal/inst_universal.o: installer/inst_universal.c installer/unilz.h installer/cli_parse.h $(BUILD)/boards/$(1)/universal/universal_payload.c
+	$(CC) $(CFLAGS_APP) -Iinstaller -I$(BUILD)/boards/$(1)/universal -c $$< -o $$@
+
+$(DIST_ROOT)/$(1)/$(EXE_$(1)): $(BUILD)/boards/$(1)/universal/inst_universal.o $(BUILD)/boards/$(1)/universal/universal_payload.o $(CRT_OBJ) tools/pe_fixup.py
+	@mkdir -p $(DIST_ROOT)/$(1)
+	$(CC) -nostdlib -Wl,--subsystem,windows:4.0 -Wl,--entry,_WinMainCRTStartup@0 -Wl,--strip-debug \
+		$(BUILD)/boards/$(1)/universal/inst_universal.o $(BUILD)/boards/$(1)/universal/universal_payload.o $(CRT_OBJ) \
+		-lkernel32 -luser32 -o $$@
+	$(PYTHON) tools/pe_fixup.py --gui $$@
+
+$(1): $(1)-win98 $(1)-win2k $(1)-winxp64 $(1)-nt4 $(DIST_ROOT)/$(1)/$(EXE_$(1))
+	$(PYTHON) tools/verify_win98.py --exe-only $(DIST_ROOT)/$(1)/$(EXE_$(1))
+	$(PYTHON) tools/verify_nt4.py --exe-only $(DIST_ROOT)/$(1)/$(EXE_$(1))
 endef
 
 $(foreach b,$(BOARDS),$(eval $(call BOARD_RULES,$(b))))
@@ -331,7 +344,7 @@ HOST_VMHAL_CFLAGS := -m32 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -fs
                      -DDisableThreadLibraryCalls=mock_DisableThreadLibraryCalls \
                      -isystem /usr/i686-w64-mingw32/include -Idrivers/display_igfx -Idrivers/display_igfx2k
 
-host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
+host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o $(BUILD)/boards/x2l/universal/universal_payload.c
 	@mkdir -p $(BUILD)/host_tests
 	$(HOST_CC) $(HOST_CFLAGS) -Idrivers/display_igfx2k tests/host/test_d3d_rast.c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILD)/host_tests/test_d3d_rast
 	$(BUILD)/host_tests/test_d3d_rast
@@ -351,6 +364,14 @@ host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
 	$(BUILD)/host_tests/test_nvme_core
 	$(HOST_CC) $(HOST_VMHAL_CFLAGS) tests/host/test_vmhal9x.c drivers/display_igfx/vmhal9x.c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILD)/host_tests/test_vmhal9x
 	$(BUILD)/host_tests/test_vmhal9x
+	$(HOST_CC) $(HOST_CFLAGS) -pthread -DILF_HOST_TEST=1 -Idrivers/cpu_simd tests/host/test_winsimd_core.c drivers/cpu_simd/core.c drivers/cpu_simd/ctxguard.c -o $(BUILD)/host_tests/test_winsimd_core
+	$(BUILD)/host_tests/test_winsimd_core
+	$(HOST_CC) $(HOST_CFLAGS) -Iinstaller -I$(BUILD)/boards/x2l/universal tests/host/test_unilz.c $(BUILD)/boards/x2l/universal/universal_payload.c -o $(BUILD)/host_tests/test_unilz
+	$(BUILD)/host_tests/test_unilz
+	$(HOST_CC) $(HOST_CFLAGS) -Iinstaller tests/host/test_cli_parse.c -o $(BUILD)/host_tests/test_cli_parse
+	$(BUILD)/host_tests/test_cli_parse
+	$(HOST_CC) $(HOST_CFLAGS) -Icommon tests/host/test_fat_trim.c -o $(BUILD)/host_tests/test_fat_trim
+	$(BUILD)/host_tests/test_fat_trim
 	$(PYTHON) tools/verify_abi.py
 	$(PYTHON) tools/verify_manifests.py
 
@@ -358,7 +379,7 @@ host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
 qemu-tests:
 	$(MAKE) -C tests/qemu check
 
-compile_commands.json: $(NDIS_FIX) $(NDIS_FIX_XP64) $(BUILD)/boards/x2l/win98/payload_data.c $(BUILD)/boards/x2l/winxp64/payload_data.c $(BUILD)/boards/x2l/nt4/payload_data.c tools/gen_compile_commands.py
+compile_commands.json: $(NDIS_FIX) $(NDIS_FIX_XP64) $(BUILD)/boards/x2l/win98/payload_data.c $(BUILD)/boards/x2l/winxp64/payload_data.c $(BUILD)/boards/x2l/nt4/payload_data.c $(BUILD)/boards/x2l/universal/universal_payload.c tools/gen_compile_commands.py
 	$(PYTHON) tools/gen_compile_commands.py $@
 
 analyze: compile_commands.json tools/analyze.py

@@ -73,6 +73,13 @@ static inline void osal_mb(void) { __asm__ __volatile__("mfence" ::: "memory"); 
 static inline void osal_mb(void) { __asm__ __volatile__("lock; addl $0,0(%%esp)" ::: "memory"); }
 #endif
 
+/* Short spin-wait hint for tight polling loops before falling back to osal_udelay(). */
+#if defined(_WIN64) || defined(__x86_64__) || defined(__i386__) || defined(_X86_)
+static inline void osal_cpu_pause(void) { __asm__ __volatile__("pause" ::: "memory"); }
+#else
+static inline void osal_cpu_pause(void) { }
+#endif
+
 /* ---- x86 Port I/O ------------------------------------------------------- */
 
 static inline uint8_t osal_in8(uint16_t port) {

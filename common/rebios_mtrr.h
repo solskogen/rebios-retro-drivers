@@ -78,7 +78,7 @@ static __inline unsigned long rebios_mtrr_entry_mask_hi(
 	return phys_mask_hi;
 }
 
-static int rebios_mtrr_append_range(
+REBIOS_MTRR_INLINE int rebios_mtrr_append_range(
 	unsigned long start,
 	unsigned long end,
 	unsigned long type,
@@ -130,7 +130,7 @@ static int rebios_mtrr_append_range(
 	return 1;
 }
 
-static int rebios_mtrr_append_high_wb(
+REBIOS_MTRR_INLINE int rebios_mtrr_append_high_wb(
 	unsigned long high_end_4g,
 	unsigned long phys_mask_hi,
 	rebios_mtrr_plan_t *p,
@@ -173,7 +173,7 @@ static int rebios_mtrr_append_high_wb(
 	return 1;
 }
 
-static int rebios_mtrr_solve_ex(
+REBIOS_MTRR_INLINE int rebios_mtrr_solve_ex(
 	unsigned long tolud,
 	unsigned long fb_base,
 	unsigned long cov,
@@ -255,7 +255,7 @@ REBIOS_MTRR_INLINE int rebios_mtrr_solve(
 	return rebios_mtrr_solve_ex(tolud, fb_base, cov, var_cnt, 0UL, 0UL, best);
 }
 
-static int rebios_mtrr_solve_with_fallback_ex(
+REBIOS_MTRR_INLINE int rebios_mtrr_solve_with_fallback_ex(
 	unsigned long tolud,
 	unsigned long fb_base,
 	unsigned long fb_size,

@@ -119,18 +119,20 @@ def check_makefile_sync(boards: dict[str, dict]) -> list[str]:
         errs.append(f"Makefile BOARDS={sorted(mk_boards)} != boards/*.json={sorted(boards.keys())}")
 
     for bid, b in boards.items():
-        for var, os_key in (
-            (f"EXE98_{bid}", "win98"),
-            (f"EXE2K_{bid}", "win2k"),
-            (f"EXEXP64_{bid}", "winxp64"),
-            (f"EXENT4_{bid}", "nt4"),
-        ):
-            vm = re.search(rf"^{re.escape(var)}\s*:=\s*(\S+)$", mk, re.MULTILINE)
-            expected = b["os"][os_key]["exe_name"]
-            if not vm:
-                errs.append(f"Makefile missing {var}")
-            elif vm.group(1) != expected:
-                errs.append(f"Makefile {var}={vm.group(1)} != boards/{bid}.json ({expected})")
+        var = f"EXE_{bid}"
+        vm = re.search(rf"^{re.escape(var)}\s*:=\s*(\S+)$", mk, re.MULTILINE)
+        expected = b.get("exe_name", "")
+        if not expected:
+            errs.append(f"boards/{bid}.json missing top-level exe_name")
+        elif not vm:
+            errs.append(f"Makefile missing {var}")
+        elif vm.group(1) != expected:
+            errs.append(f"Makefile {var}={vm.group(1)} != boards/{bid}.json ({expected})")
+        for os_key in ("win98", "win2k", "winxp64", "nt4"):
+            if b["os"][os_key].get("exe_name") != expected:
+                errs.append(
+                    f"boards/{bid}.json os.{os_key}.exe_name={b['os'][os_key].get('exe_name')} != {expected}"
+                )
     return errs
 
 

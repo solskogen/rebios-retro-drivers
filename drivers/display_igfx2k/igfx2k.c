@@ -59,6 +59,21 @@ __declspec(dllimport) VOID NTAPI KeSetSystemAffinityThread(KAFFINITY Affinity);
 __declspec(dllimport) VOID NTAPI KeRevertToUserAffinityThread(VOID);
 #endif
 
+#ifdef WINNT4
+NTSYSAPI NTSTATUS NTAPI ZwOpenKey(
+    PHANDLE KeyHandle,
+    ACCESS_MASK DesiredAccess,
+    POBJECT_ATTRIBUTES ObjectAttributes);
+
+NTSYSAPI NTSTATUS NTAPI ZwQueryValueKey(
+    HANDLE KeyHandle,
+    PUNICODE_STRING ValueName,
+    KEY_VALUE_INFORMATION_CLASS KeyValueInformationClass,
+    PVOID KeyValueInformation,
+    ULONG Length,
+    PULONG ResultLength);
+#endif
+
 #ifdef _WIN64
 #define IGFX_MAX_CPUS            64u
 #else
@@ -231,9 +246,10 @@ typedef struct _IGFX2K_EXT {
     ULONG          Nt4ShadowMode;
     ULONG          Nt4EnableOpenGLICD;
     ULONG          Nt4EnableSse2;
+    ULONG          Nt4ForceUnguardedSse2;
     ULONG          Nt4EnableProfile;
     BOOLEAN        Nt4Sse2Attempted;
-    BOOLEAN        Nt4Sse2Active;
+    ULONG          Nt4Sse2Mode; /* 0=off, 1=pinned/mutex ('SSE2'), 2=OS-guarded ('SSEG') */
 #ifdef WINNT4
     volatile LONG  TlbDone;
     volatile LONG  Sse2Done;
@@ -436,6 +452,37 @@ static VOID NTAPI igfx_nt4_sse2_dpc(
 
 static VOID igfx_record_dword(PVOID HwDeviceExtension, PWSTR name, ULONG val);
 
+#ifdef WINNT4
+/* Query standard OS volatile registry key HKLM\...\Services\winsimd\Runtime\GuardFlags
+ * (zero shared headers/code across license boundaries). Bit 0 = active, Bit 1 = XMM guarded. */
+static BOOLEAN igfx_nt4_winsimd_xmm_guarded(VOID) {
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING kp, vn;
+    HANDLE h = NULL;
+    UCHAR buf[32];
+    ULONG rl = 0UL, flags = 0UL;
+
+    if ((igfx_read_cr4() & 0x200UL) == 0UL) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&kp, L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\winsimd\\Runtime");
+    InitializeObjectAttributes(&oa, &kp, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_READ, &oa)) || !h) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&vn, L"GuardFlags");
+    if (NT_SUCCESS(ZwQueryValueKey(h, &vn, KeyValuePartialInformation, buf, sizeof(buf), &rl)) &&
+        rl >= 16UL) {
+        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
+            flags = *(const ULONG *)kv->Data;
+        }
+    }
+    ZwClose(h);
+    return ((flags & 0x3UL) == 0x3UL) ? TRUE : FALSE;
+}
+#endif
+
 static VOID igfx_nt4_enable_sse2_all_cpus(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     ULONG eax = 0UL, ebx = 0UL, ecx = 0UL, edx = 0UL;
     ULONG numCpus, cpu, mask = 0UL, expectedMask;
@@ -447,7 +494,7 @@ static VOID igfx_nt4_enable_sse2_all_cpus(PVOID HwDeviceExtension, IGFX2K_EXT *e
         return;
     }
     ext->Nt4Sse2Attempted = TRUE;
-    ext->Nt4Sse2Active = FALSE;
+    ext->Nt4Sse2Mode = 0UL;
 
     if (!ext->Nt4EnableSse2) {
         igfx_record_dword(HwDeviceExtension, L"DiagSse2", 0UL);
@@ -460,6 +507,20 @@ static VOID igfx_nt4_enable_sse2_all_cpus(PVOID HwDeviceExtension, IGFX2K_EXT *e
         igfx_record_dword(HwDeviceExtension, L"DiagSse2", 0xE0000001UL);
         return;
     }
+
+#ifdef WINNT4
+    if (igfx_nt4_winsimd_xmm_guarded()) {
+        ext->Nt4Sse2Mode = 2UL; /* OS-wide XMM context guard active ('SSEG') */
+        igfx_record_dword(HwDeviceExtension, L"DiagSse2", 0xC0000002UL);
+        return;
+    }
+    if (!ext->Nt4ForceUnguardedSse2) {
+        /* Without an active XMM context guard on NT 4.0, keep CR4.OSFXSR=0 by
+         * default so third-party applications never execute unguarded SSE. */
+        igfx_record_dword(HwDeviceExtension, L"DiagSse2", 0x40000000UL);
+        return;
+    }
+#endif
 
     numCpus = (ULONG)(UCHAR)KeNumberProcessors;
     if (numCpus == 0UL) numCpus = 1UL;
@@ -510,9 +571,9 @@ static VOID igfx_nt4_enable_sse2_all_cpus(PVOID HwDeviceExtension, IGFX2K_EXT *e
     }
 
     expectedMask = (numCpus >= 32UL) ? 0xFFFFFFFFUL : ((1UL << numCpus) - 1UL);
-    ext->Nt4Sse2Active = (mask == expectedMask) ? TRUE : FALSE;
+    ext->Nt4Sse2Mode = (mask == expectedMask) ? 1UL : 0UL;
     igfx_record_dword(HwDeviceExtension, L"DiagSse2",
-                      ((ext->Nt4Sse2Active ? 1UL : 0UL) << 31) |
+                      ((ext->Nt4Sse2Mode ? 1UL : 0UL) << 31) |
                       ((numCpus & 0xFFUL) << 16) |
                       (mask & 0xFFFFUL));
 }
@@ -1799,6 +1860,7 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
         ULONG shadowMode = 1UL;
         ULONG enableOgl = 1UL;
         ULONG enableSse2 = 1UL;
+        ULONG forceUnguarded = 0UL;
         ULONG enableProf = 0UL;
         VP_STATUS stShadow, stOgl, stSse2, stProf;
         ULONG cfgDiag;
@@ -1808,11 +1870,14 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
                                                igfx_reg_dword_cb, &enableOgl);
         stSse2 = VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableSse2", FALSE,
                                                 igfx_reg_dword_cb, &enableSse2);
+        (void)VideoPortGetRegistryParameters(HwDeviceExtension, L"ForceUnguardedSse2", FALSE,
+                                             igfx_reg_dword_cb, &forceUnguarded);
         stProf = VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableProfile", FALSE,
                                                 igfx_reg_dword_cb, &enableProf);
         ext->Nt4ShadowMode = shadowMode ? 1UL : 0UL;
         ext->Nt4EnableOpenGLICD = enableOgl ? 1UL : 0UL;
         ext->Nt4EnableSse2 = enableSse2 ? 1UL : 0UL;
+        ext->Nt4ForceUnguardedSse2 = forceUnguarded ? 1UL : 0UL;
         ext->Nt4EnableProfile = enableProf ? 1UL : 0UL;
         cfgDiag = (ext->Nt4ShadowMode ? 1UL : 0UL) |
                   (ext->Nt4EnableOpenGLICD ? 2UL : 0UL) |
@@ -2388,7 +2453,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         cfg->ShadowMode = ext->Nt4ShadowMode ? 1UL : 0UL;
         cfg->EnableOpenGLICD = ext->Nt4EnableOpenGLICD ? 1UL : 0UL;
         if (Vrp->OutputBufferLength >= 3UL * sizeof(ULONG)) {
-            cfg->EnableSse2 = ext->Nt4Sse2Active ? 1UL : 0UL;
+            cfg->EnableSse2 = ext->Nt4Sse2Mode;
             if (Vrp->OutputBufferLength >= sizeof(IGFX_NT4_CONFIG)) {
                 cfg->EnableProfile = ext->Nt4EnableProfile ? 1UL : 0UL;
                 sb->Information = sizeof(IGFX_NT4_CONFIG);

@@ -118,6 +118,41 @@ def check_fp_safety():
             "no FP/SIMD instructions",
         ),
         (
+            os.path.join(ROOT, "buildnt4/winsimd/core.o"),
+            re.compile(r"\b(xmm|ymm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions in WINSIMD C core (NT4)",
+        ),
+        (
+            os.path.join(ROOT, "buildnt4/winsimd/ctxguard.o"),
+            re.compile(r"\b(xmm|ymm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions in WINSIMD C ctxguard (NT4)",
+        ),
+        (
+            os.path.join(ROOT, "buildnt4/winsimd/winsimd_nt.o"),
+            re.compile(r"\b(xmm|ymm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions in WINSIMD C NT driver (NT4)",
+        ),
+        (
+            os.path.join(ROOT, "build2k/winsimd/core.o"),
+            re.compile(r"\b(xmm|ymm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions in WINSIMD C core (Win2k)",
+        ),
+        (
+            os.path.join(ROOT, "build2k/winsimd/ctxguard.o"),
+            re.compile(r"\b(xmm|ymm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions in WINSIMD C ctxguard (Win2k)",
+        ),
+        (
+            os.path.join(ROOT, "build2k/winsimd/winsimd_nt.o"),
+            re.compile(r"\b(xmm|ymm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions in WINSIMD C NT driver (Win2k)",
+        ),
+        (
+            os.path.join(ROOT, "build/winsimd_vxd/vxd.o"),
+            re.compile(r"\b(xmm|ymm|mm[0-7]|fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|movaps|movups)\b"),
+            "no FP/SIMD instructions in WINSIMD C Win9x VxD",
+        ),
+        (
             os.path.join(ROOT, "buildxp64/igfx_d3d_rast.o"),
             re.compile(
                 r"\b(fld|fst|fmul|fadd|fdiv|fsub|cvts|movss|movsd|"
@@ -159,7 +194,13 @@ def check_kernel_stack_frames():
         dpath = os.path.join(ROOT, d)
         if not os.path.isdir(dpath):
             continue
-        for obj in sorted(glob.glob(os.path.join(dpath, "*.o"))):
+        for obj in sorted(
+            glob.glob(os.path.join(dpath, "*.o"))
+            + glob.glob(os.path.join(dpath, "winsimd", "*.o"))
+            + glob.glob(os.path.join(dpath, "winsimd_vxd", "*.o"))
+        ):
+            if os.path.basename(obj) == "winsinfo.o":
+                continue
             scanned += 1
             out = subprocess.check_output(
                 ["objdump", "-d", obj], text=True, stderr=subprocess.DEVNULL
@@ -194,9 +235,57 @@ def check_kernel_stack_frames():
     )
 
 
+def check_license_isolation():
+    root_lic = os.path.join(ROOT, "LICENSE")
+    simd_lic = os.path.join(ROOT, "drivers/cpu_simd/LICENSE")
+    if not os.path.isfile(root_lic):
+        raise RuntimeError("Missing root LICENSE file")
+    if not os.path.isfile(simd_lic):
+        raise RuntimeError("Missing isolated GPL-3.0 drivers/cpu_simd/LICENSE file")
+
+    inc_re = re.compile(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]')
+    simd_files = set(
+        glob.glob(os.path.join(ROOT, "drivers/cpu_simd/*.[chS]"))
+        + glob.glob(os.path.join(ROOT, "tests/**/test_winsimd*.c"), recursive=True)
+    )
+    all_src = (
+        glob.glob(os.path.join(ROOT, "common/**/*.[ch]"), recursive=True)
+        + glob.glob(os.path.join(ROOT, "drivers/**/*.[chS]"), recursive=True)
+        + glob.glob(os.path.join(ROOT, "installer/**/*.[ch]"), recursive=True)
+        + glob.glob(os.path.join(ROOT, "tests/**/*.[chS]"), recursive=True)
+    )
+    simd_hdr_names = {
+        os.path.basename(p)
+        for p in glob.glob(os.path.join(ROOT, "drivers/cpu_simd/*.h"))
+    }
+
+    for path in sorted(set(all_src)):
+        rel = os.path.relpath(path, ROOT)
+        is_simd = path in simd_files
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for lineno, line in enumerate(f, 1):
+                m = inc_re.match(line)
+                if not m:
+                    continue
+                inc = m.group(1)
+                base = os.path.basename(inc)
+                if is_simd:
+                    if "common/" in inc or "hwcore/" in inc or base in ("win98_wdm.h", "osal.h", "rebios_mtrr.h"):
+                        raise RuntimeError(
+                            f"GPL-3.0 isolation violation in {rel}:{lineno}: includes GPL-2.0/common header '{inc}'"
+                        )
+                else:
+                    if "cpu_simd" in inc or base in simd_hdr_names:
+                        raise RuntimeError(
+                            f"GPL-2.0/GPL-3.0 isolation violation in {rel}:{lineno}: includes cpu_simd header '{inc}'"
+                        )
+    print(f"  [PASS] GPL-3.0 / GPL-2.0 source & header isolation ({len(simd_files)} isolated WINSIMD files checked)")
+
+
 def main():
-    print("=== ABI, FP-safety, and kernel stack-frame checks ===")
+    print("=== ABI, FP-safety, license-isolation, and kernel stack-frame checks ===")
     check_header_constants()
+    check_license_isolation()
     check_fp_safety()
     check_kernel_stack_frames()
     print("ALL ABI CHECKS PASSED")
