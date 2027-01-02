@@ -951,10 +951,109 @@ IGFX_BLT_INLINE void igfxnt4_copy32_rect(
     }
 }
 
+/* Single-source dual copy to WB shadow RAM and WC VRAM.
+ * - On 64-bit (_WIN64): reads source ONCE in 64-byte SSE2 blocks and writes
+ *   both WB shadow (movdqu) and WC VRAM (movntdq) in the same loop.
+ * - On 32-bit x86 (no kernel FP/SIMD allowed): slices into <= 2048-dword (8 KiB)
+ *   spans so src + dstShadow (<= 16 KiB) stays 100% inside a 24 KiB L1D cache,
+ *   making the second Fast-String rep movsl into WC VRAM a pure L1D hit. */
+IGFX_BLT_INLINE void igfx_copy_dual_dwords(
+    uint8_t *dstShadow,
+    uint8_t *dstVram,
+    const uint8_t *src,
+    uint32_t dwords)
+{
+    if (dwords == 0u) {
+        return;
+    }
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__IGFXNT4_HOST_TEST__)
+    if ((((uintptr_t)dstVram) & 3u) == 0u) {
+        uint8_t *ds = dstShadow;
+        uint8_t *dv = dstVram;
+        const uint8_t *s = src;
+        while (dwords > 0u && (((uintptr_t)dv) & 15u) != 0u) {
+            uint32_t px = *(const uint32_t *)s;
+            *(uint32_t *)ds = px;
+            *(uint32_t *)dv = px;
+            s += 4;
+            ds += 4;
+            dv += 4;
+            dwords--;
+        }
+        {
+            size_t blocks64 = (size_t)(dwords >> 4);
+            size_t blocks16;
+            if (blocks64 != 0u) {
+                __asm__ __volatile__(
+                    "1:\n\t"
+                    "movdqu (%2), %%xmm0\n\t"
+                    "movdqu 16(%2), %%xmm1\n\t"
+                    "movdqu 32(%2), %%xmm2\n\t"
+                    "movdqu 48(%2), %%xmm3\n\t"
+                    "movdqu %%xmm0, (%0)\n\t"
+                    "movdqu %%xmm1, 16(%0)\n\t"
+                    "movdqu %%xmm2, 32(%0)\n\t"
+                    "movdqu %%xmm3, 48(%0)\n\t"
+                    "movntdq %%xmm0, (%1)\n\t"
+                    "movntdq %%xmm1, 16(%1)\n\t"
+                    "movntdq %%xmm2, 32(%1)\n\t"
+                    "movntdq %%xmm3, 48(%1)\n\t"
+                    "add $64, %0\n\t"
+                    "add $64, %1\n\t"
+                    "add $64, %2\n\t"
+                    "dec %3\n\t"
+                    "jnz 1b"
+                    : "+r"(ds), "+r"(dv), "+r"(s), "+r"(blocks64)
+                    :
+                    : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
+                dwords &= 15u;
+            }
+            blocks16 = (size_t)(dwords >> 2);
+            if (blocks16 != 0u) {
+                __asm__ __volatile__(
+                    "1:\n\t"
+                    "movdqu (%2), %%xmm0\n\t"
+                    "movdqu %%xmm0, (%0)\n\t"
+                    "movntdq %%xmm0, (%1)\n\t"
+                    "add $16, %0\n\t"
+                    "add $16, %1\n\t"
+                    "add $16, %2\n\t"
+                    "dec %3\n\t"
+                    "jnz 1b"
+                    : "+r"(ds), "+r"(dv), "+r"(s), "+r"(blocks16)
+                    :
+                    : "xmm0", "memory", "cc");
+                dwords &= 3u;
+            }
+        }
+        while (dwords > 0u) {
+            uint32_t px = *(const uint32_t *)s;
+            *(uint32_t *)ds = px;
+            *(uint32_t *)dv = px;
+            s += 4;
+            ds += 4;
+            dv += 4;
+            dwords--;
+        }
+        return;
+    }
+#endif
+    while (dwords > 2048u) {
+        igfxnt4_copy_dwords(dstShadow, src, 2048u);
+        igfx_copy_wc_dwords(dstVram, src, 2048u);
+        src += 8192u;
+        dstShadow += 8192u;
+        dstVram += 8192u;
+        dwords -= 2048u;
+    }
+    igfxnt4_copy_dwords(dstShadow, src, dwords);
+    igfx_copy_wc_dwords(dstVram, src, dwords);
+}
+
 /* 32bpp copy to WB shadow RAM and WC VRAM. Supports negative srcDelta
  * (bottom-up DIB sources). For external sources, copies each L1-hot source
- * row to both targets in one pass; for same-surface scrolls, performs
- * overlap-safe shadow copy first and then streams to WC VRAM. */
+ * row to both targets; for same-surface scrolls, performs overlap-safe
+ * shadow copy first and then streams to WC VRAM. */
 IGFX_BLT_INLINE void igfxnt4_copy32_dual(
     uint8_t *dstShadow,
     uint32_t shadowStride,
@@ -998,9 +1097,13 @@ IGFX_BLT_INLINE void igfxnt4_copy32_dual(
     sRow = dstShadow + (size_t)(uint32_t)r->top * (size_t)shadowStride + (size_t)(uint32_t)r->left * 4u;
     vRow = dstVram + (size_t)(uint32_t)r->top * (size_t)vramStride + (size_t)(uint32_t)r->left * 4u;
     srcRow = srcBits + (ptrdiff_t)srcY * (ptrdiff_t)srcDelta + (ptrdiff_t)srcX * 4;
+    if (srcDelta > 0 && w * 4u == (uint32_t)srcDelta &&
+        w * 4u == shadowStride && shadowStride == vramStride) {
+        igfx_copy_dual_dwords(sRow, vRow, srcRow, w * (uint32_t)h);
+        return;
+    }
     for (y = 0; y < h; y++) {
-        igfxnt4_copy_dwords(sRow, srcRow, w);
-        igfx_copy_wc_dwords(vRow, srcRow, w);
+        igfx_copy_dual_dwords(sRow, vRow, srcRow, w);
         srcRow += srcDelta;
         sRow += shadowStride;
         vRow += vramStride;

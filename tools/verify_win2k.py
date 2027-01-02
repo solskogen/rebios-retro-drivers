@@ -122,6 +122,7 @@ WIN2K_KERNEL_WHITELIST = {
         "VideoPortInitialize",
         "VideoPortInt10",
         "VideoPortMapMemory",
+        "VideoPortQueryServices",
         "VideoPortReadRegisterBufferUchar",
         "VideoPortSetRegistryParameters",
         "VideoPortStallExecution",

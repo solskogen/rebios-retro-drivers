@@ -231,6 +231,8 @@ void igfxgl_mt_pin_caller(DWORD_PTR *ioSavedMask);
 void igfxgl_mt_unpin_caller(DWORD_PTR *ioSavedMask);
 void igfxgl_mt_clear_fb(IGFXGL_PIPELINE *p, IGFXGL_FB *fb, uint32_t mask);
 void igfxgl_mt_raster_batch(IGFXGL_PIPELINE *p, IGFXGL_FB *fb);
+void igfxgl_mt_flush_deferred_lines(IGFXGL_CTX *ctx);
+void igfxgl_mt_park_workers(void);
 void igfxgl_mt_submit_lines(IGFXGL_CTX *ctx, const IGFXGL_VERT *verts, uint32_t lineCount);
 void igfxgl_mt_submit_indexed_lines(
     IGFXGL_CTX             *ctx,

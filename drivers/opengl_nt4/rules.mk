@@ -23,8 +23,10 @@ CFLAGS_OGL_NT4 := -O2 -mtune=generic -fomit-frame-pointer -Wall -Wextra -Wno-unu
                   -fno-asynchronous-unwind-tables -march=i586 -D_X86_=1 -DWINNT4 \
                   -Idrivers/opengl_nt4
 
-CFLAGS_OGL_MMX := $(CFLAGS_OGL_NT4) -mmmx -mno-sse -mno-sse2
-CFLAGS_OGL_SSE2 := $(CFLAGS_OGL_NT4) -msse2 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_MMX   := $(CFLAGS_OGL_NT4) -mmmx -mno-sse -mno-sse2
+CFLAGS_OGL_SSE2  := $(CFLAGS_OGL_NT4) -msse2 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_SSE41 := $(CFLAGS_OGL_NT4) -msse4.1 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_AVX2  := $(CFLAGS_OGL_NT4) -mavx2 -mfma -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
 
 LDFLAGS_OGL_NT4 := -nostdlib -shared -Wl,--subsystem,windows:4.0 \
                    -Wl,--entry,_DllMainCRTStartup@12 -Wl,--image-base,0x61000000 \
@@ -36,6 +38,8 @@ OGL_OBJS := $(OGL_BUILD)/igfxgl_icd.o \
             $(OGL_BUILD)/igfxgl_rast.o \
             $(OGL_BUILD)/igfxgl_mmx.o \
             $(OGL_BUILD)/igfxgl_sse2.o \
+            $(OGL_BUILD)/igfxgl_sse41.o \
+            $(OGL_BUILD)/igfxgl_avx2.o \
             $(OGL_BUILD)/igfxgl_mt.o
 
 $(OGL_BUILD)/igfxgl_icd.o: drivers/opengl_nt4/igfxgl_icd.c $(OGL_HDRS) | dirsnt4
@@ -58,6 +62,14 @@ $(OGL_BUILD)/igfxgl_sse2.o: drivers/opengl_nt4/igfxgl_sse2.c $(OGL_HDRS) drivers
 	@mkdir -p $(OGL_BUILD)
 	$(CC) $(CFLAGS_OGL_SSE2) -c $< -o $@
 
+$(OGL_BUILD)/igfxgl_sse41.o: drivers/opengl_nt4/igfxgl_sse41.c $(OGL_HDRS) | dirsnt4
+	@mkdir -p $(OGL_BUILD)
+	$(CC) $(CFLAGS_OGL_SSE41) -c $< -o $@
+
+$(OGL_BUILD)/igfxgl_avx2.o: drivers/opengl_nt4/igfxgl_avx2.c $(OGL_HDRS) | dirsnt4
+	@mkdir -p $(OGL_BUILD)
+	$(CC) $(CFLAGS_OGL_AVX2) -c $< -o $@
+
 $(OGL_BUILD)/igfxgl_mt.o: drivers/opengl_nt4/igfxgl_mt.c $(OGL_HDRS) | dirsnt4
 	@mkdir -p $(OGL_BUILD)
 	$(CC) $(CFLAGS_OGL_NT4) -c $< -o $@
@@ -75,8 +87,10 @@ CFLAGS_OGL_2K := -O2 -mtune=generic -fomit-frame-pointer -Wall -Wextra -Wno-unus
                  -fno-asynchronous-unwind-tables -march=i586 -D_X86_=1 -DWIN2K \
                  -Idrivers/opengl_nt4
 
-CFLAGS_OGL_2K_MMX  := $(CFLAGS_OGL_2K) -mmmx -mno-sse -mno-sse2
-CFLAGS_OGL_2K_SSE2 := $(CFLAGS_OGL_2K) -msse2 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_2K_MMX   := $(CFLAGS_OGL_2K) -mmmx -mno-sse -mno-sse2
+CFLAGS_OGL_2K_SSE2  := $(CFLAGS_OGL_2K) -msse2 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_2K_SSE41 := $(CFLAGS_OGL_2K) -msse4.1 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_2K_AVX2  := $(CFLAGS_OGL_2K) -mavx2 -mfma -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
 
 LDFLAGS_OGL_2K := -nostdlib -shared -Wl,--subsystem,windows:5.0 \
                   -Wl,--entry,_DllMainCRTStartup@12 -Wl,--image-base,0x61000000 \
@@ -88,6 +102,8 @@ OGL_OBJS2K := $(OGL_BUILD2K)/igfxgl_icd.o \
               $(OGL_BUILD2K)/igfxgl_rast.o \
               $(OGL_BUILD2K)/igfxgl_mmx.o \
               $(OGL_BUILD2K)/igfxgl_sse2.o \
+              $(OGL_BUILD2K)/igfxgl_sse41.o \
+              $(OGL_BUILD2K)/igfxgl_avx2.o \
               $(OGL_BUILD2K)/igfxgl_mt.o
 
 $(OGL_BUILD2K)/igfxgl_icd.o: drivers/opengl_nt4/igfxgl_icd.c $(OGL_HDRS) | dirs2k
@@ -110,6 +126,14 @@ $(OGL_BUILD2K)/igfxgl_sse2.o: drivers/opengl_nt4/igfxgl_sse2.c $(OGL_HDRS) drive
 	@mkdir -p $(OGL_BUILD2K)
 	$(CC) $(CFLAGS_OGL_2K_SSE2) -c $< -o $@
 
+$(OGL_BUILD2K)/igfxgl_sse41.o: drivers/opengl_nt4/igfxgl_sse41.c $(OGL_HDRS) | dirs2k
+	@mkdir -p $(OGL_BUILD2K)
+	$(CC) $(CFLAGS_OGL_2K_SSE41) -c $< -o $@
+
+$(OGL_BUILD2K)/igfxgl_avx2.o: drivers/opengl_nt4/igfxgl_avx2.c $(OGL_HDRS) | dirs2k
+	@mkdir -p $(OGL_BUILD2K)
+	$(CC) $(CFLAGS_OGL_2K_AVX2) -c $< -o $@
+
 $(OGL_BUILD2K)/igfxgl_mt.o: drivers/opengl_nt4/igfxgl_mt.c $(OGL_HDRS) | dirs2k
 	@mkdir -p $(OGL_BUILD2K)
 	$(CC) $(CFLAGS_OGL_2K) -c $< -o $@
@@ -127,8 +151,10 @@ CFLAGS_OGL_XP64 := -O2 -mtune=generic -fomit-frame-pointer -Wall -Wextra -Wno-un
                    -D_AMD64_=1 -D_WIN64 -DWIN2K -DWINXP64 \
                    -Idrivers/opengl_nt4
 
-CFLAGS_OGL_XP64_MMX  := $(CFLAGS_OGL_XP64) -mmmx -msse2
-CFLAGS_OGL_XP64_SSE2 := $(CFLAGS_OGL_XP64) -msse2 -mfpmath=sse
+CFLAGS_OGL_XP64_MMX   := $(CFLAGS_OGL_XP64) -mmmx -msse2
+CFLAGS_OGL_XP64_SSE2  := $(CFLAGS_OGL_XP64) -msse2 -mfpmath=sse
+CFLAGS_OGL_XP64_SSE41 := $(CFLAGS_OGL_XP64) -msse4.1 -mfpmath=sse
+CFLAGS_OGL_XP64_AVX2  := $(CFLAGS_OGL_XP64) -mavx2 -mfma -mfpmath=sse
 
 LDFLAGS_OGL_XP64 := -nostdlib -shared -Wl,--subsystem,windows:5.2 \
                     -Wl,--entry,DllMainCRTStartup -Wl,--image-base,0x61000000 \
@@ -140,6 +166,8 @@ OGL_OBJSXP64 := $(OGL_BUILDXP64)/igfxgl_icd.o \
                 $(OGL_BUILDXP64)/igfxgl_rast.o \
                 $(OGL_BUILDXP64)/igfxgl_mmx.o \
                 $(OGL_BUILDXP64)/igfxgl_sse2.o \
+                $(OGL_BUILDXP64)/igfxgl_sse41.o \
+                $(OGL_BUILDXP64)/igfxgl_avx2.o \
                 $(OGL_BUILDXP64)/igfxgl_mt.o
 
 $(OGL_BUILDXP64)/igfxgl_icd.o: drivers/opengl_nt4/igfxgl_icd.c $(OGL_HDRS) | dirsxp64
@@ -162,6 +190,14 @@ $(OGL_BUILDXP64)/igfxgl_sse2.o: drivers/opengl_nt4/igfxgl_sse2.c $(OGL_HDRS) dri
 	@mkdir -p $(OGL_BUILDXP64)
 	$(CC64) $(CFLAGS_OGL_XP64_SSE2) -c $< -o $@
 
+$(OGL_BUILDXP64)/igfxgl_sse41.o: drivers/opengl_nt4/igfxgl_sse41.c $(OGL_HDRS) | dirsxp64
+	@mkdir -p $(OGL_BUILDXP64)
+	$(CC64) $(CFLAGS_OGL_XP64_SSE41) -c $< -o $@
+
+$(OGL_BUILDXP64)/igfxgl_avx2.o: drivers/opengl_nt4/igfxgl_avx2.c $(OGL_HDRS) | dirsxp64
+	@mkdir -p $(OGL_BUILDXP64)
+	$(CC64) $(CFLAGS_OGL_XP64_AVX2) -c $< -o $@
+
 $(OGL_BUILDXP64)/igfxgl_mt.o: drivers/opengl_nt4/igfxgl_mt.c $(OGL_HDRS) | dirsxp64
 	@mkdir -p $(OGL_BUILDXP64)
 	$(CC64) $(CFLAGS_OGL_XP64) -c $< -o $@
@@ -182,8 +218,10 @@ CFLAGS_OGL_98 := -O2 -mtune=generic -fomit-frame-pointer -Wall -Wextra -Wno-unus
                  -fno-asynchronous-unwind-tables -march=i586 -D_X86_=1 -DWIN98 \
                  -Idrivers/opengl_nt4 -Idrivers/display_igfx
 
-CFLAGS_OGL_98_MMX  := $(CFLAGS_OGL_98) -mmmx -mno-sse -mno-sse2
-CFLAGS_OGL_98_SSE2 := $(CFLAGS_OGL_98) -msse2 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_98_MMX   := $(CFLAGS_OGL_98) -mmmx -mno-sse -mno-sse2
+CFLAGS_OGL_98_SSE2  := $(CFLAGS_OGL_98) -msse2 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_98_SSE41 := $(CFLAGS_OGL_98) -msse4.1 -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
+CFLAGS_OGL_98_AVX2  := $(CFLAGS_OGL_98) -mavx2 -mfma -mfpmath=sse -mstackrealign -mincoming-stack-boundary=2
 
 LDFLAGS_OGL_98 := -nostdlib -shared -Wl,--subsystem,windows:4.0 \
                   -Wl,--entry,_DllMainCRTStartup@12 -Wl,--image-base,0x61000000 \
@@ -195,6 +233,8 @@ OGL_OBJS98 := $(OGL_BUILD98)/igfxgl_icd.o \
               $(OGL_BUILD98)/igfxgl_rast.o \
               $(OGL_BUILD98)/igfxgl_mmx.o \
               $(OGL_BUILD98)/igfxgl_sse2.o \
+              $(OGL_BUILD98)/igfxgl_sse41.o \
+              $(OGL_BUILD98)/igfxgl_avx2.o \
               $(OGL_BUILD98)/igfxgl_mt.o
 
 $(OGL_BUILD98)/igfxgl_icd.o: drivers/opengl_nt4/igfxgl_icd.c $(OGL_HDRS) | dirs
@@ -216,6 +256,14 @@ $(OGL_BUILD98)/igfxgl_mmx.o: drivers/opengl_nt4/igfxgl_mmx.c $(OGL_HDRS) | dirs
 $(OGL_BUILD98)/igfxgl_sse2.o: drivers/opengl_nt4/igfxgl_sse2.c $(OGL_HDRS) drivers/opengl_nt4/igfxgl_pre_setup.inc | dirs
 	@mkdir -p $(OGL_BUILD98)
 	$(CC) $(CFLAGS_OGL_98_SSE2) -c $< -o $@
+
+$(OGL_BUILD98)/igfxgl_sse41.o: drivers/opengl_nt4/igfxgl_sse41.c $(OGL_HDRS) | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98_SSE41) -c $< -o $@
+
+$(OGL_BUILD98)/igfxgl_avx2.o: drivers/opengl_nt4/igfxgl_avx2.c $(OGL_HDRS) | dirs
+	@mkdir -p $(OGL_BUILD98)
+	$(CC) $(CFLAGS_OGL_98_AVX2) -c $< -o $@
 
 $(OGL_BUILD98)/igfxgl_mt.o: drivers/opengl_nt4/igfxgl_mt.c $(OGL_HDRS) | dirs
 	@mkdir -p $(OGL_BUILD98)

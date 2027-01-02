@@ -136,6 +136,10 @@ def build_entries() -> list[dict]:
             ]
             if rel == "drivers/opengl_nt4/igfxgl_sse2.c":
                 flags.append("-msse2")
+            elif rel == "drivers/opengl_nt4/igfxgl_sse41.c":
+                flags.append("-msse4.1")
+            elif rel == "drivers/opengl_nt4/igfxgl_avx2.c":
+                flags.extend(["-mavx2", "-mfma"])
             elif rel == "drivers/opengl_nt4/igfxgl_mmx.c":
                 flags.extend(["-mmmx", "-mno-sse", "-mno-sse2"])
             add(rel, flags)

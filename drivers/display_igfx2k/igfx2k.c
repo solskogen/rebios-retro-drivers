@@ -257,7 +257,7 @@ typedef struct _IGFX2K_EXT {
 #endif
     PVOID          MmMappedBase;
     ULONG          MmMappedLen;
-#ifdef _WIN64
+#ifndef WINNT4
     VIDEO_PORT_INT10_INTERFACE Int10;
     BOOLEAN                    HasInt10;
 #endif
@@ -734,7 +734,7 @@ static ULONG igfx_measure_vram_read_us(PVOID fb, ULONG bytes) {
     return (ULONG)(((ULONG)dt * 1000UL) / (ULONG)tsc_per_ms);
 }
 
-#ifdef _WIN64
+#ifndef WINNT4
 static VOID igfx_record_diag(PVOID HwDeviceExtension, ULONG stage, ULONG status);
 
 static BOOLEAN igfx_ensure_int10(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
@@ -1302,7 +1302,7 @@ static BOOLEAN igfx_ptr_contains_rebios(IGFX2K_EXT *ext, ULONG far_ptr) {
     if (read_len > 0x100000UL - lin) {
         read_len = 0x100000UL - lin;
     }
-#ifdef _WIN64
+#ifndef WINNT4
     if (!igfx_rm_read(ext, (USHORT)(far_ptr >> 16), (USHORT)(far_ptr & 0xFFFFu), buf, read_len)) {
         return FALSE;
     }
@@ -1339,7 +1339,7 @@ static BOOLEAN igfx_detect_rebios(IGFX2K_EXT *ext, const VBE_INFO_BLOCK *info) {
     }
 
     for (addr = 0xC0000UL; addr < 0xC8000UL; addr += sizeof(buf)) {
-#ifdef _WIN64
+#ifndef WINNT4
         if (!igfx_rm_read(ext, 0xC000u, (USHORT)(addr - 0xC0000UL), buf, sizeof(buf))) {
             continue;
         }
@@ -1358,10 +1358,10 @@ static BOOLEAN igfx_detect_rebios(IGFX2K_EXT *ext, const VBE_INFO_BLOCK *info) {
 static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     VBE_INFO_BLOCK info;
     VBE_MODE_INFO mi;
-#ifdef _WIN64
+#ifndef WINNT4
     INT10_BIOS_ARGUMENTS regs;
-    USHORT bufSeg = 0, bufOff = 0;
-    ULONG bufLen = 0x1000UL;
+    USHORT bufSeg = 0, bufOff = 0, modeSeg = 0, modeOff = 0;
+    ULONG bufLen = 0x1000UL, modeBufLin;
     BOOLEAN bufAlloc = FALSE;
     BOOLEAN ok = FALSE;
 #else
@@ -1379,7 +1379,7 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     ext->ModeCount = 0u;
     ext->CurrentMode = 0u;
 
-#ifdef _WIN64
+#ifndef WINNT4
     if (!igfx_ensure_int10(HwDeviceExtension, ext)) {
         return FALSE;
     }
@@ -1393,6 +1393,9 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
             return FALSE;
         }
         bufAlloc = TRUE;
+        modeBufLin = ((ULONG)bufSeg << 4) + (ULONG)bufOff + 0x200UL;
+        modeSeg = (USHORT)(modeBufLin >> 4);
+        modeOff = (USHORT)(modeBufLin & 0xFUL);
     }
 
     VideoPortZeroMemory(&regs, sizeof(regs));
@@ -1502,7 +1505,7 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
         goto out_free;
     }
     VideoPortZeroMemory(mode_list, sizeof(mode_list));
-#ifdef _WIN64
+#ifndef WINNT4
     if (!igfx_rm_read(ext, modes_seg, modes_off, mode_list, mode_read_len)) {
         igfx_record_diag(HwDeviceExtension, 4UL, 0xFFFFFFFFUL);
         goto out_free;
@@ -1529,20 +1532,20 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
         IGFX2K_MODE *dst;
 
         VideoPortZeroMemory(&mi, sizeof(mi));
-#ifdef _WIN64
-        if (!igfx_rm_write(ext, bufSeg, (USHORT)(bufOff + 0x200u), &mi, sizeof(mi))) {
+#ifndef WINNT4
+        if (!igfx_rm_write(ext, modeSeg, modeOff, &mi, sizeof(mi))) {
             continue;
         }
         VideoPortZeroMemory(&regs, sizeof(regs));
         regs.Eax = 0x4F01UL;
         regs.Ecx = id;
-        regs.SegEs = bufSeg;
-        regs.Edi = (ULONG)(bufOff + 0x200u);
+        regs.SegEs = modeSeg;
+        regs.Edi = (ULONG)modeOff;
         if (ext->Int10.Int10CallBios(ext->Int10.Context, &regs) != NO_ERROR ||
             (regs.Eax & 0xFFFFUL) != 0x004FUL) {
             continue;
         }
-        if (!igfx_rm_read(ext, bufSeg, (USHORT)(bufOff + 0x200u), &mi, sizeof(mi))) {
+        if (!igfx_rm_read(ext, modeSeg, modeOff, &mi, sizeof(mi))) {
             continue;
         }
 #else
@@ -1730,7 +1733,7 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     igfx_record_dword(HwDeviceExtension, L"DiagRebios", ext->RebiosDetected ? 1UL : 0UL);
     igfx_record_dword(HwDeviceExtension, L"DiagModes", ext->ModeCount);
     igfx_record_diag(HwDeviceExtension, 100UL, ext->ModeCount);
-#ifdef _WIN64
+#ifndef WINNT4
     ok = TRUE;
 out_free:
     if (bufAlloc) {
@@ -1908,7 +1911,14 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
 }
 
 static BOOLEAN NTAPI Igfx2kInitialize(PVOID HwDeviceExtension) {
+#ifdef WINNT4
     return igfx_ensure_probed(HwDeviceExtension, (IGFX2K_EXT *)HwDeviceExtension);
+#else
+    /* Probe now if Int10 is ready; if called early during PnP start, StartIO
+     * retries igfx_ensure_probed() when win32k opens the display device. */
+    (void)igfx_ensure_probed(HwDeviceExtension, (IGFX2K_EXT *)HwDeviceExtension);
+    return TRUE;
+#endif
 }
 
 static BOOLEAN NTAPI Igfx2kResetHw(PVOID HwDeviceExtension, ULONG Columns, ULONG Rows) {
@@ -2053,7 +2063,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
 
         /* Skip redundant INT 10h 4F02h if ReBIOS direct-GOP is already locked */
         if (!(ext->RebiosDetected && ext->RebiosDirectActive)) {
-#ifdef _WIN64
+#ifndef WINNT4
             INT10_BIOS_ARGUMENTS regs;
             VP_STATUS st;
             if (!igfx_ensure_int10(HwDeviceExtension, ext)) {
@@ -2514,7 +2524,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
     }
 
     case IOCTL_VIDEO_RESET_DEVICE: {
-#ifdef _WIN64
+#ifndef WINNT4
         INT10_BIOS_ARGUMENTS regs;
 #else
         VIDEO_X86_BIOS_ARGUMENTS regs;
@@ -2525,7 +2535,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         }
         VideoPortZeroMemory(&regs, sizeof(regs));
         regs.Eax = 0x0003UL;
-#ifdef _WIN64
+#ifndef WINNT4
         if (igfx_ensure_int10(HwDeviceExtension, ext)) {
             ext->Int10.Int10CallBios(ext->Int10.Context, &regs);
         }

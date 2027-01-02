@@ -12,27 +12,47 @@
 #define IGFXGL_STRIP_H     64
 #define IGFXGL_TRI_STRIP_H 32
 
-#define IGFXGL_JOB_RASTER_BATCH      0
-#define IGFXGL_JOB_XFORM_LINES       1
-#define IGFXGL_JOB_RASTER_FAST_LINES 2
-#define IGFXGL_JOB_XFORM_LINE_VERTS  3
-#define IGFXGL_JOB_SETUP_IDX_LINES   4
-#define IGFXGL_JOB_SETUP_TRIS        5
-#define IGFXGL_JOB_SUBMIT_MAT_QUADS  6
-#define IGFXGL_JOB_SUBMIT_STATE_TRIS 7
-#define IGFXGL_JOB_BIN_IDX_LINES     8
-#define IGFXGL_JOB_RASTER_IDX_LINES  9
-#define IGFXGL_JOB_XFORM_TRI_POS     10
-#define IGFXGL_JOB_CLEAR_FB          11
+#define IGFXGL_JOB_RASTER_BATCH       0
+#define IGFXGL_JOB_XFORM_LINES        1
+#define IGFXGL_JOB_RASTER_FAST_LINES  2
+#define IGFXGL_JOB_XFORM_LINE_VERTS   3
+#define IGFXGL_JOB_SETUP_IDX_LINES    4
+#define IGFXGL_JOB_SETUP_TRIS         5
+#define IGFXGL_JOB_SUBMIT_MAT_QUADS   6
+#define IGFXGL_JOB_SUBMIT_STATE_TRIS  7
+#define IGFXGL_JOB_BIN_IDX_LINES      8
+#define IGFXGL_JOB_RASTER_IDX_LINES   9
+#define IGFXGL_JOB_XFORM_TRI_POS      10
+#define IGFXGL_JOB_CLEAR_FB           11
+#define IGFXGL_JOB_APPEND_IDX_LINES   14
+#define IGFXGL_JOB_RASTER_DEFER_LINES 15
 
 typedef struct _IGFXGL_MT_STATE {
     CRITICAL_SECTION cs;
     int              initialized;
     int              numWorkers; /* total threads including caller (1..4) */
-    volatile LONG    shutdown;
+    uint8_t          padHead[64];
+
+    /* Dedicated 64B cache line for strip work-stealing counter */
     volatile LONG    nextStrip;
-    volatile LONG    pending;
+    uint8_t          padStrip[60];
+
+    /* Dedicated 64B cache line for worker wake generation (read-only during job!) */
+    volatile LONG    jobGen;
+    volatile LONG    spinAllowed;
+    volatile LONG    shutdown;
+    int              activeSlices;
     int              jobKind;
+    uint8_t          padWake[44];
+
+    /* Dedicated 64B cache line for completion barrier polled by caller */
+    volatile LONG    pending;
+    volatile LONG    callerWaitingEvent;
+    uint8_t          padDone[56];
+
+    /* Dedicated 64B cache line for worker sleep flags */
+    volatile LONG    workerSleeping[IGFXGL_MAX_WORKERS];
+    uint8_t          padSleep[48];
 
     HANDLE           threads[IGFXGL_MAX_WORKERS - 1];
     HANDLE           startEvents[IGFXGL_MAX_WORKERS - 1];
@@ -62,6 +82,7 @@ typedef struct _IGFXGL_MT_STATE {
     /* Phase 1A/1B indexed line slice parameters */
     const IGFXGL_LINE_VERT *idxObjVerts;
     const uint32_t         *idxLineIndices;
+    IGFXGL_XFORM_V         *idxOutVerts;
     uint32_t                sliceVertStart[IGFXGL_MAX_WORKERS];
     uint32_t                sliceVertCount[IGFXGL_MAX_WORKERS];
 
@@ -145,8 +166,18 @@ static void igfxgl_run_strips(void) {
         y1 = y0 + g_mt.stripH;
         if (y1 > g_mt.yEnd) y1 = g_mt.yEnd;
         if (y0 < y1) {
-            if (g_mt.jobKind == IGFXGL_JOB_RASTER_IDX_LINES) {
-                if (g_mt.fb && g_mt.fb->useSse2) {
+            if (g_mt.jobKind == IGFXGL_JOB_RASTER_DEFER_LINES) {
+                if (g_mt.fb && g_mt.fb->useSse41) {
+                    igfxgl_raster_deferred_lines_bin_sse41(g_mt.pipe, g_mt.fb, (int32_t)s, y0, y1);
+                } else if (g_mt.fb && g_mt.fb->useSse2) {
+                    igfxgl_raster_deferred_lines_bin_sse2(g_mt.pipe, g_mt.fb, (int32_t)s, y0, y1);
+                } else {
+                    igfxgl_raster_deferred_lines_bin(g_mt.pipe, g_mt.fb, (int32_t)s, y0, y1);
+                }
+            } else if (g_mt.jobKind == IGFXGL_JOB_RASTER_IDX_LINES) {
+                if (g_mt.fb && g_mt.fb->useSse41) {
+                    igfxgl_raster_indexed_lines_bin_sse41(g_mt.pipe, g_mt.fb, (int32_t)s, y0, y1);
+                } else if (g_mt.fb && g_mt.fb->useSse2) {
                     igfxgl_raster_indexed_lines_bin_sse2(g_mt.pipe, g_mt.fb, (int32_t)s, y0, y1);
                 } else {
                     igfxgl_raster_indexed_lines_bin(g_mt.pipe, g_mt.fb, (int32_t)s, y0, y1);
@@ -191,15 +222,20 @@ static void igfxgl_run_xform_slice(int id) {
 static void igfxgl_run_xform_line_verts_slice(int id) {
     uint32_t start = g_mt.sliceVertStart[id];
     uint32_t cnt = g_mt.sliceVertCount[id];
+    IGFXGL_XFORM_V *outV = g_mt.idxOutVerts ? g_mt.idxOutVerts : g_mt.pipe->xformVerts;
     if (cnt > 0u) {
-        if (g_mt.fb && g_mt.fb->useSse2) {
+        if (g_mt.fb && g_mt.fb->useAvx2) {
+            igfxgl_xform_line_verts_range_avx2(g_mt.pipe, g_mt.fb, &g_mt.pipe->fastLineState,
+                                               g_mt.idxObjVerts, start, cnt, outV);
+        } else if (g_mt.fb && g_mt.fb->useSse41) {
+            igfxgl_xform_line_verts_range_sse41(g_mt.pipe, g_mt.fb, &g_mt.pipe->fastLineState,
+                                                g_mt.idxObjVerts, start, cnt, outV);
+        } else if (g_mt.fb && g_mt.fb->useSse2) {
             igfxgl_xform_line_verts_range_sse2(g_mt.pipe, g_mt.fb, &g_mt.pipe->fastLineState,
-                                               g_mt.idxObjVerts, start, cnt,
-                                               g_mt.pipe->xformVerts);
+                                               g_mt.idxObjVerts, start, cnt, outV);
         } else {
             igfxgl_xform_line_verts_range(g_mt.pipe, g_mt.fb, &g_mt.pipe->fastLineState,
-                                          g_mt.idxObjVerts, start, cnt,
-                                          g_mt.pipe->xformVerts);
+                                          g_mt.idxObjVerts, start, cnt, outV);
         }
     }
 }
@@ -339,11 +375,47 @@ static void igfxgl_run_bin_idx_lines_slice(int id) {
     g_mt.sliceLineFastCount[id] = fastC;
 }
 
+static void igfxgl_run_append_idx_lines_slice(int id) {
+    uint32_t start = g_mt.sliceLineStart[id];
+    uint32_t cnt = g_mt.sliceLineCount[id];
+    uint32_t fastC = 0u;
+    IGFXGL_XFORM_V *xfV = g_mt.idxOutVerts ? g_mt.idxOutVerts : g_mt.pipe->xformVerts;
+    g_mt.sliceStats[id][0] = 0u;
+    g_mt.sliceStats[id][1] = 0u;
+    g_mt.sliceStats[id][2] = 0u;
+    if (cnt > 0u) {
+        if (g_mt.fb && g_mt.fb->useSse2) {
+            igfxgl_bin_indexed_lines_append_sse2(g_mt.pipe, g_mt.fb, &g_mt.pipe->fastLineState,
+                                                 g_mt.idxObjVerts, xfV,
+                                                 g_mt.idxLineIndices, start, cnt,
+                                                 g_mt.yStart, g_mt.yEnd, g_mt.stripH, (int32_t)g_mt.numStrips,
+                                                 &g_mt.pipe->lineSliceBins[id],
+                                                 &fastC, g_mt.sliceStats[id]);
+        } else {
+            igfxgl_bin_indexed_lines_append(g_mt.pipe, g_mt.fb, &g_mt.pipe->fastLineState,
+                                            g_mt.idxObjVerts, xfV,
+                                            g_mt.idxLineIndices, start, cnt,
+                                            g_mt.yStart, g_mt.yEnd, g_mt.stripH, (int32_t)g_mt.numStrips,
+                                            &g_mt.pipe->lineSliceBins[id],
+                                            &fastC, g_mt.sliceStats[id]);
+        }
+    }
+    g_mt.sliceLineFastCount[id] = fastC;
+}
+
 static void igfxgl_run_xform_tri_pos_slice(int id) {
     uint32_t start = g_mt.slicePosStart[id];
     uint32_t cnt = g_mt.slicePosCount[id];
     if (cnt > 0u) {
-        if (g_mt.fb && g_mt.fb->useSse2) {
+        if (g_mt.fb && g_mt.fb->useAvx2) {
+            igfxgl_xform_tri_pos_range_avx2(g_mt.pipe, g_mt.fb, g_mt.stUniquePos,
+                                            start, cnt, g_mt.stPosAllInside,
+                                            g_mt.pipe->xformPos, g_mt.pipe->xformBox);
+        } else if (g_mt.fb && g_mt.fb->useSse41) {
+            igfxgl_xform_tri_pos_range_sse41(g_mt.pipe, g_mt.fb, g_mt.stUniquePos,
+                                             start, cnt, g_mt.stPosAllInside,
+                                             g_mt.pipe->xformPos, g_mt.pipe->xformBox);
+        } else if (g_mt.fb && g_mt.fb->useSse2) {
             igfxgl_xform_tri_pos_range_sse2(g_mt.pipe, g_mt.fb, g_mt.stUniquePos,
                                             start, cnt, g_mt.stPosAllInside,
                                             g_mt.pipe->xformPos, g_mt.pipe->xformBox);
@@ -361,7 +433,9 @@ static void igfxgl_run_clear_fb_slice(int id) {
     if (cnt == 0u) return;
     if (g_mt.clearDoColor && g_mt.fb->color) {
         uint32_t *dst = g_mt.fb->color + start;
-        if (g_mt.pipe->useSse2 && g_mt.fb->useSse2) {
+        if (g_mt.pipe->useAvx2 && g_mt.fb->useAvx2) {
+            igfxgl_clear_u32_avx2(dst, g_mt.clearColorVal, cnt);
+        } else if (g_mt.pipe->useSse2 && g_mt.fb->useSse2) {
             igfxgl_clear_u32_sse2(dst, g_mt.clearColorVal, cnt);
         } else {
             uint32_t k;
@@ -370,7 +444,9 @@ static void igfxgl_run_clear_fb_slice(int id) {
     }
     if (g_mt.clearDoDepth && g_mt.fb->depth) {
         uint32_t *dst = g_mt.fb->depth + start;
-        if (g_mt.pipe->useSse2 && g_mt.fb->useSse2) {
+        if (g_mt.pipe->useAvx2 && g_mt.fb->useAvx2) {
+            igfxgl_clear_u32_avx2(dst, g_mt.clearDepthVal, cnt);
+        } else if (g_mt.pipe->useSse2 && g_mt.fb->useSse2) {
             igfxgl_clear_u32_sse2(dst, g_mt.clearDepthVal, cnt);
         } else {
             uint32_t k;
@@ -379,15 +455,72 @@ static void igfxgl_run_clear_fb_slice(int id) {
     }
 }
 
+static void igfxgl_mt_wake_workers(int activeSlices) {
+    int n = g_mt.numWorkers;
+    int i;
+    g_mt.activeSlices = activeSlices;
+    __atomic_store_n(&g_mt.spinAllowed, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mt.callerWaitingEvent, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mt.pending, n - 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_mt.jobGen, 1, __ATOMIC_SEQ_CST);
+    for (i = 0; i < n - 1; i++) {
+        if (__atomic_load_n(&g_mt.workerSleeping[i + 1], __ATOMIC_SEQ_CST)) {
+            SetEvent(g_mt.startEvents[i]);
+        }
+    }
+}
+
+static void igfxgl_mt_wait_workers(void) {
+    int spins = 0;
+    while (__atomic_load_n(&g_mt.pending, __ATOMIC_ACQUIRE) > 0) {
+        if (spins >= 8192) {
+            __atomic_store_n(&g_mt.callerWaitingEvent, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&g_mt.pending, __ATOMIC_SEQ_CST) > 0) {
+                WaitForSingleObject(g_mt.doneEvent, INFINITE);
+            }
+            __atomic_store_n(&g_mt.callerWaitingEvent, 0, __ATOMIC_RELEASE);
+        } else {
+            __asm__ __volatile__("pause" ::: "memory");
+            spins++;
+        }
+    }
+}
+
+void igfxgl_mt_park_workers(void) {
+    __atomic_store_n(&g_mt.spinAllowed, 0, __ATOMIC_RELEASE);
+}
+
 static DWORD WINAPI igfxgl_worker_proc(LPVOID param) {
     int id = (int)(ULONG_PTR)param; /* 1..numWorkers-1 */
     int mxcsrInit = 0;
+    LONG myGen = 0;
     for (;;) {
-        WaitForSingleObject(g_mt.startEvents[id - 1], INFINITE);
-        if (g_mt.shutdown) {
+        LONG curGen;
+        int spins = 0;
+        while ((curGen = __atomic_load_n(&g_mt.jobGen, __ATOMIC_ACQUIRE)) == myGen) {
+            if (__atomic_load_n(&g_mt.shutdown, __ATOMIC_ACQUIRE)) {
+                return 0;
+            }
+            if (!__atomic_load_n(&g_mt.spinAllowed, __ATOMIC_RELAXED) || spins >= 4096) {
+                __atomic_store_n(&g_mt.workerSleeping[id], 1, __ATOMIC_SEQ_CST);
+                curGen = __atomic_load_n(&g_mt.jobGen, __ATOMIC_SEQ_CST);
+                if (curGen != myGen || __atomic_load_n(&g_mt.shutdown, __ATOMIC_SEQ_CST)) {
+                    __atomic_store_n(&g_mt.workerSleeping[id], 0, __ATOMIC_RELEASE);
+                    break;
+                }
+                WaitForSingleObject(g_mt.startEvents[id - 1], INFINITE);
+                __atomic_store_n(&g_mt.workerSleeping[id], 0, __ATOMIC_RELEASE);
+                spins = 0;
+            } else {
+                __asm__ __volatile__("pause" ::: "memory");
+                spins++;
+            }
+        }
+        if (__atomic_load_n(&g_mt.shutdown, __ATOMIC_ACQUIRE)) {
             break;
         }
-        if (g_mt.pipe && g_mt.fb) {
+        myGen = curGen;
+        if (g_mt.pipe && g_mt.fb && id < g_mt.activeSlices) {
             if (g_mt.fb->useSse2 && !mxcsrInit) {
                 igfxgl_sse2_init_mxcsr();
                 mxcsrInit = 1;
@@ -406,6 +539,8 @@ static DWORD WINAPI igfxgl_worker_proc(LPVOID param) {
                 igfxgl_run_state_tris_slice(id);
             } else if (g_mt.jobKind == IGFXGL_JOB_BIN_IDX_LINES) {
                 igfxgl_run_bin_idx_lines_slice(id);
+            } else if (g_mt.jobKind == IGFXGL_JOB_APPEND_IDX_LINES) {
+                igfxgl_run_append_idx_lines_slice(id);
             } else if (g_mt.jobKind == IGFXGL_JOB_XFORM_TRI_POS) {
                 igfxgl_run_xform_tri_pos_slice(id);
             } else if (g_mt.jobKind == IGFXGL_JOB_CLEAR_FB) {
@@ -414,8 +549,10 @@ static DWORD WINAPI igfxgl_worker_proc(LPVOID param) {
                 igfxgl_run_strips();
             }
         }
-        if (InterlockedDecrement(&g_mt.pending) == 0) {
-            SetEvent(g_mt.doneEvent);
+        if (__atomic_sub_fetch(&g_mt.pending, 1, __ATOMIC_SEQ_CST) == 0) {
+            if (__atomic_load_n(&g_mt.callerWaitingEvent, __ATOMIC_SEQ_CST)) {
+                SetEvent(g_mt.doneEvent);
+            }
         }
     }
     return 0;
@@ -472,6 +609,12 @@ void igfxgl_mt_init(void) {
     g_mt.sse2Mutex = NULL;
 #endif
     g_mt.shutdown = 0;
+    g_mt.jobGen = 0;
+    g_mt.spinAllowed = 0;
+    g_mt.callerWaitingEvent = 0;
+    for (i = 0; i < IGFXGL_MAX_WORKERS; i++) {
+        g_mt.workerSleeping[i] = 0;
+    }
     g_mt.numWorkers = 1;
     if (n > 1) {
         g_mt.doneEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -520,7 +663,8 @@ void igfxgl_mt_shutdown(void) {
         LeaveCriticalSection(&g_mt.cs);
         return;
     }
-    g_mt.shutdown = 1;
+    __atomic_store_n(&g_mt.spinAllowed, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_mt.shutdown, 1, __ATOMIC_SEQ_CST);
     for (i = 0; i < g_mt.numWorkers - 1; i++) {
         if (g_mt.startEvents[i]) SetEvent(g_mt.startEvents[i]);
     }
@@ -625,8 +769,9 @@ static void igfxgl_sse2_enter(
         return;
     }
     if (!g_mt.sse2PinOk || !g_mt.sse2Mutex) {
-        p->useSse2 = 0;
-        fb->useSse2 = 0;
+        p->useSse2 = 0; fb->useSse2 = 0;
+        p->useSse41 = 0; fb->useSse41 = 0;
+        p->useAvx2 = 0; fb->useAvx2 = 0;
         *outSavedUse = -1;
         return;
     }
@@ -640,8 +785,9 @@ static void igfxgl_sse2_enter(
     oldMask = SetThreadAffinityMask(GetCurrentThread(), g_mt.cpuMasks[0]);
     if (oldMask == 0) {
         ReleaseMutex(g_mt.sse2Mutex);
-        p->useSse2 = 0;
-        fb->useSse2 = 0;
+        p->useSse2 = 0; fb->useSse2 = 0;
+        p->useSse41 = 0; fb->useSse41 = 0;
+        p->useAvx2 = 0; fb->useAvx2 = 0;
         *outSavedUse = -1;
         return;
     }
@@ -658,8 +804,9 @@ static void igfxgl_sse2_enter(
         return;
     }
     if (!g_mt.sse2PinOk || !g_mt.sse2Mutex) {
-        p->useSse2 = 0;
-        fb->useSse2 = 0;
+        p->useSse2 = 0; fb->useSse2 = 0;
+        p->useSse41 = 0; fb->useSse41 = 0;
+        p->useAvx2 = 0; fb->useAvx2 = 0;
         *outSavedUse = -1;
         return;
     }
@@ -689,16 +836,18 @@ static void igfxgl_sse2_leave(
         }
         ReleaseMutex(g_mt.sse2Mutex);
     } else if (savedUse == -1 && p && fb) {
-        p->useSse2 = 1;
-        fb->useSse2 = 1;
+        p->useSse2 = 1; fb->useSse2 = 1;
+        p->useSse41 = igfxgl_detect_sse41(); fb->useSse41 = p->useSse41;
+        p->useAvx2 = igfxgl_detect_avx2(); fb->useAvx2 = p->useAvx2;
     }
 #elif defined(WIN98)
     (void)oldMask;
     if (savedUse == 2) {
         ReleaseMutex(g_mt.sse2Mutex);
     } else if (savedUse == -1 && p && fb) {
-        p->useSse2 = 1;
-        fb->useSse2 = 1;
+        p->useSse2 = 1; fb->useSse2 = 1;
+        p->useSse41 = igfxgl_detect_sse41(); fb->useSse41 = p->useSse41;
+        p->useAvx2 = igfxgl_detect_avx2(); fb->useAvx2 = p->useAvx2;
     }
 #else
     (void)p;
@@ -751,13 +900,9 @@ void igfxgl_mt_clear_fb(IGFXGL_PIPELINE *p, IGFXGL_FB *fb, uint32_t mask) {
         g_mt.clearDoDepth = doDepth;
         g_mt.clearColorVal = colVal;
         g_mt.clearDepthVal = depthVal;
-        g_mt.pending = n - 1;
-        ResetEvent(g_mt.doneEvent);
-        for (i = 0; i < n - 1; i++) {
-            SetEvent(g_mt.startEvents[i]);
-        }
+        igfxgl_mt_wake_workers(n);
         igfxgl_run_clear_fb_slice(0);
-        WaitForSingleObject(g_mt.doneEvent, INFINITE);
+        igfxgl_mt_wait_workers();
         g_mt.pipe = NULL;
         g_mt.fb = NULL;
         LeaveCriticalSection(&g_mt.cs);
@@ -794,6 +939,10 @@ void igfxgl_mt_raster_batch(IGFXGL_PIPELINE *p, IGFXGL_FB *fb) {
     igfxgl_sse2_enter(p, fb, &oldSse2Mask, &savedSse2Use);
     stripH = IGFXGL_TRI_STRIP_H;
     numStrips = (yEnd - yStart + stripH - 1) / stripH;
+    if (numStrips > (LONG)IGFXGL_MAX_STRIPS) {
+        stripH = (yEnd - yStart + (int32_t)IGFXGL_MAX_STRIPS - 1) / (int32_t)IGFXGL_MAX_STRIPS;
+        numStrips = (yEnd - yStart + stripH - 1) / stripH;
+    }
     p->preTrisValid = 0;
 
     if (fb->useMmx && p->primCount >= 64u && numStrips > 1 &&
@@ -818,13 +967,9 @@ void igfxgl_mt_raster_batch(IGFXGL_PIPELINE *p, IGFXGL_FB *fb) {
                     g_mt.sliceTriStart[i] = s0;
                     g_mt.sliceTriCount[i] = cnt;
                 }
-                g_mt.pending = n - 1;
-                ResetEvent(g_mt.doneEvent);
-                for (i = 0; i < n - 1; i++) {
-                    SetEvent(g_mt.startEvents[i]);
-                }
+                igfxgl_mt_wake_workers(n);
                 igfxgl_run_setup_tris_slice(0);
-                WaitForSingleObject(g_mt.doneEvent, INFINITE);
+                igfxgl_mt_wait_workers();
                 g_mt.pipe = NULL;
                 g_mt.fb = NULL;
             }
@@ -958,7 +1103,6 @@ void igfxgl_mt_raster_batch(IGFXGL_PIPELINE *p, IGFXGL_FB *fb) {
     EnterCriticalSection(&g_mt.cs);
     {
         int n = g_mt.numWorkers;
-        int i;
 
         g_mt.jobKind = IGFXGL_JOB_RASTER_BATCH;
         g_mt.pipe = p;
@@ -968,17 +1112,12 @@ void igfxgl_mt_raster_batch(IGFXGL_PIPELINE *p, IGFXGL_FB *fb) {
         g_mt.stripH = stripH;
         g_mt.numStrips = numStrips;
         g_mt.nextStrip = 0;
-        g_mt.pending = n - 1;
-        ResetEvent(g_mt.doneEvent);
-
-        for (i = 0; i < n - 1; i++) {
-            SetEvent(g_mt.startEvents[i]);
-        }
+        igfxgl_mt_wake_workers(n);
 
         /* Calling thread steals strips concurrently with workers */
         igfxgl_run_strips();
 
-        WaitForSingleObject(g_mt.doneEvent, INFINITE);
+        igfxgl_mt_wait_workers();
         g_mt.pipe = NULL;
         g_mt.fb = NULL;
     }
@@ -1080,6 +1219,9 @@ void igfxgl_mt_submit_lines(IGFXGL_CTX *ctx, const IGFXGL_VERT *verts, uint32_t 
         return;
     }
 
+    if (p->deferLineCmdCount > 0u) {
+        igfxgl_mt_flush_deferred_lines(ctx);
+    }
     if (p->primCount > 0u) {
         igfxgl_ctx_flush(ctx);
     }
@@ -1144,15 +1286,11 @@ void igfxgl_mt_submit_lines(IGFXGL_CTX *ctx, const IGFXGL_VERT *verts, uint32_t 
             g_mt.pipe = p;
             g_mt.fb = fb;
             g_mt.lineVerts = chunkVerts;
-            g_mt.pending = numSlices - 1;
-            ResetEvent(g_mt.doneEvent);
-
-            for (i = 0; i < numSlices - 1; i++) {
-                SetEvent(g_mt.startEvents[i]);
-            }
+            (void)i;
+            igfxgl_mt_wake_workers(numSlices);
 
             igfxgl_run_xform_slice(0);
-            WaitForSingleObject(g_mt.doneEvent, INFINITE);
+            igfxgl_mt_wait_workers();
 
             for (sl = 0; sl < numSlices; sl++) {
                 uint32_t oc = g_mt.sliceOutCount[sl];
@@ -1234,7 +1372,6 @@ void igfxgl_mt_submit_lines(IGFXGL_CTX *ctx, const IGFXGL_VERT *verts, uint32_t 
                     EnterCriticalSection(&g_mt.cs);
                     {
                         int n = g_mt.numWorkers;
-                        int i;
                         g_mt.jobKind = IGFXGL_JOB_RASTER_FAST_LINES;
                         g_mt.pipe = p;
                         g_mt.fb = fb;
@@ -1243,14 +1380,9 @@ void igfxgl_mt_submit_lines(IGFXGL_CTX *ctx, const IGFXGL_VERT *verts, uint32_t 
                         g_mt.stripH = stripH;
                         g_mt.numStrips = numStrips;
                         g_mt.nextStrip = 0;
-                        g_mt.pending = n - 1;
-                        ResetEvent(g_mt.doneEvent);
-
-                        for (i = 0; i < n - 1; i++) {
-                            SetEvent(g_mt.startEvents[i]);
-                        }
+                        igfxgl_mt_wake_workers(n);
                         igfxgl_run_strips();
-                        WaitForSingleObject(g_mt.doneEvent, INFINITE);
+                        igfxgl_mt_wait_workers();
                         g_mt.pipe = NULL;
                         g_mt.fb = NULL;
                     }
@@ -1273,6 +1405,90 @@ void igfxgl_mt_submit_lines(IGFXGL_CTX *ctx, const IGFXGL_VERT *verts, uint32_t 
 
         offset += chunkLines;
     }
+}
+
+void igfxgl_mt_flush_deferred_lines(IGFXGL_CTX *ctx) {
+    IGFXGL_PIPELINE *p;
+    IGFXGL_FB *fb;
+    DWORD_PTR oldSse2Mask = 0;
+    int savedSse2Use = 0;
+
+    if (!ctx) return;
+    p = &ctx->pipeline;
+    fb = &ctx->fb;
+    if (p->deferLineCmdCount == 0u) {
+        p->deferLineVertUsed = 0u;
+        p->deferLineTotalPrims = 0u;
+        return;
+    }
+
+    if (p->deferLineTotalPrims > 0u && fb->color && fb->width > 0 && fb->height > 0) {
+        const int doProf = ctx->enableProfile;
+        int32_t yStart = p->deferLineClipT;
+        int32_t yEnd = p->deferLineClipB;
+        int32_t stripH = p->deferLineStripH;
+        LONG numStrips = (LONG)p->deferLineNumStrips;
+        LARGE_INTEGER t0, t1;
+        uint64_t ft0 = doProf ? gl_rdtsc() : 0u;
+
+        t0.QuadPart = 0; t1.QuadPart = 0;
+        if (doProf) QueryPerformanceCounter(&t0);
+
+        igfxgl_sse2_enter(p, fb, &oldSse2Mask, &savedSse2Use);
+        if (!g_mt.initialized || g_mt.numWorkers <= 1 || numStrips <= 1) {
+            int32_t s;
+            for (s = 0; s < (int32_t)numStrips; s++) {
+                int32_t y0 = yStart + s * stripH;
+                int32_t y1 = y0 + stripH;
+                if (y1 > yEnd) y1 = yEnd;
+                if (y0 < y1) {
+                    if (fb->useSse41) {
+                        igfxgl_raster_deferred_lines_bin_sse41(p, fb, s, y0, y1);
+                    } else if (fb->useSse2) {
+                        igfxgl_raster_deferred_lines_bin_sse2(p, fb, s, y0, y1);
+                    } else {
+                        igfxgl_raster_deferred_lines_bin(p, fb, s, y0, y1);
+                    }
+                }
+            }
+        } else {
+            EnterCriticalSection(&g_mt.cs);
+            {
+                int n = g_mt.numWorkers;
+                g_mt.jobKind = IGFXGL_JOB_RASTER_DEFER_LINES;
+                g_mt.pipe = p;
+                g_mt.fb = fb;
+                g_mt.yStart = yStart;
+                g_mt.yEnd = yEnd;
+                g_mt.stripH = stripH;
+                g_mt.numStrips = numStrips;
+                g_mt.nextStrip = 0;
+                igfxgl_mt_wake_workers(n);
+                igfxgl_run_strips();
+                igfxgl_mt_wait_workers();
+                g_mt.pipe = NULL;
+                g_mt.fb = NULL;
+            }
+            LeaveCriticalSection(&g_mt.cs);
+        }
+        igfxgl_sse2_leave(p, fb, oldSse2Mask, savedSse2Use);
+
+        if (doProf) {
+            QueryPerformanceCounter(&t1);
+            ctx->profQpcRaster += (uint64_t)(t1.QuadPart - t0.QuadPart);
+            ctx->profQpcLineRaster += (uint64_t)(t1.QuadPart - t0.QuadPart);
+            ctx->profTscFlush += (gl_rdtsc() - ft0);
+        }
+        ctx->profFlushes++;
+        ctx->profStates++;
+        ctx->profPrims += p->deferLineTotalPrims;
+        p->statTrisDrawn += p->deferLineTotalPrims;
+        ctx->fbDirty = 1;
+    }
+
+    p->deferLineCmdCount = 0u;
+    p->deferLineVertUsed = 0u;
+    p->deferLineTotalPrims = 0u;
 }
 
 void igfxgl_mt_submit_indexed_lines(
@@ -1300,16 +1516,12 @@ void igfxgl_mt_submit_indexed_lines(
     }
 
     if (p->primCount > 0u) {
+        /* Flush queued triangles (and any earlier deferred lines) before these lines */
         igfxgl_ctx_flush(ctx);
     }
 
     igfxgl_pipeline_prepare_submit(p, fb);
     igfxgl_pipeline_fill_state(p, &p->fastLineState);
-    if (!igfxgl_pipeline_ensure_xform_verts(p, vertCount)) {
-        return;
-    }
-
-    igfxgl_sse2_enter(p, fb, &oldSse2Mask, &savedSse2Use);
 
     fl = p->fastLineState.flags;
     lineIsFast = !(fl & (IGFXGL_PF_BLEND | IGFXGL_PF_ALPHA_TEST | IGFXGL_PF_STENCIL_TEST)) &&
@@ -1317,6 +1529,258 @@ void igfxgl_mt_submit_indexed_lines(
                  (!(fl & IGFXGL_PF_DEPTH_TEST) ||
                   p->fastLineState.depthFunc == IGFXGL_LESS ||
                   p->fastLineState.depthFunc == IGFXGL_LEQUAL);
+
+    /* Frame-wide deferred L2-tiled wireframe batching path:
+     * Accumulates transformed unique vertices + per-strip direct bin entries across all
+     * glCallLists of the frame and rasterizes all strips in ONE L2-resident pass at flush! */
+    if (lineIsFast && lineCount >= 64u && vertCount <= IGFXGL_MAX_DEFER_LINE_VERTS) {
+        uint32_t neededCmds = (lineCount + 32767u) / 32768u;
+        if (neededCmds <= IGFXGL_MAX_DEFER_LINE_CMDS) {
+            if (p->deferLineCmdCount > 0u) {
+                const uint32_t rastFlagsMask = (IGFXGL_PF_DEPTH_TEST | IGFXGL_PF_DEPTH_WRITE | IGFXGL_PF_FLAT);
+                if (fb->clipL != p->deferLineClipL ||
+                    fb->clipT != p->deferLineClipT ||
+                    fb->clipR != p->deferLineClipR ||
+                    fb->clipB != p->deferLineClipB ||
+                    ((fl ^ p->deferLineState.flags) & rastFlagsMask) != 0u ||
+                    ((fl & IGFXGL_PF_DEPTH_TEST) != 0u &&
+                     p->fastLineState.depthFunc != p->deferLineState.depthFunc) ||
+                    p->deferLineVertUsed + vertCount > IGFXGL_MAX_DEFER_LINE_VERTS ||
+                    p->deferLineCmdCount + neededCmds > IGFXGL_MAX_DEFER_LINE_CMDS) {
+                    igfxgl_mt_flush_deferred_lines(ctx);
+                }
+            }
+            if (igfxgl_pipeline_ensure_xform_verts(p, p->deferLineVertUsed + vertCount) &&
+                igfxgl_pipeline_ensure_defer_line_cmds(p, p->deferLineCmdCount + neededCmds)) {
+                uint32_t vertBase;
+                IGFXGL_XFORM_V *xfOut;
+                int32_t yStart, yEnd, stripH, numStrips;
+
+                if (p->deferLineCmdCount == 0u) {
+                    int32_t ySpan = fb->clipB - fb->clipT;
+                    int sl, s;
+                    if ((ySpan + 31) / 32 <= (int32_t)IGFXGL_MAX_LINE_STRIPS) {
+                        stripH = 32;
+                    } else if ((ySpan + 63) / 64 <= (int32_t)IGFXGL_MAX_LINE_STRIPS) {
+                        stripH = 64;
+                    } else {
+                        stripH = (ySpan + (int32_t)IGFXGL_MAX_LINE_STRIPS - 1) / (int32_t)IGFXGL_MAX_LINE_STRIPS;
+                    }
+                    numStrips = (ySpan + stripH - 1) / stripH;
+                    if (numStrips < 1) numStrips = 1;
+                    p->deferLineClipL = fb->clipL;
+                    p->deferLineClipT = fb->clipT;
+                    p->deferLineClipR = fb->clipR;
+                    p->deferLineClipB = fb->clipB;
+                    p->deferLineStripH = stripH;
+                    p->deferLineNumStrips = numStrips;
+                    p->deferLineState = p->fastLineState;
+                    p->deferLineVertUsed = 0u;
+                    p->deferLineTotalPrims = 0u;
+                    for (sl = 0; sl < (int)IGFXGL_MAX_LINE_SLICES; sl++) {
+                        for (s = 0; s < numStrips; s++) {
+                            p->lineSliceBins[sl].count[s] = 0u;
+                        }
+                        p->lineSliceBins[sl].slowCount = 0u;
+                    }
+                }
+
+                yStart = p->deferLineClipT;
+                yEnd = p->deferLineClipB;
+                stripH = p->deferLineStripH;
+                numStrips = p->deferLineNumStrips;
+                vertBase = p->deferLineVertUsed;
+                xfOut = p->xformVerts + vertBase;
+
+                igfxgl_sse2_enter(p, fb, &oldSse2Mask, &savedSse2Use);
+
+                /* Phase 1A: Parallel unique-vertex transform into p->xformVerts + vertBase */
+                {
+                    const int doProf = ctx->enableProfile;
+                    LARGE_INTEGER lt0, lt1;
+                    lt0.QuadPart = 0; lt1.QuadPart = 0;
+                    if (doProf) QueryPerformanceCounter(&lt0);
+                    if (g_mt.initialized && g_mt.numWorkers > 1 && vertCount >= 256u) {
+                        vSlices = g_mt.numWorkers;
+                    }
+                    if (vSlices <= 1) {
+                        if (fb->useAvx2) {
+                            igfxgl_xform_line_verts_range_avx2(p, fb, &p->fastLineState, objVerts,
+                                                               0u, vertCount, xfOut);
+                        } else if (fb->useSse41) {
+                            igfxgl_xform_line_verts_range_sse41(p, fb, &p->fastLineState, objVerts,
+                                                                0u, vertCount, xfOut);
+                        } else if (fb->useSse2) {
+                            igfxgl_xform_line_verts_range_sse2(p, fb, &p->fastLineState, objVerts,
+                                                               0u, vertCount, xfOut);
+                        } else {
+                            igfxgl_xform_line_verts_range(p, fb, &p->fastLineState, objVerts,
+                                                          0u, vertCount, xfOut);
+                        }
+                    } else {
+                        uint32_t base = vertCount / (uint32_t)vSlices;
+                        uint32_t rem = vertCount % (uint32_t)vSlices;
+                        uint32_t cur = 0u;
+                        int sl;
+                        EnterCriticalSection(&g_mt.cs);
+                        for (sl = 0; sl < vSlices; sl++) {
+                            uint32_t cnt = base + (((uint32_t)sl < rem) ? 1u : 0u);
+                            g_mt.sliceVertStart[sl] = cur;
+                            g_mt.sliceVertCount[sl] = cnt;
+                            cur += cnt;
+                        }
+                        g_mt.jobKind = IGFXGL_JOB_XFORM_LINE_VERTS;
+                        g_mt.pipe = p;
+                        g_mt.fb = fb;
+                        g_mt.idxObjVerts = objVerts;
+                        g_mt.idxOutVerts = xfOut;
+                        igfxgl_mt_wake_workers(vSlices);
+                        igfxgl_run_xform_line_verts_slice(0);
+                        igfxgl_mt_wait_workers();
+                        g_mt.idxObjVerts = NULL;
+                        g_mt.idxOutVerts = NULL;
+                        g_mt.pipe = NULL;
+                        g_mt.fb = NULL;
+                        LeaveCriticalSection(&g_mt.cs);
+                    }
+                    if (doProf) {
+                        QueryPerformanceCounter(&lt1);
+                        g_mtLineXformQpc += (uint64_t)(lt1.QuadPart - lt0.QuadPart);
+                    }
+                }
+                p->deferLineVertUsed = vertBase + vertCount;
+
+                /* Phase 1B: Parallel direct-index line bin append (deferred until flush!) */
+                while (offset < lineCount) {
+                    uint32_t chunkLines = lineCount - offset;
+                    const uint32_t *chunkIdx = indices + (size_t)offset * 2u;
+                    int numSlices = 1, sl;
+                    int32_t s;
+                    uint32_t fastSum = 0u, slowSum = 0u, prevSlow[IGFXGL_MAX_LINE_SLICES];
+                    IGFXGL_DEFER_LINE_CMD *cmd = &p->deferLineCmds[p->deferLineCmdCount];
+                    LARGE_INTEGER ls0, ls1;
+
+                    if (chunkLines > 32768u) chunkLines = 32768u;
+                    if (g_mt.initialized && g_mt.numWorkers > 1 && chunkLines >= 256u) {
+                        numSlices = g_mt.numWorkers;
+                    }
+                    if (numSlices > (int)IGFXGL_MAX_LINE_SLICES) {
+                        numSlices = (int)IGFXGL_MAX_LINE_SLICES;
+                    }
+
+                    cmd->vertBase = vertBase;
+                    cmd->numSlices = (uint8_t)numSlices;
+                    cmd->padCmd[0] = cmd->padCmd[1] = cmd->padCmd[2] = 0u;
+                    cmd->dIdx = chunkIdx;
+                    for (sl = 0; sl < numSlices; sl++) {
+                        prevSlow[sl] = p->lineSliceBins[sl].slowCount;
+                        for (s = 0; s < numStrips; s++) {
+                            cmd->binStart[sl][s] = p->lineSliceBins[sl].count[s];
+                        }
+                    }
+
+                    p->lineDirectPairs = linePairs ? (linePairs + offset) : NULL;
+                    ls0.QuadPart = 0; ls1.QuadPart = 0;
+                    if (ctx->enableProfile) QueryPerformanceCounter(&ls0);
+
+                    if (numSlices <= 1) {
+                        uint32_t st3[3] = { 0u, 0u, 0u };
+                        if (fb->useSse2) {
+                            igfxgl_bin_indexed_lines_append_sse2(p, fb, &p->fastLineState,
+                                                                 objVerts, xfOut, chunkIdx,
+                                                                 0u, chunkLines,
+                                                                 yStart, yEnd, stripH, numStrips,
+                                                                 &p->lineSliceBins[0], &fastSum, st3);
+                        } else {
+                            igfxgl_bin_indexed_lines_append(p, fb, &p->fastLineState,
+                                                            objVerts, xfOut, chunkIdx,
+                                                            0u, chunkLines,
+                                                            yStart, yEnd, stripH, numStrips,
+                                                            &p->lineSliceBins[0], &fastSum, st3);
+                        }
+                        slowSum = p->lineSliceBins[0].slowCount - prevSlow[0];
+                        p->statLineFlat += st3[0];
+                        p->statLineSmooth += st3[1];
+                        p->statLineFallback += st3[2];
+                    } else {
+                        uint32_t base = chunkLines / (uint32_t)numSlices;
+                        uint32_t rem = chunkLines % (uint32_t)numSlices;
+                        uint32_t cur = 0u;
+                        EnterCriticalSection(&g_mt.cs);
+                        for (sl = 0; sl < numSlices; sl++) {
+                            uint32_t cnt = base + (((uint32_t)sl < rem) ? 1u : 0u);
+                            g_mt.sliceLineStart[sl] = cur;
+                            g_mt.sliceLineCount[sl] = cnt;
+                            g_mt.sliceLineFastCount[sl] = 0u;
+                            cur += cnt;
+                        }
+                        g_mt.jobKind = IGFXGL_JOB_APPEND_IDX_LINES;
+                        g_mt.pipe = p;
+                        g_mt.fb = fb;
+                        g_mt.idxObjVerts = objVerts;
+                        g_mt.idxOutVerts = xfOut;
+                        g_mt.idxLineIndices = chunkIdx;
+                        g_mt.yStart = yStart;
+                        g_mt.yEnd = yEnd;
+                        g_mt.stripH = stripH;
+                        g_mt.numStrips = numStrips;
+                        igfxgl_mt_wake_workers(numSlices);
+                        igfxgl_run_append_idx_lines_slice(0);
+                        igfxgl_mt_wait_workers();
+                        for (sl = 0; sl < numSlices; sl++) {
+                            fastSum += g_mt.sliceLineFastCount[sl];
+                            slowSum += (p->lineSliceBins[sl].slowCount - prevSlow[sl]);
+                            p->statLineFlat += g_mt.sliceStats[sl][0];
+                            p->statLineSmooth += g_mt.sliceStats[sl][1];
+                            p->statLineFallback += g_mt.sliceStats[sl][2];
+                        }
+                        g_mt.idxObjVerts = NULL;
+                        g_mt.idxOutVerts = NULL;
+                        g_mt.idxLineIndices = NULL;
+                        g_mt.pipe = NULL;
+                        g_mt.fb = NULL;
+                        LeaveCriticalSection(&g_mt.cs);
+                    }
+                    if (ctx->enableProfile) {
+                        QueryPerformanceCounter(&ls1);
+                        g_mtLineSetupQpc += (uint64_t)(ls1.QuadPart - ls0.QuadPart);
+                    }
+
+                    p->lineDirectPairs = NULL;
+                    for (sl = 0; sl < numSlices; sl++) {
+                        for (s = 0; s < numStrips; s++) {
+                            cmd->binEnd[sl][s] = p->lineSliceBins[sl].count[s];
+                        }
+                    }
+
+                    {
+                        uint32_t chunkOut = fastSum + slowSum;
+                        ctx->profLineDirectFast += fastSum;
+                        ctx->profLineDirectSlow += slowSum;
+                        p->statKindLine += chunkOut;
+                        p->statLineFast += chunkOut;
+                        if (chunkOut > 0u) {
+                            p->deferLineCmdCount++;
+                            p->deferLineTotalPrims += chunkOut;
+                        }
+                    }
+                    offset += chunkLines;
+                }
+
+                igfxgl_sse2_leave(p, fb, oldSse2Mask, savedSse2Use);
+                return;
+            }
+        }
+    }
+
+    if (p->deferLineCmdCount > 0u) {
+        igfxgl_mt_flush_deferred_lines(ctx);
+    }
+    if (!igfxgl_pipeline_ensure_xform_verts(p, vertCount)) {
+        return;
+    }
+
+    igfxgl_sse2_enter(p, fb, &oldSse2Mask, &savedSse2Use);
 
     /* Phase 1A: Parallel unique-vertex transform + fog */
     {
@@ -1328,7 +1792,13 @@ void igfxgl_mt_submit_indexed_lines(
             vSlices = g_mt.numWorkers;
         }
         if (vSlices <= 1) {
-            if (fb->useSse2) {
+            if (fb->useAvx2) {
+                igfxgl_xform_line_verts_range_avx2(p, fb, &p->fastLineState, objVerts,
+                                                   0u, vertCount, p->xformVerts);
+            } else if (fb->useSse41) {
+                igfxgl_xform_line_verts_range_sse41(p, fb, &p->fastLineState, objVerts,
+                                                    0u, vertCount, p->xformVerts);
+            } else if (fb->useSse2) {
                 igfxgl_xform_line_verts_range_sse2(p, fb, &p->fastLineState, objVerts,
                                                    0u, vertCount, p->xformVerts);
             } else {
@@ -1339,7 +1809,7 @@ void igfxgl_mt_submit_indexed_lines(
             uint32_t base = vertCount / (uint32_t)vSlices;
             uint32_t rem = vertCount % (uint32_t)vSlices;
             uint32_t cur = 0u;
-            int sl, i;
+            int sl;
 
             EnterCriticalSection(&g_mt.cs);
             for (sl = 0; sl < vSlices; sl++) {
@@ -1352,14 +1822,12 @@ void igfxgl_mt_submit_indexed_lines(
             g_mt.pipe = p;
             g_mt.fb = fb;
             g_mt.idxObjVerts = objVerts;
-            g_mt.pending = vSlices - 1;
-            ResetEvent(g_mt.doneEvent);
-            for (i = 0; i < vSlices - 1; i++) {
-                SetEvent(g_mt.startEvents[i]);
-            }
+            g_mt.idxOutVerts = p->xformVerts;
+            igfxgl_mt_wake_workers(vSlices);
             igfxgl_run_xform_line_verts_slice(0);
-            WaitForSingleObject(g_mt.doneEvent, INFINITE);
+            igfxgl_mt_wait_workers();
             g_mt.idxObjVerts = NULL;
+            g_mt.idxOutVerts = NULL;
             g_mt.pipe = NULL;
             g_mt.fb = NULL;
             LeaveCriticalSection(&g_mt.cs);
@@ -1456,13 +1924,10 @@ void igfxgl_mt_submit_indexed_lines(
                 g_mt.yEnd = yEnd;
                 g_mt.stripH = stripH;
                 g_mt.numStrips = numStrips;
-                g_mt.pending = numSlices - 1;
-                ResetEvent(g_mt.doneEvent);
-                for (i = 0; i < numSlices - 1; i++) {
-                    SetEvent(g_mt.startEvents[i]);
-                }
+                (void)i;
+                igfxgl_mt_wake_workers(numSlices);
                 igfxgl_run_bin_idx_lines_slice(0);
-                WaitForSingleObject(g_mt.doneEvent, INFINITE);
+                igfxgl_mt_wait_workers();
                 for (sl = 0; sl < numSlices; sl++) {
                     fastSum += g_mt.sliceLineFastCount[sl];
                     slowSum += p->lineSliceBins[sl].slowCount;
@@ -1500,7 +1965,9 @@ void igfxgl_mt_submit_indexed_lines(
                         int32_t y1 = y0 + stripH;
                         if (y1 > yEnd) y1 = yEnd;
                         if (y0 < y1) {
-                            if (fb->useSse2) {
+                            if (fb->useSse41) {
+                                igfxgl_raster_indexed_lines_bin_sse41(p, fb, s, y0, y1);
+                            } else if (fb->useSse2) {
                                 igfxgl_raster_indexed_lines_bin_sse2(p, fb, s, y0, y1);
                             } else {
                                 igfxgl_raster_indexed_lines_bin(p, fb, s, y0, y1);
@@ -1511,7 +1978,6 @@ void igfxgl_mt_submit_indexed_lines(
                     EnterCriticalSection(&g_mt.cs);
                     {
                         int n = g_mt.numWorkers;
-                        int i;
                         g_mt.jobKind = IGFXGL_JOB_RASTER_IDX_LINES;
                         g_mt.pipe = p;
                         g_mt.fb = fb;
@@ -1520,13 +1986,9 @@ void igfxgl_mt_submit_indexed_lines(
                         g_mt.stripH = stripH;
                         g_mt.numStrips = numStrips;
                         g_mt.nextStrip = 0;
-                        g_mt.pending = n - 1;
-                        ResetEvent(g_mt.doneEvent);
-                        for (i = 0; i < n - 1; i++) {
-                            SetEvent(g_mt.startEvents[i]);
-                        }
+                        igfxgl_mt_wake_workers(n);
                         igfxgl_run_strips();
-                        WaitForSingleObject(g_mt.doneEvent, INFINITE);
+                        igfxgl_mt_wait_workers();
                         g_mt.pipe = NULL;
                         g_mt.fb = NULL;
                     }
@@ -1594,13 +2056,10 @@ void igfxgl_mt_submit_indexed_lines(
             g_mt.fb = fb;
             g_mt.idxObjVerts = objVerts;
             g_mt.idxLineIndices = chunkIdx;
-            g_mt.pending = numSlices - 1;
-            ResetEvent(g_mt.doneEvent);
-            for (i = 0; i < numSlices - 1; i++) {
-                SetEvent(g_mt.startEvents[i]);
-            }
+            (void)i;
+            igfxgl_mt_wake_workers(numSlices);
             igfxgl_run_setup_idx_lines_slice(0);
-            WaitForSingleObject(g_mt.doneEvent, INFINITE);
+            igfxgl_mt_wait_workers();
 
             for (sl = 0; sl < numSlices; sl++) {
                 uint32_t oc = g_mt.sliceOutCount[sl];
@@ -1686,7 +2145,6 @@ void igfxgl_mt_submit_indexed_lines(
                     EnterCriticalSection(&g_mt.cs);
                     {
                         int n = g_mt.numWorkers;
-                        int i;
                         g_mt.jobKind = IGFXGL_JOB_RASTER_FAST_LINES;
                         g_mt.pipe = p;
                         g_mt.fb = fb;
@@ -1695,13 +2153,9 @@ void igfxgl_mt_submit_indexed_lines(
                         g_mt.stripH = stripH;
                         g_mt.numStrips = numStrips;
                         g_mt.nextStrip = 0;
-                        g_mt.pending = n - 1;
-                        ResetEvent(g_mt.doneEvent);
-                        for (i = 0; i < n - 1; i++) {
-                            SetEvent(g_mt.startEvents[i]);
-                        }
+                        igfxgl_mt_wake_workers(n);
                         igfxgl_run_strips();
-                        WaitForSingleObject(g_mt.doneEvent, INFINITE);
+                        igfxgl_mt_wait_workers();
                         g_mt.pipe = NULL;
                         g_mt.fb = NULL;
                     }
@@ -1862,6 +2316,9 @@ void igfxgl_mt_submit_mat_quads(
     p = &ctx->pipeline;
     fb = &ctx->fb;
     if (fb->width <= 0 || fb->height <= 0) return;
+    if (p->deferLineCmdCount > 0u) {
+        igfxgl_mt_flush_deferred_lines(ctx);
+    }
 
     igfxgl_pipeline_prepare_submit(p, fb);
     if (bboxMin && bboxMax) {
@@ -2020,13 +2477,10 @@ void igfxgl_mt_submit_mat_quads(
             g_mt.mqBaseMat = origFront;
             g_mt.mqStIdxMap = stIdxMap;
             g_mt.mqAllInside = allInside;
-            g_mt.pending = numSlices - 1;
-            ResetEvent(g_mt.doneEvent);
-            for (i = 0; i < numSlices - 1; i++) {
-                SetEvent(g_mt.startEvents[i]);
-            }
+            (void)i;
+            igfxgl_mt_wake_workers(numSlices);
             igfxgl_run_mat_quads_slice(0);
-            WaitForSingleObject(g_mt.doneEvent, INFINITE);
+            igfxgl_mt_wait_workers();
             g_mt.mqQuads = NULL;
             g_mt.mqMatTable = NULL;
             g_mt.mqStIdxMap = NULL;
@@ -2325,6 +2779,9 @@ void igfxgl_mt_submit_state_tris(
     p = &ctx->pipeline;
     fb = &ctx->fb;
     if (fb->width <= 0 || fb->height <= 0) return;
+    if (p->deferLineCmdCount > 0u) {
+        igfxgl_mt_flush_deferred_lines(ctx);
+    }
 
     igfxgl_pipeline_prepare_submit(p, fb);
     if (bboxMin && bboxMax && stateTable && stateCount <= IGFXGL_STATE_TRI_MAX_STATES) {
@@ -2406,7 +2863,11 @@ void igfxgl_mt_submit_state_tris(
         }
         igfxgl_sse2_enter(p, fb, &oldPosMask, &savedPosUse);
         if (pSlices <= 1) {
-            if (fb->useSse2) {
+            if (fb->useAvx2) {
+                igfxgl_xform_tri_pos_range_avx2(p, fb, uniquePos, 0u, uniquePosCount, allInside, p->xformPos, p->xformBox);
+            } else if (fb->useSse41) {
+                igfxgl_xform_tri_pos_range_sse41(p, fb, uniquePos, 0u, uniquePosCount, allInside, p->xformPos, p->xformBox);
+            } else if (fb->useSse2) {
                 igfxgl_xform_tri_pos_range_sse2(p, fb, uniquePos, 0u, uniquePosCount, allInside, p->xformPos, p->xformBox);
             } else {
                 igfxgl_xform_tri_pos_range(p, fb, uniquePos, 0u, uniquePosCount, allInside, p->xformPos, p->xformBox);
@@ -2415,7 +2876,7 @@ void igfxgl_mt_submit_state_tris(
             uint32_t base = uniquePosCount / (uint32_t)pSlices;
             uint32_t rem = uniquePosCount % (uint32_t)pSlices;
             uint32_t cur = 0u;
-            int sl, i;
+            int sl;
             EnterCriticalSection(&g_mt.cs);
             for (sl = 0; sl < pSlices; sl++) {
                 uint32_t cnt = base + (((uint32_t)sl < rem) ? 1u : 0u);
@@ -2428,13 +2889,9 @@ void igfxgl_mt_submit_state_tris(
             g_mt.fb = fb;
             g_mt.stUniquePos = uniquePos;
             g_mt.stPosAllInside = allInside;
-            g_mt.pending = pSlices - 1;
-            ResetEvent(g_mt.doneEvent);
-            for (i = 0; i < pSlices - 1; i++) {
-                SetEvent(g_mt.startEvents[i]);
-            }
+            igfxgl_mt_wake_workers(pSlices);
             igfxgl_run_xform_tri_pos_slice(0);
-            WaitForSingleObject(g_mt.doneEvent, INFINITE);
+            igfxgl_mt_wait_workers();
             g_mt.stUniquePos = NULL;
             g_mt.pipe = NULL;
             g_mt.fb = NULL;
@@ -2540,13 +2997,10 @@ void igfxgl_mt_submit_state_tris(
             g_mt.stResStates = resStates;
             g_mt.stUniquePos = useUniquePos ? uniquePos : NULL;
             g_mt.stAllInside = allInside;
-            g_mt.pending = numSlices - 1;
-            ResetEvent(g_mt.doneEvent);
-            for (i = 0; i < numSlices - 1; i++) {
-                SetEvent(g_mt.startEvents[i]);
-            }
+            (void)i;
+            igfxgl_mt_wake_workers(numSlices);
             igfxgl_run_state_tris_slice(0);
-            WaitForSingleObject(g_mt.doneEvent, INFINITE);
+            igfxgl_mt_wait_workers();
             g_mt.stTris = NULL;
             g_mt.stTriIdx = NULL;
             g_mt.stTriIdx8 = NULL;

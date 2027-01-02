@@ -59,6 +59,8 @@ static void init_fb(IGFXGL_FB *fb, int32_t w, int32_t h) {
     assert(fb->color && fb->depth && fb->stencil);
     fb->useMmx = igfxgl_detect_mmx();
     fb->useSse2 = igfxgl_detect_sse2();
+    fb->useSse41 = igfxgl_detect_sse41();
+    fb->useAvx2 = igfxgl_detect_avx2();
 }
 
 static void free_fb(IGFXGL_FB *fb) {
@@ -7622,6 +7624,604 @@ static void test_round29_cluster_cull_dot_tag_and_skip_prof(void)
         igfxgl_pipeline_free(&pA); igfxgl_pipeline_free(&pB);
     }
 }
+
+static void test_round30_sse41_avx2_and_deferred_lines(void)
+{
+    if (!igfxgl_detect_sse2()) return;
+    igfxgl_set_nt4_sse2_enabled(1);
+    igfxgl_sse2_init_mxcsr();
+
+    /* 1. Frame-wide deferred multi-command indexed-line tile batching vs single-batch immediate */
+    {
+        enum { W = 128, H = 96, stripH = 32, numStrips = 3, NCMD = 3, NL_CMD = 24, NV_CMD = 48 };
+        IGFXGL_PIPELINE pImm, pDefSc, pDefSse2, pDefSse41;
+        IGFXGL_FB fbImm, fbDefSc, fbDefSse2, fbDefSse41;
+        IGFXGL_LINE_VERT lv[NCMD * NV_CMD];
+        uint32_t idx[NCMD][NL_CMD * 2u], pairs[NCMD][NL_CMD];
+        uint32_t allIdx[NCMD * NL_CMD * 2u];
+        uint32_t ci, i, fastCnt = 0u, st3[3];
+        int zPass;
+
+        for (zPass = 0; zPass < 2; zPass++) {
+            int32_t s;
+            igfxgl_pipeline_init(&pImm);
+            igfxgl_pipeline_init(&pDefSc);
+            igfxgl_pipeline_init(&pDefSse2);
+            igfxgl_pipeline_init(&pDefSse41);
+            pImm.vpX = pDefSc.vpX = pDefSse2.vpX = pDefSse41.vpX = 0;
+            pImm.vpY = pDefSc.vpY = pDefSse2.vpY = pDefSse41.vpY = 0;
+            pImm.vpW = pDefSc.vpW = pDefSse2.vpW = pDefSse41.vpW = W;
+            pImm.vpH = pDefSc.vpH = pDefSse2.vpH = pDefSse41.vpH = H;
+            pImm.depthTest = pDefSc.depthTest = pDefSse2.depthTest = pDefSse41.depthTest = zPass;
+            pImm.depthMask = pDefSc.depthMask = pDefSse2.depthMask = pDefSse41.depthMask = zPass;
+            pImm.depthFunc = pDefSc.depthFunc = pDefSse2.depthFunc = pDefSse41.depthFunc = IGFXGL_LESS;
+            pImm.shadeModel = pDefSc.shadeModel = pDefSse2.shadeModel = pDefSse41.shadeModel = IGFXGL_SMOOTH;
+            pImm.stateDirty = pDefSc.stateDirty = pDefSse2.stateDirty = pDefSse41.stateDirty = 1;
+
+            init_fb(&fbImm, W, H);
+            init_fb(&fbDefSc, W, H);
+            init_fb(&fbDefSse2, W, H);
+            init_fb(&fbDefSse41, W, H);
+            igfxgl_pipeline_clear_fb(&pImm, &fbImm, 0x4100u);
+            igfxgl_pipeline_clear_fb(&pDefSc, &fbDefSc, 0x4100u);
+            igfxgl_pipeline_clear_fb(&pDefSse2, &fbDefSse2, 0x4100u);
+            igfxgl_pipeline_clear_fb(&pDefSse41, &fbDefSse41, 0x4100u);
+
+            for (ci = 0u; ci < NCMD; ci++) {
+                for (i = 0u; i < NL_CMD; i++) {
+                    uint32_t g = ci * NL_CMD + i;
+                    float sx0 = 3.0f + (float)((g * 11u) % 118u);
+                    float sy0 = 4.0f + (float)((g * 17u) % 86u);
+                    /* Mix 0-step dots, 1-step segments, exact horizontal (dy==0), diagonal, and frustum-clipped lines */
+                    float dxPx = (i % 6u == 0u) ? 0.03f : ((i % 6u == 1u) ? 1.0f : ((i % 6u == 2u) ? 31.0f : -27.4f));
+                    float dyPx = (i % 6u == 0u) ? -0.02f : ((i % 6u == 1u) ? 0.7f : ((i % 6u == 2u) ? 0.0f : 38.6f));
+                    float zBase = (ci == 1u) ? -0.6f : ((ci == 0u) ? 0.1f : 0.5f); /* command 1 occludes command 2, overwrites command 0! */
+                    uint32_t vBase = ci * NV_CMD + i * 2u;
+                    if (sx0 + dxPx < 2.0f || sx0 + dxPx > 125.0f) dxPx = -dxPx * 0.5f;
+                    if (sy0 + dyPx < 2.0f || sy0 + dyPx > 93.0f) dyPx = -dyPx * 0.4f;
+                    lv[vBase].x = (sx0 / 64.0f) - 1.0f;
+                    lv[vBase].y = 1.0f - (sy0 / 48.0f);
+                    lv[vBase].z = zBase + 0.01f * (float)(i & 3u);
+                    lv[vBase].color = 0xFF102030u + g * 0x030507u;
+                    lv[vBase + 1u].x = (i == 5u) ? -1.45f : (((sx0 + dxPx) / 64.0f) - 1.0f);
+                    lv[vBase + 1u].y = 1.0f - ((sy0 + dyPx) / 48.0f);
+                    lv[vBase + 1u].z = lv[vBase].z + 0.02f;
+                    lv[vBase + 1u].color = ((i & 1u) == 0u) ? lv[vBase].color : (0xFFE09040u - g * 0x020301u);
+
+                    idx[ci][i * 2u] = i * 2u;
+                    idx[ci][i * 2u + 1u] = i * 2u + 1u;
+                    pairs[ci][i] = (i * 2u) | ((i * 2u + 1u) << 15);
+                    allIdx[(ci * NL_CMD + i) * 2u] = vBase;
+                    allIdx[(ci * NL_CMD + i) * 2u + 1u] = vBase + 1u;
+                }
+            }
+
+            /* Immediate single-batch reference */
+            igfxgl_pipeline_prepare_submit(&pImm, &fbImm);
+            igfxgl_pipeline_fill_state(&pImm, &pImm.fastLineState);
+            assert(igfxgl_pipeline_ensure_xform_verts(&pImm, NCMD * NV_CMD));
+            igfxgl_xform_line_verts_range_sse2(&pImm, &fbImm, &pImm.fastLineState, lv, 0u, NCMD * NV_CMD, pImm.xformVerts);
+            pImm.lineDirectNumSlices = 1; pImm.lineDirectNumStrips = numStrips;
+            pImm.lineDirectYStart = 0; pImm.lineDirectStripH = stripH;
+            pImm.lineDirectIdx = allIdx; pImm.lineDirectPairs = NULL;
+            igfxgl_bin_indexed_lines_range_sse2(&pImm, &fbImm, &pImm.fastLineState, lv, pImm.xformVerts,
+                                                allIdx, 0u, NCMD * NL_CMD, 0, H, stripH, numStrips,
+                                                &pImm.lineSliceBins[0], &fastCnt, st3);
+            for (s = 0; s < numStrips; s++) {
+                igfxgl_raster_indexed_lines_bin_sse2(&pImm, &fbImm, s, s * stripH, (s + 1) * stripH);
+            }
+
+            /* Deferred 3-command tiled batch (scalar + SSE2 + SSE4.1) */
+            igfxgl_pipeline_prepare_submit(&pDefSse2, &fbDefSse2);
+            igfxgl_pipeline_fill_state(&pDefSse2, &pDefSse2.deferLineState);
+            assert(igfxgl_pipeline_ensure_xform_verts(&pDefSse2, NCMD * NV_CMD));
+            assert(igfxgl_pipeline_ensure_defer_line_cmds(&pDefSse2, NCMD));
+            pDefSse2.deferLineClipL = 0; pDefSse2.deferLineClipT = 0;
+            pDefSse2.deferLineClipR = W; pDefSse2.deferLineClipB = H;
+            pDefSse2.deferLineStripH = stripH; pDefSse2.deferLineNumStrips = numStrips;
+            for (s = 0; s < numStrips; s++) {
+                pDefSse2.lineSliceBins[0].count[s] = 0u;
+                pDefSse2.lineSliceBins[1].count[s] = 0u;
+            }
+            pDefSse2.lineSliceBins[0].slowCount = 0u;
+            pDefSse2.lineSliceBins[1].slowCount = 0u;
+
+            for (ci = 0u; ci < NCMD; ci++) {
+                uint32_t vBase = ci * NV_CMD;
+                IGFXGL_DEFER_LINE_CMD *cmd = &pDefSse2.deferLineCmds[ci];
+                memset(cmd, 0, sizeof(*cmd));
+                cmd->vertBase = vBase;
+                cmd->dIdx = idx[ci];
+                cmd->numSlices = 2u;
+                igfxgl_xform_line_verts_range_sse2(&pDefSse2, &fbDefSse2, &pDefSse2.deferLineState,
+                                                   lv + vBase, 0u, NV_CMD, pDefSse2.xformVerts + vBase);
+                for (s = 0; s < numStrips; s++) {
+                    cmd->binStart[0][s] = pDefSse2.lineSliceBins[0].count[s];
+                    cmd->binStart[1][s] = pDefSse2.lineSliceBins[1].count[s];
+                }
+                pDefSse2.lineDirectPairs = pairs[ci];
+                igfxgl_bin_indexed_lines_append_sse2(&pDefSse2, &fbDefSse2, &pDefSse2.deferLineState,
+                                                     lv + vBase, pDefSse2.xformVerts + vBase, idx[ci],
+                                                     0u, NL_CMD / 2u, 0, H, stripH, numStrips,
+                                                     &pDefSse2.lineSliceBins[0], &fastCnt, st3);
+                igfxgl_bin_indexed_lines_append(&pDefSse2, &fbDefSse2, &pDefSse2.deferLineState,
+                                                lv + vBase, pDefSse2.xformVerts + vBase, idx[ci],
+                                                NL_CMD / 2u, NL_CMD / 2u, 0, H, stripH, numStrips,
+                                                &pDefSse2.lineSliceBins[1], &fastCnt, st3);
+                pDefSse2.lineDirectPairs = NULL;
+                for (s = 0; s < numStrips; s++) {
+                    cmd->binEnd[0][s] = pDefSse2.lineSliceBins[0].count[s];
+                    cmd->binEnd[1][s] = pDefSse2.lineSliceBins[1].count[s];
+                }
+            }
+            pDefSse2.deferLineCmdCount = NCMD;
+
+            for (s = 0; s < numStrips; s++) {
+                igfxgl_raster_deferred_lines_bin(&pDefSse2, &fbDefSc, s, s * stripH, (s + 1) * stripH);
+                igfxgl_raster_deferred_lines_bin_sse2(&pDefSse2, &fbDefSse2, s, s * stripH, (s + 1) * stripH);
+                if (igfxgl_detect_sse41()) {
+                    igfxgl_raster_deferred_lines_bin_sse41(&pDefSse2, &fbDefSse41, s, s * stripH, (s + 1) * stripH);
+                }
+            }
+            assert(memcmp(fbImm.color, fbDefSc.color, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+            assert(memcmp(fbImm.depth, fbDefSc.depth, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+            assert(memcmp(fbImm.color, fbDefSse2.color, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+            assert(memcmp(fbImm.depth, fbDefSse2.depth, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+            if (igfxgl_detect_sse41()) {
+                assert(memcmp(fbImm.color, fbDefSse41.color, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+                assert(memcmp(fbImm.depth, fbDefSse41.depth, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+            }
+
+            free_fb(&fbImm); free_fb(&fbDefSc); free_fb(&fbDefSse2); free_fb(&fbDefSse41);
+            igfxgl_pipeline_free(&pImm); igfxgl_pipeline_free(&pDefSc);
+            igfxgl_pipeline_free(&pDefSse2); igfxgl_pipeline_free(&pDefSse41);
+        }
+    }
+
+    /* 2. SSE4.1 & AVX2 textured triangle leaves (all linear 4..2048, Morton 256..2048, non-square general, zonly, const_opaque, ROW & VROW) bit-exact vs SSE2 */
+    if (igfxgl_detect_sse41()) {
+        static const uint32_t linDims[11]  = { 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 128u };
+        static const uint32_t linHDims[11] = { 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u,  64u };
+        static const uint32_t linSh[11]    = { 2u, 3u,  4u,  5u,  6u,   7u,   8u,   9u,   10u,   11u,   7u };
+        const int hasAvx2 = igfxgl_detect_avx2();
+        int di, useMort, bmIdx, idIdx, vrIdx;
+
+        for (useMort = 0; useMort < 2; useMort++) {
+            for (di = 0; di < 11; di++) {
+                uint32_t wDim = linDims[di];
+                uint32_t hDim = linHDims[di];
+                size_t npx = (size_t)wDim * (size_t)hDim;
+                uint32_t *tex;
+                uint32_t x, y;
+                if (useMort && (wDim < 256u && wDim == hDim)) continue;
+                tex = (uint32_t *)malloc(npx * sizeof(uint32_t));
+                assert(tex != NULL);
+                for (y = 0u; y < hDim; y++) {
+                    uint32_t my = useMort ? (igfxgl_morton_part1by1(y) << 1) : (y << linSh[di]);
+                    for (x = 0u; x < wDim; x++) {
+                        uint32_t idxT = useMort ? (my | igfxgl_morton_part1by1(x)) : (my | x);
+                        tex[idxT] = 0xFF000000u | (((x * 41u + y * 17u) & 255u) << 16) |
+                                    (((x * 13u ^ y * 59u) & 255u) << 8) | (((x * 7u + y * 31u)) & 255u);
+                    }
+                }
+                for (bmIdx = 0; bmIdx < 2; bmIdx++) {
+                    uint8_t bm = bmIdx ? 8u : 0u;
+                    for (idIdx = 0; idIdx < 2; idIdx++) {
+                        for (vrIdx = 0; vrIdx < 2; vrIdx++) {
+                            enum { N = 96, NROWS = 7 };
+                            static const int offs[NROWS] = { 0, 2, 7, 13, 25, 44, 67 };
+                            static const int lens[NROWS] = { 1, 3, 5, 8, 15, 19, 27 };
+                            uint32_t cRef[N], zRef[N], c41[N], z41[N], cAvx[N], zAvx[N];
+                            uint8_t sh2 = 0u, sh41 = 0u, shAvx = 0u;
+                            int zNonNeg = (wDim == hDim) ? 1 : 0;
+                            igfxgl_leaf_fn_t fn2, fn41, fnAvx = NULL;
+                            IGFXGL_MMX_ASM_ARGS a2, a41, aAvx;
+                            IGFXGL_MMX_ASM_ROW r2[NROWS], r41[NROWS], rAvx[NROWS];
+                            IGFXGL_MMX_ASM_VROW vr2[NROWS], vr41[NROWS], vrAvx[NROWS];
+                            int k;
+
+                            if (vrIdx && idIdx) continue;
+                            fn2  = igfxgl_sse2_pick_leaf(bm, useMort, wDim - 1u, hDim - 1u, idIdx, zNonNeg, 0, 0, 0, &sh2);
+                            fn41 = igfxgl_sse41_pick_leaf(bm, useMort, wDim - 1u, hDim - 1u, idIdx, zNonNeg, 0, 0, 0, &sh41);
+                            assert(fn2 != NULL && fn41 != NULL);
+                            if (wDim >= 32u || !zNonNeg || useMort) {
+                                assert(sh2 == sh41);
+                            } else {
+                                assert(sh2 == 0u && sh41 == (uint8_t)(16u - linSh[di]));
+                            }
+                            if (hasAvx2) {
+                                fnAvx = igfxgl_avx2_pick_leaf(bm, useMort, wDim - 1u, hDim - 1u, idIdx, zNonNeg, 0, 0, 0, &shAvx);
+                                assert(fnAvx != NULL && shAvx == sh41);
+                            }
+
+                            for (k = 0; k < N; k++) {
+                                cRef[k] = c41[k] = cAvx[k] = 0xFF152535u + (uint32_t)k * 0x010305u;
+                                zRef[k] = z41[k] = zAvx[k] = ((k % 6) == 2) ? 90u : (((k % 11) == 0) ? 120u : 600000u);
+                            }
+                            memset(&a2, 0, sizeof(a2));
+                            a2.texPx = tex;
+                            a2.dz6 = 160;
+                            a2.wMask = wDim - 1u;
+                            a2.hMask = hDim - 1u;
+                            a2.wShift = linSh[di];
+                            a2.du16 = 91357u << sh2;
+                            a2.dv16 = (0u - 73519u) << sh2;
+                            a2.cmul = idIdx ? 0x0100010001000100ull : 0x010000D800B400E0ull;
+                            a2.cadd = idIdx ? 0x0080008000800080ull : 0x0080050009000F00ull;
+                            a41 = a2;
+                            a41.du16 = 91357u << sh41;
+                            a41.dv16 = (0u - 73519u) << sh41;
+                            aAvx = a2;
+                            aAvx.du16 = 91357u << shAvx;
+                            aAvx.dv16 = (0u - 73519u) << shAvx;
+                            a2.cMinusZ   = (uintptr_t)cRef - (uintptr_t)zRef;
+                            a41.cMinusZ  = (uintptr_t)c41  - (uintptr_t)z41;
+                            aAvx.cMinusZ = (uintptr_t)cAvx - (uintptr_t)zAvx;
+
+                            for (k = 0; k < NROWS; k++) {
+                                int32_t zStart = (zNonNeg || k != 3) ? (6400 + k * 500) : (-320);
+                                uint32_t rawU0 = (uint32_t)(k * 97 + 13) * 65536u + 11111u;
+                                uint32_t rawV0 = (uint32_t)(k * 193 + 71) * 65536u + 22222u;
+                                if (!vrIdx) {
+                                    r2[k].zDst = zRef + offs[k]; r2[k].zEnd = zRef + offs[k] + lens[k];
+                                    r2[k].z6 = zStart; r2[k].u16 = rawU0 << sh2; r2[k].v16 = rawV0 << sh2;
+                                    r41[k] = r2[k]; r41[k].zDst = z41 + offs[k]; r41[k].zEnd = z41 + offs[k] + lens[k];
+                                    r41[k].u16 = rawU0 << sh41; r41[k].v16 = rawV0 << sh41;
+                                    rAvx[k] = r2[k]; rAvx[k].zDst = zAvx + offs[k]; rAvx[k].zEnd = zAvx + offs[k] + lens[k];
+                                    rAvx[k].u16 = rawU0 << shAvx; rAvx[k].v16 = rawV0 << shAvx;
+                                } else {
+                                    memset(&vr2[k], 0, sizeof(vr2[k]));
+                                    vr2[k].zDst = zRef + offs[k]; vr2[k].zEnd = zRef + offs[k] + lens[k];
+                                    vr2[k].z6 = zStart; vr2[k].u16 = rawU0 << sh2; vr2[k].v16 = rawV0 << sh2;
+                                    vr2[k].cmul = 0x010000C000A000E0ull - (uint64_t)k * 0x0000000400040004ull;
+                                    vr2[k].cadd = 0x0080030006000A00ull + (uint64_t)k * 0x0000010001000100ull;
+                                    vr41[k] = vr2[k]; vr41[k].zDst = z41 + offs[k]; vr41[k].zEnd = z41 + offs[k] + lens[k];
+                                    vr41[k].u16 = rawU0 << sh41; vr41[k].v16 = rawV0 << sh41;
+                                    vrAvx[k] = vr2[k]; vrAvx[k].zDst = zAvx + offs[k]; vrAvx[k].zEnd = zAvx + offs[k] + lens[k];
+                                    vrAvx[k].u16 = rawU0 << shAvx; vrAvx[k].v16 = rawV0 << shAvx;
+                                }
+                            }
+                            if (!vrIdx) {
+                                a2.rowStride = a41.rowStride = aAvx.rowStride = (uint32_t)sizeof(IGFXGL_MMX_ASM_ROW);
+                                a2.rowCur = (const uint8_t *)r2;     a2.rowEnd = (const uint8_t *)(r2 + NROWS);
+                                a41.rowCur = (const uint8_t *)r41;   a41.rowEnd = (const uint8_t *)(r41 + NROWS);
+                                aAvx.rowCur = (const uint8_t *)rAvx; aAvx.rowEnd = (const uint8_t *)(rAvx + NROWS);
+                            } else {
+                                a2.rowStride = a41.rowStride = aAvx.rowStride = (uint32_t)sizeof(IGFXGL_MMX_ASM_VROW);
+                                a2.rowCur = (const uint8_t *)vr2;     a2.rowEnd = (const uint8_t *)(vr2 + NROWS);
+                                a41.rowCur = (const uint8_t *)vr41;   a41.rowEnd = (const uint8_t *)(vr41 + NROWS);
+                                aAvx.rowCur = (const uint8_t *)vrAvx; aAvx.rowEnd = (const uint8_t *)(vrAvx + NROWS);
+                            }
+                            fn2(&a2);
+                            fn41(&a41);
+                            assert(memcmp(cRef, c41, sizeof(cRef)) == 0);
+                            assert(memcmp(zRef, z41, sizeof(zRef)) == 0);
+                            if (hasAvx2) {
+                                fnAvx(&aAvx);
+                                assert(memcmp(cRef, cAvx, sizeof(cRef)) == 0);
+                                assert(memcmp(zRef, zAvx, sizeof(zRef)) == 0);
+                            }
+                        }
+                    }
+                }
+                free(tex);
+            }
+        }
+
+        /* Also verify zonly_less and const_opaque_less leaves across SSE2 / SSE4.1 / AVX2 */
+        {
+            enum { N = 64 };
+            uint32_t cRef[N], zRef[N], c41[N], z41[N], cAvx[N], zAvx[N];
+            uint8_t sh = 0u;
+            IGFXGL_MMX_ASM_ARGS a2, a41, aAvx;
+            IGFXGL_MMX_ASM_ROW r2, r41, rAvx;
+            int mode, k;
+            for (mode = 0; mode < 2; mode++) {
+                uint8_t bm = mode ? 8u : 0u;
+                igfxgl_leaf_fn_t fn2  = igfxgl_sse2_pick_leaf(bm, 0, 255u, 255u, 1, 1, 1, 1, 1, &sh);
+                igfxgl_leaf_fn_t fn41 = igfxgl_sse41_pick_leaf(bm, 0, 255u, 255u, 1, 1, 1, 1, 1, &sh);
+                assert(fn2 != NULL && fn41 != NULL);
+                for (k = 0; k < N; k++) {
+                    cRef[k] = c41[k] = cAvx[k] = 0xFF112233u;
+                    zRef[k] = z41[k] = zAvx[k] = ((k % 4) == 1) ? 50u : 90000u;
+                }
+                memset(&a2, 0, sizeof(a2));
+                a2.dz6 = 128;
+                a2.extra = 0xFFAA55CCull;
+                a2.rowStride = (uint32_t)sizeof(IGFXGL_MMX_ASM_ROW);
+                a41 = a2; aAvx = a2;
+                a2.cMinusZ = (uintptr_t)cRef - (uintptr_t)zRef;
+                a41.cMinusZ = (uintptr_t)c41 - (uintptr_t)z41;
+                aAvx.cMinusZ = (uintptr_t)cAvx - (uintptr_t)zAvx;
+                memset(&r2, 0, sizeof(r2));
+                r2.zDst = zRef + 3; r2.zEnd = zRef + 3 + 47; r2.z6 = 6400;
+                r41 = r2; r41.zDst = z41 + 3; r41.zEnd = z41 + 3 + 47;
+                rAvx = r2; rAvx.zDst = zAvx + 3; rAvx.zEnd = zAvx + 3 + 47;
+                a2.rowCur = (const uint8_t *)&r2; a2.rowEnd = (const uint8_t *)(&r2 + 1);
+                a41.rowCur = (const uint8_t *)&r41; a41.rowEnd = (const uint8_t *)(&r41 + 1);
+                aAvx.rowCur = (const uint8_t *)&rAvx; aAvx.rowEnd = (const uint8_t *)(&rAvx + 1);
+                fn2(&a2); fn41(&a41);
+                assert(memcmp(cRef, c41, sizeof(cRef)) == 0);
+                assert(memcmp(zRef, z41, sizeof(zRef)) == 0);
+                if (hasAvx2) {
+                    igfxgl_leaf_fn_t fnAvx = igfxgl_avx2_pick_leaf(bm, 0, 255u, 255u, 1, 1, 1, 1, 1, &sh);
+                    assert(fnAvx != NULL);
+                    fnAvx(&aAvx);
+                    assert(memcmp(cRef, cAvx, sizeof(cRef)) == 0);
+                    assert(memcmp(zRef, zAvx, sizeof(zRef)) == 0);
+                }
+            }
+        }
+    }
+
+    /* 3. Untextured flat & Gouraud strip rasterizer + SoA transforms + AVX2 clear/copy */
+    if (igfxgl_detect_sse41()) {
+        enum { W = 96, H = 64, NPOS = 29, NV = 37 };
+        const int hasAvx2 = igfxgl_detect_avx2();
+        IGFXGL_PIPELINE p;
+        IGFXGL_FB fb2, fb41, fbAvx;
+        IGFXGL_VERT tris[6];
+        IGFXGL_TRI_POS uPos[NPOS];
+        IGFXGL_XFORM_POS xp2[NPOS], xp41[NPOS], xpAvx[NPOS];
+        IGFXGL_XFORM_BOX xb2[NPOS], xb41[NPOS], xbAvx[NPOS];
+        IGFXGL_LINE_VERT lv[NV];
+        IGFXGL_XFORM_V xv2[NV], xv41[NV], xvAvx[NV];
+        uint32_t i;
+        int isLess, shadeIdx, fogPass;
+
+        for (isLess = 0; isLess < 2; isLess++) {
+            for (shadeIdx = 0; shadeIdx < 2; shadeIdx++) {
+                uint32_t px2 = 0u, px41 = 0u, pxAvx = 0u;
+                igfxgl_pipeline_init(&p);
+                p.vpX = 0; p.vpY = 0; p.vpW = W; p.vpH = H;
+                p.depthTest = 1; p.depthMask = 1;
+                p.depthFunc = isLess ? IGFXGL_LESS : IGFXGL_LEQUAL;
+                p.shadeModel = shadeIdx ? IGFXGL_SMOOTH : IGFXGL_FLAT;
+                init_fb(&fb2, W, H); init_fb(&fb41, W, H); init_fb(&fbAvx, W, H);
+                igfxgl_pipeline_clear_fb(&p, &fb2, 0x4100u);
+                igfxgl_pipeline_clear_fb(&p, &fb41, 0x4100u);
+                igfxgl_pipeline_clear_fb(&p, &fbAvx, 0x4100u);
+
+                tris[0] = mk_v(-0.85f, -0.80f,  0.2f, 0.95f, 0.15f, 0.25f, 1.0f, 0, 0);
+                tris[1] = mk_v( 0.90f, -0.70f,  0.1f, 0.15f, 0.90f, 0.35f, 0.6f, 0, 0);
+                tris[2] = mk_v( 0.05f,  0.85f, -0.2f, 0.20f, 0.35f, 0.95f, 0.3f, 0, 0);
+                tris[3] = mk_v(-0.60f,  0.75f,  0.0f, 0.80f, 0.80f, 0.10f, 1.0f, 0, 0);
+                tris[4] = mk_v( 0.70f,  0.65f,  0.0f, 0.10f, 0.85f, 0.85f, 1.0f, 0, 0);
+                tris[5] = mk_v( 0.00f, -0.65f,  0.3f, 0.90f, 0.10f, 0.90f, 1.0f, 0, 0);
+                igfxgl_pipeline_submit_prim(&p, &fb2, IGFXGL_TRIANGLES, tris, 6u);
+                assert(igfxgl_pipeline_ensure_pre_tris(&p, p.primCount));
+                igfxgl_pre_setup_tris_range_sse2(&p, &fb2, 0u, p.primCount);
+                for (i = 0u; i < p.primCount; i++) {
+                    px2  += igfxgl_sse2_raster_pre_untex_strip(&p.preTris[i], &fb2, 0, 0, W, H);
+                    px41 += igfxgl_sse41_raster_pre_untex_strip(&p.preTris[i], &fb41, 0, 0, W, H);
+                    if (hasAvx2) {
+                        pxAvx += igfxgl_avx2_raster_pre_untex_strip(&p.preTris[i], &fbAvx, 0, 0, W, H);
+                    }
+                }
+                assert(px2 > 100u && px2 == px41);
+                assert(memcmp(fb2.color, fb41.color, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+                assert(memcmp(fb2.depth, fb41.depth, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+                if (hasAvx2) {
+                    assert(px2 == pxAvx);
+                    assert(memcmp(fb2.color, fbAvx.color, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+                    assert(memcmp(fb2.depth, fbAvx.depth, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+                }
+                free_fb(&fb2); free_fb(&fb41); free_fb(&fbAvx);
+                igfxgl_pipeline_free(&p);
+            }
+        }
+
+        /* SoA tri_pos & line_verts transforms (unclipped 4-wide/8-wide fast path + clipped tail + linear fog) */
+        igfxgl_pipeline_init(&p);
+        init_fb(&fb2, W, H);
+        p.vpX = 0; p.vpY = 0; p.vpW = W; p.vpH = H;
+        p.fogEnable = 1; p.fogMode = IGFXGL_LINEAR; p.fogStart = 0.1f; p.fogEnd = 1.2f;
+        p.fogColor[0] = 0.2f; p.fogColor[1] = 0.4f; p.fogColor[2] = 0.7f;
+        p.mvStack[0][14] = -0.35f; p.mvpDirty = 1; p.stateDirty = 1;
+        igfxgl_pipeline_prepare_submit(&p, &fb2);
+
+        /* Keep indices 0..23 strictly inside [-1, +1] clip cube so 6x 4-wide SSE4.1 and 3x 8-wide AVX2 groups run! */
+        for (i = 0u; i < NPOS; i++) {
+            uint32_t row = i / 7u;
+            uPos[i].x = (i == 25u) ? -2.4f : (-0.85f + (float)(i % 7u) * 0.26f);
+            uPos[i].y = (i == 26u) ?  2.3f : (-0.75f + (float)row * 0.38f);
+            uPos[i].z = -0.20f + (float)(i % 5u) * 0.11f;
+        }
+        igfxgl_xform_tri_pos_range_sse2(&p, &fb2, uPos, 0u, NPOS, 0, xp2, xb2);
+        igfxgl_xform_tri_pos_range_sse41(&p, &fb2, uPos, 0u, NPOS, 0, xp41, xb41);
+        for (i = 0u; i < 24u; i++) {
+            assert(xp2[i].outcode == 0u);
+        }
+        assert(xp2[25].outcode != 0u && xp2[26].outcode != 0u);
+        for (i = 0u; i < NPOS; i++) {
+            assert(xp2[i].outcode == xp41[i].outcode);
+            assert(memcmp(xb2[i].b, xb41[i].b, sizeof(xb2[i].b)) == 0);
+            assert(gl_fabsf(xp2[i].sx - xp41[i].sx) < 1e-4f);
+            assert(gl_fabsf(xp2[i].eyeZ - xp41[i].eyeZ) < 1e-4f);
+        }
+        if (hasAvx2) {
+            igfxgl_xform_tri_pos_range_avx2(&p, &fb2, uPos, 0u, NPOS, 0, xpAvx, xbAvx);
+            for (i = 0u; i < NPOS; i++) {
+                assert(xp2[i].outcode == xpAvx[i].outcode);
+                assert(memcmp(xb2[i].b, xbAvx[i].b, sizeof(xb2[i].b)) == 0);
+                assert(gl_fabsf(xp2[i].sx - xpAvx[i].sx) < 1e-4f);
+                assert(gl_fabsf(xp2[i].eyeZ - xpAvx[i].eyeZ) < 1e-4f);
+            }
+        }
+
+        for (fogPass = 0; fogPass < 2; fogPass++) {
+            p.fogEnable = fogPass;
+            p.stateDirty = 1;
+            igfxgl_pipeline_prepare_submit(&p, &fb2);
+            igfxgl_pipeline_fill_state(&p, &p.fastLineState);
+            /* Keep indices 0..31 unclipped so 8x 4-wide SSE4.1 and 4x 8-wide AVX2 groups run! */
+            for (i = 0u; i < NV; i++) {
+                uint32_t row = i / 9u;
+                lv[i].x = (i == 33u) ? 2.5f : (-0.85f + (float)(i % 9u) * 0.20f);
+                lv[i].y = -0.75f + (float)row * 0.35f;
+                lv[i].z = -0.25f + (float)(i % 6u) * 0.09f;
+                lv[i].color = 0xFF2060A0u + i * 0x020304u;
+            }
+            igfxgl_xform_line_verts_range_sse2(&p, &fb2, &p.fastLineState, lv, 0u, NV, xv2);
+            igfxgl_xform_line_verts_range_sse41(&p, &fb2, &p.fastLineState, lv, 0u, NV, xv41);
+            for (i = 0u; i < 32u; i++) {
+                assert(((uint32_t)xv2[i].z6 & IGFXGL_XF_FLAG_MASK) == 0u);
+            }
+            assert(((uint32_t)xv2[33].z6 & IGFXGL_XF_CLIPPED) != 0u);
+            for (i = 0u; i < NV; i++) {
+                assert(((uint32_t)xv2[i].z6 & IGFXGL_XF_FLAG_MASK) == ((uint32_t)xv41[i].z6 & IGFXGL_XF_FLAG_MASK));
+                assert(abs(xv2[i].x16 - xv41[i].x16) <= 2 && abs(xv2[i].y16 - xv41[i].y16) <= 2);
+                assert(xv2[i].color == xv41[i].color);
+            }
+            if (hasAvx2) {
+                igfxgl_xform_line_verts_range_avx2(&p, &fb2, &p.fastLineState, lv, 0u, NV, xvAvx);
+                for (i = 0u; i < NV; i++) {
+                    assert(((uint32_t)xv2[i].z6 & IGFXGL_XF_FLAG_MASK) == ((uint32_t)xvAvx[i].z6 & IGFXGL_XF_FLAG_MASK));
+                    assert(abs(xv2[i].x16 - xvAvx[i].x16) <= 4 && abs(xv2[i].y16 - xvAvx[i].y16) <= 4);
+                    assert(abs((int)(xv2[i].color & 255u) - (int)(xvAvx[i].color & 255u)) <= 1);
+                }
+            }
+        }
+        free_fb(&fb2);
+        igfxgl_pipeline_free(&p);
+
+        /* End-to-end J4125 simulation (useSse41=1, useAvx2=0) vs SSE2-only (useSse41=0, useAvx2=0) */
+        {
+            enum { W169 = 160, H169 = 96, NP = 16, NT = 12 };
+            IGFXGL_PIPELINE pRef, pJ4;
+            IGFXGL_FB fbRef, fbJ4;
+            IGFXGL_TRI_POS mp[NP];
+            IGFXGL_XFORM_POS xpr[NP], xpj[NP];
+            IGFXGL_XFORM_BOX xbr[NP], xbj[NP];
+            IGFXGL_DL_STATE_TRI stTris[NT];
+            IGFXGL_STATE_TRI_IDX8 stIdx8[NT];
+            IGFXGL_RESOLVED_TRI_STATE rs[1];
+            IGFXGL_MATERIAL mat;
+            IGFXGL_PRIM prR[NT * 2], prJ[NT * 2];
+            uint32_t bnR[NT * 2], bnJ[NT * 2];
+            IGFXGL_QUAD_SLICE_OUT oR, oJ;
+            uint32_t tex64[64 * 64], ti;
+
+            for (ti = 0u; ti < 64u * 64u; ti++) {
+                tex64[ti] = 0xFF000000u | (((ti * 37u) & 255u) << 16) | (((ti * 13u) & 255u) << 8) | ((ti * 71u) & 255u);
+            }
+            memset(g_tex, 0, sizeof(g_tex));
+            g_tex[1].id = 1u; g_tex[1].inUse = 1; g_tex[1].isOpaqueAlpha = 1u;
+            g_tex[1].minFilter = IGFXGL_NEAREST; g_tex[1].magFilter = IGFXGL_NEAREST;
+            g_tex[1].wrapS = IGFXGL_REPEAT; g_tex[1].wrapT = IGFXGL_REPEAT;
+            g_tex[1].levels[0].pixels = tex64; g_tex[1].levels[0].width = 64u; g_tex[1].levels[0].height = 64u;
+            g_tex[1].levels[0].wMask = 63u; g_tex[1].levels[0].hMask = 63u; g_tex[1].levels[0].wShift = 6u;
+            g_tex[1].levels[0].isPow2 = 1;
+
+            igfxgl_set_os_avx2_enabled(0);
+            assert(igfxgl_detect_avx2() == 0 && igfxgl_detect_sse41() == 1);
+
+            igfxgl_pipeline_init(&pRef); igfxgl_pipeline_init(&pJ4);
+            pRef.useSse41 = 0; pRef.useAvx2 = 0;
+            pJ4.useSse41 = 1;  pJ4.useAvx2 = 0;
+            pRef.resolve_tex = pJ4.resolve_tex = mock_resolve_tex;
+            pRef.vpW = pJ4.vpW = W169; pRef.vpH = pJ4.vpH = H169;
+            pRef.depthTest = pJ4.depthTest = 1; pRef.depthMask = pJ4.depthMask = 1;
+            pRef.lightingEnable = pJ4.lightingEnable = 1;
+            pRef.lights[0].enabled = pJ4.lights[0].enabled = 1;
+            pRef.texEnable2D[0] = pJ4.texEnable2D[0] = 1;
+            pRef.boundTex[0] = pJ4.boundTex[0] = 1u;
+            pRef.stateDirty = pJ4.stateDirty = 1;
+
+            init_fb(&fbRef, W169, H169); fbRef.useSse41 = 0; fbRef.useAvx2 = 0;
+            init_fb(&fbJ4,  W169, H169); fbJ4.useSse41 = 1;  fbJ4.useAvx2 = 0;
+            igfxgl_pipeline_clear_fb(&pRef, &fbRef, 0x4100u);
+            igfxgl_pipeline_clear_fb(&pJ4,  &fbJ4,  0x4100u);
+            igfxgl_pipeline_prepare_submit(&pRef, &fbRef);
+            igfxgl_pipeline_prepare_submit(&pJ4,  &fbJ4);
+            assert(igfxgl_pipeline_ensure_prims(&pRef, 32u) && igfxgl_pipeline_ensure_prims(&pJ4, 32u));
+
+            for (ti = 0u; ti < NP; ti++) {
+                uint32_t rw = ti / 4u;
+                mp[ti].x = -0.85f + (float)(ti % 4u) * 0.55f;
+                mp[ti].y = -0.80f + (float)rw * 0.52f;
+                mp[ti].z = -0.2f + (float)(ti % 3u) * 0.15f;
+            }
+            igfxgl_xform_tri_pos_range_sse2(&pRef, &fbRef, mp, 0u, NP, 0, xpr, xbr);
+            igfxgl_xform_tri_pos_range_sse41(&pJ4, &fbJ4, mp, 0u, NP, 0, xpj, xbj);
+            assert(memcmp(xbr, xbj, sizeof(xbr)) == 0);
+
+            memset(stTris, 0, sizeof(stTris));
+            memset(stIdx8, 0, sizeof(stIdx8));
+            for (ti = 0u; ti < NT; ti++) {
+                uint32_t r0 = ti / 4u, c0 = ti % 3u;
+                uint32_t a = r0 * 4u + c0, b = a + 1u, c = a + 4u;
+                uint32_t vk;
+                stTris[ti].posIdx[0] = a; stTris[ti].posIdx[1] = b; stTris[ti].posIdx[2] = c;
+                stIdx8[ti].posIdx[0] = (uint16_t)a; stIdx8[ti].posIdx[1] = (uint16_t)b; stIdx8[ti].posIdx[2] = (uint16_t)c;
+                for (vk = 0u; vk < 3u; vk++) {
+                    uint32_t pi = stTris[ti].posIdx[vk];
+                    uint32_t prow = pi / 4u;
+                    stTris[ti].v[vk].x = mp[pi].x; stTris[ti].v[vk].y = mp[pi].y; stTris[ti].v[vk].z = mp[pi].z;
+                    stTris[ti].v[vk].nz = 1.0f;
+                    stTris[ti].v[vk].s = (float)(pi % 4u) * 0.7f;
+                    stTris[ti].v[vk].t = (float)prow * 0.7f;
+                    stTris[ti].v[vk].color = 0xFFFFFFFFu;
+                }
+            }
+            mat = pRef.matFront;
+            rs[0].stIdx = igfxgl_pipeline_ensure_state(&pRef);
+            (void)igfxgl_pipeline_ensure_state(&pJ4);
+            rs[0].isFlat = 0u; rs[0].cullFace = 0u; rs[0].doTex0 = 1u; rs[0].isBlend = 0u;
+
+            memset(&oR, 0, sizeof(oR)); oR.prims = prR; oR.bounds = bnR; oR.cap = NT * 2u; oR.minY = 32767;
+            igfxgl_submit_state_tris_range_sse2(&pRef, &fbRef, rs, &mat, NULL, stTris, NULL, stIdx8, xpr, xbr, 0u, NT, 0, &oR);
+            memset(&oJ, 0, sizeof(oJ)); oJ.prims = prJ; oJ.bounds = bnJ; oJ.cap = NT * 2u; oJ.minY = 32767;
+            igfxgl_submit_state_tris_range_sse2(&pJ4, &fbJ4, rs, &mat, NULL, stTris, NULL, stIdx8, xpj, xbj, 0u, NT, 0, &oJ);
+            assert(oR.count == NT && oJ.count == NT);
+            assert(memcmp(bnR, bnJ, (size_t)NT * sizeof(uint32_t)) == 0);
+
+            memcpy(pRef.prims, oR.prims, (size_t)oR.count * sizeof(IGFXGL_PRIM));
+            memcpy(pRef.primBounds, oR.bounds, (size_t)oR.count * sizeof(uint32_t));
+            pRef.primCount = oR.count; pRef.batchMinY = oR.minY; pRef.batchMaxY = oR.maxY;
+            assert(igfxgl_pipeline_ensure_pre_tris(&pRef, pRef.primCount));
+            igfxgl_pre_setup_tris_range_sse2(&pRef, &fbRef, 0u, pRef.primCount); pRef.preTrisValid = 1;
+            igfxgl_pipeline_build_bins(&pRef, 0, H169, 32);
+            for (ti = 0u; ti < (uint32_t)pRef.binNumStrips; ti++) {
+                igfxgl_raster_batch_bin(&pRef, &fbRef, (int32_t)ti, (int32_t)ti * 32, ((int32_t)ti + 1) * 32);
+            }
+
+            memcpy(pJ4.prims, oJ.prims, (size_t)oJ.count * sizeof(IGFXGL_PRIM));
+            memcpy(pJ4.primBounds, oJ.bounds, (size_t)oJ.count * sizeof(uint32_t));
+            pJ4.primCount = oJ.count; pJ4.batchMinY = oJ.minY; pJ4.batchMaxY = oJ.maxY;
+            assert(igfxgl_pipeline_ensure_pre_tris(&pJ4, pJ4.primCount));
+            igfxgl_pre_setup_tris_range_sse2(&pJ4, &fbJ4, 0u, pJ4.primCount); pJ4.preTrisValid = 1;
+            igfxgl_pipeline_build_bins(&pJ4, 0, H169, 32);
+            for (ti = 0u; ti < (uint32_t)pJ4.binNumStrips; ti++) {
+                igfxgl_raster_batch_bin(&pJ4, &fbJ4, (int32_t)ti, (int32_t)ti * 32, ((int32_t)ti + 1) * 32);
+            }
+
+            assert(memcmp(fbRef.color, fbJ4.color, (size_t)W169 * (size_t)H169 * sizeof(uint32_t)) == 0);
+            assert(memcmp(fbRef.depth, fbJ4.depth, (size_t)W169 * (size_t)H169 * sizeof(uint32_t)) == 0);
+
+            free_fb(&fbRef); free_fb(&fbJ4);
+            igfxgl_pipeline_free(&pRef); igfxgl_pipeline_free(&pJ4);
+            igfxgl_set_os_avx2_enabled(1);
+        }
+
+        if (hasAvx2) {
+            /* Test both L2-resident and non-temporal streaming sizes + unaligned heads/tails */
+            size_t bigN = 400005u;
+            uint32_t *src = (uint32_t *)malloc(bigN * sizeof(uint32_t));
+            uint32_t *dst = (uint32_t *)calloc(bigN, sizeof(uint32_t));
+            assert(src && dst);
+            igfxgl_clear_u32_avx2(src + 3, 0xCAFEBABEu, (uint32_t)(bigN - 7u));
+            assert(src[3] == 0xCAFEBABEu && src[bigN - 5u] == 0xCAFEBABEu);
+            for (i = 0u; i < (uint32_t)bigN; i++) src[i] = 0x12340000u ^ i;
+            igfxgl_copy_u32_avx2(dst + 3, src + 1, 259u);
+            assert(memcmp(dst + 3, src + 1, 259u * sizeof(uint32_t)) == 0);
+            igfxgl_copy_u32_avx2(dst + 5, src + 2, 20003u);
+            assert(memcmp(dst + 5, src + 2, 20003u * sizeof(uint32_t)) == 0);
+            free(src);
+            free(dst);
+        }
+    }
+}
 #endif
 
 int main(void) {
@@ -7658,9 +8258,10 @@ int main(void) {
     test_round28_simdmort_quadlight_and_packed_lines();
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
     test_round29_cluster_cull_dot_tag_and_skip_prof();
+    test_round30_sse41_avx2_and_deferred_lines();
 #endif
     test_auto_flush_large_batch();
-    printf("PASS: test_igfxgl_rast (336 slots, Z-buffer, fast_rsqrtf, fog+blend+dedup, polygon-swar+statehash, auto-mip+light3, mmx-tri-affine-wrap+zskip, flat-1v-light, morton+constA+persp-batch, tri-batch+vfog-asm, lin512+lin256+tight-cull, pre-tri+small-mips, occluded-skip+small-nc, branchless-add+fast-step, compact+indexed-lines, direct==binned==1v4-band, auto-flush, 2-TMU; sse2=%d)\n",
-           igfxgl_detect_sse2());
+    printf("PASS: test_igfxgl_rast (336 slots, Z-buffer, fast_rsqrtf, fog+blend+dedup, polygon-swar+statehash, auto-mip+light3, mmx-tri-affine-wrap+zskip, flat-1v-light, morton+constA+persp-batch, tri-batch+vfog-asm, lin512+lin256+tight-cull, pre-tri+small-mips, occluded-skip+small-nc, branchless-add+fast-step, compact+indexed+deferred-lines, direct==binned==1v4-band, auto-flush, 2-TMU; sse2=%d sse41=%d avx2=%d)\n",
+           igfxgl_detect_sse2(), igfxgl_detect_sse41(), igfxgl_detect_avx2());
     return 0;
 }

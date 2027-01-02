@@ -251,7 +251,7 @@ typedef struct _IGFXGL_LINE_VERT {
     uint32_t color; /* pre-packed 0xAARRGGBB */
 } IGFXGL_LINE_VERT;
 
-#define IGFXGL_MAX_LINE_STRIPS 32u
+#define IGFXGL_MAX_LINE_STRIPS 36u
 #define IGFXGL_MAX_LINE_SLICES 4u
 
 typedef struct _IGFXGL_TRI_POS {
@@ -320,6 +320,18 @@ typedef struct _IGFXGL_LINE_SLICE_BINS {
     uint32_t              slowCap;
 } IGFXGL_LINE_SLICE_BINS;
 
+#define IGFXGL_MAX_DEFER_LINE_CMDS  128u
+#define IGFXGL_MAX_DEFER_LINE_VERTS 524288u
+
+typedef struct _IGFXGL_DEFER_LINE_CMD {
+    uint32_t        vertBase;
+    uint8_t         numSlices;
+    uint8_t         padCmd[3];
+    const uint32_t *dIdx;
+    uint32_t        binStart[IGFXGL_MAX_LINE_SLICES][IGFXGL_MAX_LINE_STRIPS];
+    uint32_t        binEnd[IGFXGL_MAX_LINE_SLICES][IGFXGL_MAX_LINE_STRIPS];
+} IGFXGL_DEFER_LINE_CMD;
+
 typedef struct _IGFXGL_PRIM {
     uint8_t         kind;
     uint8_t         pad[3];
@@ -340,6 +352,8 @@ typedef struct _IGFXGL_FB {
     int32_t   clipL, clipT, clipR, clipB; /* active scissor/fb clip [L,R) x [T,B) */
     int       useMmx;
     int       useSse2;
+    int       useSse41;
+    int       useAvx2;
     uint8_t   ignoreDstAlpha;
     uint8_t   skipProf;
     uint64_t  statZTotal;
@@ -583,6 +597,20 @@ typedef struct _IGFXGL_PIPELINE {
     const uint32_t        *lineDirectIdx;
     const uint32_t        *lineDirectPairs;
 
+    /* Frame-wide deferred indexed-line tile batch (1 L2-resident pass/frame) */
+    IGFXGL_DEFER_LINE_CMD *deferLineCmds;
+    uint32_t               deferLineCmdCount;
+    uint32_t               deferLineCmdCap;
+    uint32_t               deferLineVertUsed;
+    uint32_t               deferLineTotalPrims;
+    int32_t                deferLineClipL;
+    int32_t                deferLineClipT;
+    int32_t                deferLineClipR;
+    int32_t                deferLineClipB;
+    int32_t                deferLineStripH;
+    int32_t                deferLineNumStrips;
+    IGFXGL_PRIM_STATE      deferLineState;
+
     /* Transformed unique triangle positions + split 8B screen-bbox SoA for DL_OP_STATE_TRIS */
     IGFXGL_XFORM_POS          *xformPos;
     IGFXGL_XFORM_BOX          *xformBox;
@@ -615,6 +643,8 @@ typedef struct _IGFXGL_PIPELINE {
     uint16_t           stateHash[128]; /* open-addressed: stateIdx + 1, 0 = empty */
     int                useMmx;
     int                useSse2;
+    int                useSse41;
+    int                useAvx2;
 
     /* Compact per-strip binning arrays */
     uint16_t          *binIdx;
@@ -880,10 +910,14 @@ typedef char _chk_asm_args_j[offsetof(IGFXGL_MMX_ASM_ARGS, padEnd2)   == 0x5c ? 
 
 typedef void (*igfxgl_leaf_fn_t)(IGFXGL_MMX_ASM_ARGS *);
 
-/* Runtime CPUID SSE2 detector + NT4 Tier-1 handshake gate */
+/* Runtime CPUID SSE2/SSE4.1/AVX2 detectors + legacy OS context-guard gates */
 int  igfxgl_detect_sse2(void);
 void igfxgl_set_nt4_sse2_enabled(int enabled);
 void igfxgl_sse2_init_mxcsr(void);
+int  igfxgl_detect_sse41(void);
+int  igfxgl_cpuid_has_avx2_fma(void);
+int  igfxgl_detect_avx2(void);
+void igfxgl_set_os_avx2_enabled(int enabled);
 
 /* Shared reciprocal step & 11-bit Morton tables */
 extern const float    igfxgl_inv_steps[257];
@@ -986,6 +1020,117 @@ uint32_t igfxgl_sse2_raster_pre_untex_strip(
     int32_t               clipT,
     int32_t               clipR,
     int32_t               clipB);
+void igfxgl_bin_indexed_lines_append_sse2(
+    const IGFXGL_PIPELINE  *p,
+    const IGFXGL_FB        *fb,
+    const IGFXGL_PRIM_STATE *st,
+    const IGFXGL_LINE_VERT *objVerts,
+    const IGFXGL_XFORM_V   *xfVerts,
+    const uint32_t         *indices,
+    uint32_t                lineStart,
+    uint32_t                lineCount,
+    int32_t                 yStart,
+    int32_t                 yEnd,
+    int32_t                 stripH,
+    int32_t                 numStrips,
+    IGFXGL_LINE_SLICE_BINS *bins,
+    uint32_t               *outFastCount,
+    uint32_t                outStats[3]);
+void igfxgl_raster_deferred_lines_bin_sse2(
+    const IGFXGL_PIPELINE *p,
+    IGFXGL_FB             *fb,
+    int32_t                stripIdx,
+    int32_t                clipT,
+    int32_t                clipB);
+void igfxgl_copy_u32_sse2(uint32_t *dst, const uint32_t *src, uint32_t count);
+
+/* SSE4.1 + SSSE3 fast kernels (igfxgl_sse41.c, Radxa X2L J4125 + LattePanda Iota N150) */
+igfxgl_leaf_fn_t igfxgl_sse41_pick_leaf(
+    uint8_t  blendMode,
+    int      useMorton,
+    uint32_t wMask,
+    uint32_t hMask,
+    int      identComb,
+    int      zNonNeg,
+    int      isZeroRgb,
+    int      ignoreDstAlpha,
+    int      opaqueA,
+    uint8_t *outUvShift);
+uint32_t igfxgl_sse41_raster_pre_untex_strip(
+    const IGFXGL_PRE_TRI *pt,
+    IGFXGL_FB            *fb,
+    int32_t               clipL,
+    int32_t               clipT,
+    int32_t               clipR,
+    int32_t               clipB);
+void igfxgl_xform_tri_pos_range_sse41(
+    const IGFXGL_PIPELINE *p,
+    const IGFXGL_FB       *fb,
+    const IGFXGL_TRI_POS  *pos,
+    uint32_t               start,
+    uint32_t               count,
+    int                    allInside,
+    IGFXGL_XFORM_POS      *outPos,
+    IGFXGL_XFORM_BOX      *outBox);
+void igfxgl_xform_line_verts_range_sse41(
+    const IGFXGL_PIPELINE   *p,
+    const IGFXGL_FB         *fb,
+    const IGFXGL_PRIM_STATE *st,
+    const IGFXGL_LINE_VERT  *verts,
+    uint32_t                 start,
+    uint32_t                 count,
+    IGFXGL_XFORM_V          *outVerts);
+void igfxgl_raster_indexed_lines_bin_sse41(
+    const IGFXGL_PIPELINE *p,
+    IGFXGL_FB             *fb,
+    int32_t                stripIdx,
+    int32_t                clipT,
+    int32_t                clipB);
+void igfxgl_raster_deferred_lines_bin_sse41(
+    const IGFXGL_PIPELINE *p,
+    IGFXGL_FB             *fb,
+    int32_t                stripIdx,
+    int32_t                clipT,
+    int32_t                clipB);
+
+/* AVX2 + FMA3 8-wide fast kernels (igfxgl_avx2.c, LattePanda Iota N150) */
+void igfxgl_clear_u32_avx2(uint32_t *dst, uint32_t val, uint32_t count);
+void igfxgl_copy_u32_avx2(uint32_t *dst, const uint32_t *src, uint32_t count);
+igfxgl_leaf_fn_t igfxgl_avx2_pick_leaf(
+    uint8_t  blendMode,
+    int      useMorton,
+    uint32_t wMask,
+    uint32_t hMask,
+    int      identComb,
+    int      zNonNeg,
+    int      isZeroRgb,
+    int      ignoreDstAlpha,
+    int      opaqueA,
+    uint8_t *outUvShift);
+uint32_t igfxgl_avx2_raster_pre_untex_strip(
+    const IGFXGL_PRE_TRI *pt,
+    IGFXGL_FB            *fb,
+    int32_t               clipL,
+    int32_t               clipT,
+    int32_t               clipR,
+    int32_t               clipB);
+void igfxgl_xform_tri_pos_range_avx2(
+    const IGFXGL_PIPELINE *p,
+    const IGFXGL_FB       *fb,
+    const IGFXGL_TRI_POS  *pos,
+    uint32_t               start,
+    uint32_t               count,
+    int                    allInside,
+    IGFXGL_XFORM_POS      *outPos,
+    IGFXGL_XFORM_BOX      *outBox);
+void igfxgl_xform_line_verts_range_avx2(
+    const IGFXGL_PIPELINE   *p,
+    const IGFXGL_FB         *fb,
+    const IGFXGL_PRIM_STATE *st,
+    const IGFXGL_LINE_VERT  *verts,
+    uint32_t                 start,
+    uint32_t                 count,
+    IGFXGL_XFORM_V          *outVerts);
 
 /* Core pipeline API (igfxgl_rast.c) */
 void igfxgl_pipeline_init(IGFXGL_PIPELINE *p);
@@ -1321,6 +1466,30 @@ void     igfxgl_submit_state_tris_range_sse2(
     int                              allInside,
     IGFXGL_QUAD_SLICE_OUT           *out);
 
+void igfxgl_bin_indexed_lines_append(
+    const IGFXGL_PIPELINE  *p,
+    const IGFXGL_FB        *fb,
+    const IGFXGL_PRIM_STATE *st,
+    const IGFXGL_LINE_VERT *objVerts,
+    const IGFXGL_XFORM_V   *xfVerts,
+    const uint32_t         *indices,
+    uint32_t                lineStart,
+    uint32_t                lineCount,
+    int32_t                 yStart,
+    int32_t                 yEnd,
+    int32_t                 stripH,
+    int32_t                 numStrips,
+    IGFXGL_LINE_SLICE_BINS *bins,
+    uint32_t               *outFastCount,
+    uint32_t                outStats[3]);
+void igfxgl_raster_deferred_lines_bin(
+    const IGFXGL_PIPELINE *p,
+    IGFXGL_FB             *fb,
+    int32_t                stripIdx,
+    int32_t                clipT,
+    int32_t                clipB);
+int igfxgl_pipeline_ensure_defer_line_cmds(IGFXGL_PIPELINE *p, uint32_t cap);
+int igfxgl_pipeline_ensure_bins(IGFXGL_PIPELINE *p, uint32_t cap);
 void igfxgl_raster_batch(
     IGFXGL_PIPELINE *p,
     IGFXGL_FB       *fb,

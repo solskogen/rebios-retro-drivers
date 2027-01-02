@@ -318,6 +318,8 @@ void igfxgl_ctx_init(IGFXGL_CTX *ctx, IGFXGL_SHARED *sh) {
     ctx->pipeline.lightGeomDirty = 1;
     ctx->fb.useMmx = ctx->pipeline.useMmx;
     ctx->fb.useSse2 = ctx->pipeline.useSse2;
+    ctx->fb.useSse41 = ctx->pipeline.useSse41;
+    ctx->fb.useAvx2 = ctx->pipeline.useAvx2;
     ctx->fb.ignoreDstAlpha = 1u;
     ctx->fb.skipProf = 1u;
     gl_update_vert_mask(ctx);
@@ -519,7 +521,11 @@ void igfxgl_ctx_flush(IGFXGL_CTX *ctx) {
     LARGE_INTEGER t0, t1;
     uint64_t ft0 = 0u;
     int doProf;
-    if (!ctx || ctx->pipeline.primCount == 0u) return;
+    if (!ctx) return;
+    if (ctx->pipeline.deferLineCmdCount > 0u) {
+        igfxgl_mt_flush_deferred_lines(ctx);
+    }
+    if (ctx->pipeline.primCount == 0u) return;
     doProf = ctx->enableProfile;
     if (doProf) ft0 = gl_rdtsc();
     gl_update_clip(ctx);
@@ -762,7 +768,11 @@ static void gl_exec_dl_cmd(IGFXGL_CTX *ctx, const IGFXGL_DL_CMD *c) {
         {
             uint64_t f0 = doProf ? ctx->profTscFlush : 0u;
             uint64_t t0 = doProf ? gl_rdtsc() : 0u;
-            uint32_t prevDirect = ctx->pipeline.statDirectPrims;
+            uint32_t prevDirect;
+            if (ctx->pipeline.deferLineCmdCount > 0u) {
+                igfxgl_mt_flush_deferred_lines(ctx);
+            }
+            prevDirect = ctx->pipeline.statDirectPrims;
             igfxgl_pipeline_submit_prim(&ctx->pipeline, &ctx->fb, c->u0, c->verts, c->vertCount);
             if (ctx->pipeline.statDirectPrims != prevDirect) ctx->fbDirty = 1;
             if (doProf) {
@@ -852,6 +862,9 @@ static void APIENTRY gl_impl_DeleteLists(GLuint list, GLsizei range) {
     IGFXGL_CTX *ctx = C();
     uint32_t i;
     if (!ctx || !ctx->shared || range <= 0) return;
+    if (ctx->pipeline.deferLineCmdCount > 0u) {
+        igfxgl_mt_flush_deferred_lines(ctx);
+    }
     EnterCriticalSection(&ctx->shared->cs);
     for (i = list; i < list + (uint32_t)range && i < IGFXGL_MAX_LISTS; i++) {
         gl_free_dl(&ctx->shared->lists[i]);
@@ -861,6 +874,9 @@ static void APIENTRY gl_impl_DeleteLists(GLuint list, GLsizei range) {
 static void APIENTRY gl_impl_NewList(GLuint list, GLenum mode) {
     IGFXGL_CTX *ctx = C();
     if (!ctx || !ctx->shared || list == 0u || list >= IGFXGL_MAX_LISTS) return;
+    if (ctx->pipeline.deferLineCmdCount > 0u) {
+        igfxgl_mt_flush_deferred_lines(ctx);
+    }
     EnterCriticalSection(&ctx->shared->cs);
     gl_free_dl(&ctx->shared->lists[list]);
     ctx->shared->lists[list].inUse = 1;
@@ -1877,9 +1893,15 @@ static void APIENTRY gl_impl_End(void) {
     }
     {
         const int doProf = ctx->enableProfile;
-        uint64_t f0 = doProf ? ctx->profTscFlush : 0u;
-        uint64_t t0 = doProf ? gl_rdtsc() : 0u;
-        uint32_t prevDirect = ctx->pipeline.statDirectPrims;
+        uint64_t f0;
+        uint64_t t0;
+        uint32_t prevDirect;
+        if (ctx->pipeline.deferLineCmdCount > 0u) {
+            igfxgl_mt_flush_deferred_lines(ctx);
+        }
+        f0 = doProf ? ctx->profTscFlush : 0u;
+        t0 = doProf ? gl_rdtsc() : 0u;
+        prevDirect = ctx->pipeline.statDirectPrims;
         igfxgl_pipeline_submit_prim(&ctx->pipeline, &ctx->fb, ctx->beginMode,
                                     ctx->beginVerts, ctx->beginCount);
         if (ctx->pipeline.statDirectPrims != prevDirect) ctx->fbDirty = 1;
@@ -3382,6 +3404,8 @@ static void APIENTRY gl_impl_PopAttrib(void) {
     uint32_t fastLineCap;
     IGFXGL_XFORM_V *xformVerts;
     uint32_t xformVertCap;
+    IGFXGL_DEFER_LINE_CMD *deferLineCmds;
+    uint32_t deferLineCmdCap;
     IGFXGL_LINE_SLICE_BINS lineSliceBins[IGFXGL_MAX_LINE_SLICES];
     IGFXGL_XFORM_POS *xformPos;
     IGFXGL_XFORM_BOX *xformBox;
@@ -3417,6 +3441,8 @@ static void APIENTRY gl_impl_PopAttrib(void) {
     fastLineCap = ctx->pipeline.fastLineCap;
     xformVerts = ctx->pipeline.xformVerts;
     xformVertCap = ctx->pipeline.xformVertCap;
+    deferLineCmds = ctx->pipeline.deferLineCmds;
+    deferLineCmdCap = ctx->pipeline.deferLineCmdCap;
     for (sl = 0u; sl < IGFXGL_MAX_LINE_SLICES; sl++) lineSliceBins[sl] = ctx->pipeline.lineSliceBins[sl];
     xformPos = ctx->pipeline.xformPos;
     xformBox = ctx->pipeline.xformBox;
@@ -3466,10 +3492,16 @@ static void APIENTRY gl_impl_PopAttrib(void) {
     ctx->pipeline.fastLineCap = fastLineCap;
     ctx->pipeline.xformVerts = xformVerts;
     ctx->pipeline.xformVertCap = xformVertCap;
+    ctx->pipeline.deferLineCmds = deferLineCmds;
+    ctx->pipeline.deferLineCmdCap = deferLineCmdCap;
+    ctx->pipeline.deferLineCmdCount = 0u;
+    ctx->pipeline.deferLineVertUsed = 0u;
+    ctx->pipeline.deferLineTotalPrims = 0u;
     for (sl = 0u; sl < IGFXGL_MAX_LINE_SLICES; sl++) ctx->pipeline.lineSliceBins[sl] = lineSliceBins[sl];
     ctx->pipeline.lineDirectNumSlices = 0;
     ctx->pipeline.lineDirectNumStrips = 0;
     ctx->pipeline.lineDirectIdx = NULL;
+    ctx->pipeline.lineDirectPairs = NULL;
     ctx->pipeline.xformPos = xformPos;
     ctx->pipeline.xformBox = xformBox;
     ctx->pipeline.xformPosCap = xformPosCap;

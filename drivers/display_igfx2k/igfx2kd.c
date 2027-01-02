@@ -1709,8 +1709,9 @@ static BOOL APIENTRY Igfx2kdAssertMode(DHPDEV dhpdev, BOOL bEnable) {
 }
 
 static BOOL APIENTRY Igfx2kdResetPDEV(DHPDEV dhpdevOld, DHPDEV dhpdevNew) {
-    (void)dhpdevOld;
-    (void)dhpdevNew;
+    if (dhpdevNew && g_IgfxActivePdev == (IGFX_PDEV *)dhpdevOld) {
+        g_IgfxActivePdev = (IGFX_PDEV *)dhpdevNew;
+    }
     return TRUE;
 }
 
@@ -1762,21 +1763,13 @@ static BOOL APIENTRY Igfx2kdSetPalette(
 static VOID APIENTRY Igfx2kdSynchronizeSurface(SURFOBJ *pso, RECTL *prcl, FLONG fl) {
     IGFX_PDEV *ppdev = igfx_target_pdev(pso);
     ULONG seenBit;
-    DWORD returned = 0;
 
     (void)prcl;
     if (!ppdev) {
         return;
     }
     seenBit = fl & (DSS_TIMER_EVENT | DSS_FLUSH_EVENT);
-    if ((seenBit & ~ppdev->flSyncSeen) != 0UL) {
-        ppdev->flSyncSeen |= seenBit;
-        EngDeviceIoControl(ppdev->hDriver,
-                           IOCTL_IGFX_RECORD_SYNC,
-                           &ppdev->flSyncSeen, sizeof(ULONG),
-                           NULL, 0,
-                           &returned);
-    }
+    ppdev->flSyncSeen |= seenBit;
     if ((ppdev->flSyncSeen & DSS_TIMER_EVENT) != 0UL) {
         ppdev->bBatchReady = TRUE;
     }

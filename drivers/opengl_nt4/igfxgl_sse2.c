@@ -11,22 +11,105 @@
 #include "igfxgl_math.h"
 
 static int g_nt4Sse2Enabled = 0;
+#ifdef __IGFXGL_HOST_TEST__
+static int g_osAvx2Enabled = 1;
+#else
+static int g_osAvx2Enabled = 0;
+#endif
 
-static int sse2_cpuid_ok(void)
+#define IGFXGL_SIMD_CAP_SSE2  1
+#define IGFXGL_SIMD_CAP_SSE41 2
+#define IGFXGL_SIMD_CAP_AVX2  4
+
+static int g_simdCapsCache = -1;
+
+static int igfxgl_probe_simd_caps_uncached(void)
 {
 #if defined(__i386__) || defined(__x86_64__)
-    uint32_t eax = 1u, ebx = 0u, ecx = 0u, edx = 0u;
+    int caps = 0;
+    uint32_t maxLeaf = 0u, eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    __asm__ __volatile__(
+        "cpuid"
+        : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+        :
+        : "memory");
+    maxLeaf = eax;
+    if (maxLeaf < 1u) {
+        return 0;
+    }
+
+    eax = 1u;
     __asm__ __volatile__(
         "cpuid"
         : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
         :
         : "memory");
     /* Require FXSR (bit 24), SSE (bit 25), and SSE2 (bit 26) */
-    return ((edx & ((1u << 24) | (1u << 25) | (1u << 26))) ==
-            ((1u << 24) | (1u << 25) | (1u << 26))) ? 1 : 0;
+    if ((edx & ((1u << 24) | (1u << 25) | (1u << 26))) !=
+        ((1u << 24) | (1u << 25) | (1u << 26))) {
+        return 0;
+    }
+    caps |= IGFXGL_SIMD_CAP_SSE2;
+
+    /* SSSE3 (ECX bit 9) and SSE4.1 (ECX bit 19) */
+    if ((ecx & ((1u << 9) | (1u << 19))) != ((1u << 9) | (1u << 19))) {
+        return caps;
+    }
+    caps |= IGFXGL_SIMD_CAP_SSE41;
+
+    /* FMA (12), OSXSAVE (27), AVX (28), and CPUID leaf 7 */
+    if (maxLeaf >= 7u &&
+        (ecx & ((1u << 12) | (1u << 27) | (1u << 28))) ==
+        ((1u << 12) | (1u << 27) | (1u << 28))) {
+        uint32_t xcr0Lo = 0u, xcr0Hi = 0u;
+        __asm__ __volatile__(
+            ".byte 0x0f, 0x01, 0xd0"
+            : "=a"(xcr0Lo), "=d"(xcr0Hi)
+            : "c"(0u)
+            : "memory");
+        (void)xcr0Hi;
+        if ((xcr0Lo & 0x06u) == 0x06u) {
+            eax = 7u;
+            ecx = 0u;
+            __asm__ __volatile__(
+                "cpuid"
+                : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                :
+                : "memory");
+            if ((ebx & (1u << 5)) != 0u) {
+                caps |= IGFXGL_SIMD_CAP_AVX2;
+            }
+        }
+    }
+    return caps;
 #else
     return 0;
 #endif
+}
+
+static __inline int igfxgl_get_simd_caps(void)
+{
+    int caps = g_simdCapsCache;
+    if (__builtin_expect(caps < 0, 0)) {
+        caps = igfxgl_probe_simd_caps_uncached();
+        g_simdCapsCache = caps;
+    }
+    return caps;
+}
+
+static __inline int sse2_cpuid_ok(void)
+{
+    return (igfxgl_get_simd_caps() & IGFXGL_SIMD_CAP_SSE2) != 0;
+}
+
+static __inline int sse41_cpuid_ok(void)
+{
+    return (igfxgl_get_simd_caps() & IGFXGL_SIMD_CAP_SSE41) != 0;
+}
+
+int igfxgl_cpuid_has_avx2_fma(void)
+{
+    return (igfxgl_get_simd_caps() & IGFXGL_SIMD_CAP_AVX2) != 0;
 }
 
 void igfxgl_set_nt4_sse2_enabled(int enabled)
@@ -41,6 +124,21 @@ int igfxgl_detect_sse2(void)
 #else
     return sse2_cpuid_ok();
 #endif
+}
+
+int igfxgl_detect_sse41(void)
+{
+    return (igfxgl_detect_sse2() && sse41_cpuid_ok()) ? 1 : 0;
+}
+
+void igfxgl_set_os_avx2_enabled(int enabled)
+{
+    g_osAvx2Enabled = (enabled && igfxgl_cpuid_has_avx2_fma()) ? 1 : 0;
+}
+
+int igfxgl_detect_avx2(void)
+{
+    return (igfxgl_detect_sse41() && g_osAvx2Enabled && igfxgl_cpuid_has_avx2_fma()) ? 1 : 0;
 }
 
 void igfxgl_sse2_init_mxcsr(void)
@@ -90,6 +188,60 @@ void igfxgl_clear_u32_sse2(uint32_t *dst, uint32_t val, uint32_t count)
     }
     while (count > 0u) {
         *dst++ = val;
+        count--;
+    }
+}
+
+void igfxgl_copy_u32_sse2(uint32_t *dst, const uint32_t *src, uint32_t count)
+{
+    while (count > 0u && (((uintptr_t)dst) & 15u) != 0u) {
+        *dst++ = *src++;
+        count--;
+    }
+    if (count >= 16384u) {
+        while (count >= 16u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i *)(src + 0));
+            __m128i v1 = _mm_loadu_si128((const __m128i *)(src + 4));
+            __m128i v2 = _mm_loadu_si128((const __m128i *)(src + 8));
+            __m128i v3 = _mm_loadu_si128((const __m128i *)(src + 12));
+            _mm_stream_si128((__m128i *)(dst + 0), v0);
+            _mm_stream_si128((__m128i *)(dst + 4), v1);
+            _mm_stream_si128((__m128i *)(dst + 8), v2);
+            _mm_stream_si128((__m128i *)(dst + 12), v3);
+            src += 16;
+            dst += 16;
+            count -= 16u;
+        }
+        while (count >= 4u) {
+            _mm_stream_si128((__m128i *)dst, _mm_loadu_si128((const __m128i *)src));
+            src += 4;
+            dst += 4;
+            count -= 4u;
+        }
+        _mm_sfence();
+    } else {
+        while (count >= 16u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i *)(src + 0));
+            __m128i v1 = _mm_loadu_si128((const __m128i *)(src + 4));
+            __m128i v2 = _mm_loadu_si128((const __m128i *)(src + 8));
+            __m128i v3 = _mm_loadu_si128((const __m128i *)(src + 12));
+            _mm_store_si128((__m128i *)(dst + 0), v0);
+            _mm_store_si128((__m128i *)(dst + 4), v1);
+            _mm_store_si128((__m128i *)(dst + 8), v2);
+            _mm_store_si128((__m128i *)(dst + 12), v3);
+            src += 16;
+            dst += 16;
+            count -= 16u;
+        }
+        while (count >= 4u) {
+            _mm_store_si128((__m128i *)dst, _mm_loadu_si128((const __m128i *)src));
+            src += 4;
+            dst += 4;
+            count -= 4u;
+        }
+    }
+    while (count > 0u) {
+        *dst++ = *src++;
         count--;
     }
 }
@@ -2059,8 +2211,19 @@ void igfxgl_spans_flat_z2_sse2(
                  cfg->combMul[2] == 256u && cfg->combMul[3] == 256u &&
                  cfg->combAdd[0] == 128u && cfg->combAdd[1] == 128u &&
                  cfg->combAdd[2] == 128u && cfg->combAdd[3] == 128u);
-    leafFn = igfxgl_sse2_pick_leaf(blendMode, useMorton, cfg->wMask, cfg->hMask,
-                                   identComb, allZNonNeg, 0, 0, 0, &uvShift);
+    leafFn = NULL;
+    if (igfxgl_detect_avx2()) {
+        leafFn = igfxgl_avx2_pick_leaf(blendMode, useMorton, cfg->wMask, cfg->hMask,
+                                       identComb, allZNonNeg, 0, 0, 0, &uvShift);
+    }
+    if (!leafFn && igfxgl_detect_sse41()) {
+        leafFn = igfxgl_sse41_pick_leaf(blendMode, useMorton, cfg->wMask, cfg->hMask,
+                                        identComb, allZNonNeg, 0, 0, 0, &uvShift);
+    }
+    if (!leafFn) {
+        leafFn = igfxgl_sse2_pick_leaf(blendMode, useMorton, cfg->wMask, cfg->hMask,
+                                       identComb, allZNonNeg, 0, 0, 0, &uvShift);
+    }
     if (!leafFn) {
         igfxgl_spans_flat_z2_mmx(cfg, items, count);
         return;
@@ -2241,7 +2404,7 @@ static __inline int sse2_line_bin_push(
     return 1;
 }
 
-void igfxgl_bin_indexed_lines_range_sse2(
+void igfxgl_bin_indexed_lines_append_sse2(
     const IGFXGL_PIPELINE  *p,
     const IGFXGL_FB        *fb,
     const IGFXGL_PRIM_STATE *st,
@@ -2275,10 +2438,6 @@ void igfxgl_bin_indexed_lines_range_sse2(
     const uint32_t ySpanU = (yEnd > yStart) ? (uint32_t)(yEnd - yStart) : 0u;
     int32_t s;
 
-    for (s = 0; s < numStrips; s++) {
-        bins->count[s] = 0u;
-    }
-    bins->slowCount = 0u;
     if (!pairPtr && !idxPtr) {
         if (outFastCount) *outFastCount = 0u;
         if (outStats) { outStats[0] = 0u; outStats[1] = 0u; outStats[2] = 0u; }
@@ -2585,6 +2744,32 @@ void igfxgl_bin_indexed_lines_range_sse2(
     }
 }
 
+void igfxgl_bin_indexed_lines_range_sse2(
+    const IGFXGL_PIPELINE  *p,
+    const IGFXGL_FB        *fb,
+    const IGFXGL_PRIM_STATE *st,
+    const IGFXGL_LINE_VERT *objVerts,
+    const IGFXGL_XFORM_V   *xfVerts,
+    const uint32_t         *indices,
+    uint32_t                lineStart,
+    uint32_t                lineCount,
+    int32_t                 yStart,
+    int32_t                 yEnd,
+    int32_t                 stripH,
+    int32_t                 numStrips,
+    IGFXGL_LINE_SLICE_BINS *bins,
+    uint32_t               *outFastCount,
+    uint32_t                outStats[3])
+{
+    int32_t s;
+    for (s = 0; s < numStrips; s++) {
+        bins->count[s] = 0u;
+    }
+    bins->slowCount = 0u;
+    igfxgl_bin_indexed_lines_append_sse2(p, fb, st, objVerts, xfVerts, indices,
+                                         lineStart, lineCount, yStart, yEnd, stripH,
+                                         numStrips, bins, outFastCount, outStats);
+}
 void igfxgl_raster_indexed_lines_bin_sse2(
     const IGFXGL_PIPELINE *p,
     IGFXGL_FB             *fb,
@@ -2850,6 +3035,291 @@ void igfxgl_raster_indexed_lines_bin_sse2(
                                 col32 = _mm_add_epi32(col32, dCol32);
                                 x16 += dx16;
                                 SSE2_STEP_ROW(adyS);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #undef SSE2_STEP_ROW
+}
+
+void igfxgl_raster_deferred_lines_bin_sse2(
+    const IGFXGL_PIPELINE *p,
+    IGFXGL_FB             *fb,
+    int32_t                stripIdx,
+    int32_t                clipT,
+    int32_t                clipB)
+{
+    int32_t clipL, clipR, w, sl, loY, hiY;
+    uint32_t ci, k, flags, dTest, dWrite;
+    uint16_t depthFunc;
+    int isFlat;
+    uint32_t *cBuf, *zBuf;
+    const IGFXGL_PRIM_STATE *st;
+
+    if (!p || !fb || p->deferLineCmdCount == 0u ||
+        stripIdx < 0 || stripIdx >= p->deferLineNumStrips) {
+        return;
+    }
+    clipL = p->deferLineClipL;
+    clipR = p->deferLineClipR;
+    if (p->deferLineClipT > clipT) clipT = p->deferLineClipT;
+    if (p->deferLineClipB < clipB) clipB = p->deferLineClipB;
+    if (clipL >= clipR || clipT >= clipB || !fb->color) return;
+
+    st = &p->deferLineState;
+    flags = st->flags;
+    dTest = flags & IGFXGL_PF_DEPTH_TEST;
+    dWrite = flags & IGFXGL_PF_DEPTH_WRITE;
+    depthFunc = st->depthFunc;
+    cBuf = fb->color;
+    zBuf = fb->depth;
+
+    if (!((dTest && dWrite && zBuf && depthFunc == IGFXGL_LESS) ||
+          ((!dTest || !zBuf) && (!dWrite || !zBuf)))) {
+        igfxgl_raster_deferred_lines_bin(p, fb, stripIdx, clipT, clipB);
+        return;
+    }
+
+    isFlat = (flags & IGFXGL_PF_FLAT) != 0u;
+    w = fb->width;
+    loY = clipT << 16;
+    hiY = (clipB << 16) - 1;
+
+    #define SSE2_STEP_ROW(ADYS) do { \
+        yf += (ADYS); \
+        if (yf >= 65536u) { \
+            if (yf >= 131072u) { rowOff += rowStep2; yf -= 131072u; } \
+            else               { rowOff += rowStep;  yf -= 65536u; } \
+        } \
+    } while (0)
+
+    if (dTest && dWrite && zBuf) {
+        const uint32_t clipH = (uint32_t)(clipB - clipT);
+        for (ci = 0u; ci < p->deferLineCmdCount; ci++) {
+            const IGFXGL_DEFER_LINE_CMD *cmd = &p->deferLineCmds[ci];
+            const IGFXGL_XFORM_V *xfV = p->xformVerts + cmd->vertBase;
+            const uint32_t *dIdx = cmd->dIdx;
+            int32_t numSlices = (int32_t)cmd->numSlices;
+            for (sl = 0; sl < numSlices; sl++) {
+                const IGFXGL_LINE_SLICE_BINS *bins = &p->lineSliceBins[sl];
+                const uint32_t *bIdx = bins->idx[stripIdx];
+                uint32_t bEnd = cmd->binEnd[sl][stripIdx];
+                for (k = cmd->binStart[sl][stripIdx]; k < bEnd; k++) {
+                    uint32_t entry = bIdx[k];
+                    const IGFXGL_XFORM_V *va, *vb;
+                    int32_t x16, y16, dx, dy, steps;
+                    uint32_t adx, ady, maxd;
+                    if (__builtin_expect((int32_t)entry >= 0, 1)) {
+                        if (entry & IGFXGL_LBIN_DOT) {
+                            uint32_t i0 = entry & 0x7FFFu;
+                            const IGFXGL_XFORM_V *vd = &xfV[i0];
+                            int32_t py = vd->y16 >> 16;
+                            if (__builtin_expect((uint32_t)(py - clipT) < clipH, 1)) {
+                                int32_t idx = py * w + (vd->x16 >> 16);
+                                uint32_t zu = (uint32_t)(vd->z6 >> 6);
+                                if (zu < zBuf[idx]) {
+                                    uint32_t i1 = (entry >> 15) & 0x7FFFu;
+                                    zBuf[idx] = zu;
+                                    cBuf[idx] = (i1 == i0) ? vd->color : xfV[i1].color;
+                                }
+                            }
+                            continue;
+                        }
+                        va = &xfV[entry & 0x7FFFu];
+                        vb = &xfV[entry >> 15];
+                    } else {
+                        if ((entry & IGFXGL_LBIN_TAG_MASK) == IGFXGL_LBIN_SLOW) {
+                            igfxgl_raster_compact_line_one(&bins->slow[entry & IGFXGL_LBIN_IDX_MASK],
+                                                           st, fb, clipL, clipT, clipR, clipB, w, dTest, dWrite);
+                            continue;
+                        }
+                        {
+                            uint32_t li = entry & IGFXGL_LBIN_IDX_MASK;
+                            va = &xfV[dIdx[li * 2u]];
+                            vb = &xfV[dIdx[li * 2u + 1u]];
+                        }
+                    }
+                    x16 = va->x16; y16 = va->y16;
+                    dx = vb->x16 - x16; dy = vb->y16 - y16;
+                    adx = (dx < 0) ? (uint32_t)(0u - (uint32_t)dx) : (uint32_t)dx;
+                    ady = (dy < 0) ? (uint32_t)(0u - (uint32_t)dy) : (uint32_t)dy;
+                    maxd = (adx >= ady) ? adx : ady;
+                    steps = (int32_t)((maxd + 32768u) >> 16);
+                    if (steps <= 1) {
+                        if (steps == 0) {
+                            int32_t py = y16 >> 16;
+                            if (py >= clipT && py < clipB) {
+                                int32_t idx = py * w + (x16 >> 16);
+                                uint32_t zu = (uint32_t)(va->z6 >> 6);
+                                if (zu < zBuf[idx]) { zBuf[idx] = zu; cBuf[idx] = vb->color; }
+                            }
+                        } else {
+                            int32_t py0 = y16 >> 16, py1 = vb->y16 >> 16;
+                            uint32_t cB1 = vb->color;
+                            if (py0 >= clipT && py0 < clipB) {
+                                int32_t idx = py0 * w + (x16 >> 16);
+                                uint32_t zu = (uint32_t)(va->z6 >> 6);
+                                if (zu < zBuf[idx]) { zBuf[idx] = zu; cBuf[idx] = isFlat ? cB1 : va->color; }
+                            }
+                            if (py1 >= clipT && py1 < clipB) {
+                                int32_t idx = py1 * w + (vb->x16 >> 16);
+                                uint32_t zu = (uint32_t)(vb->z6 >> 6);
+                                if (zu < zBuf[idx]) { zBuf[idx] = zu; cBuf[idx] = cB1; }
+                            }
+                        }
+                        continue;
+                    }
+                    {
+                        int32_t inv31 = igfxgl_inv_steps31[steps];
+                        int32_t dx16 = sse2_mul_inv31(dx, inv31);
+                        int32_t dy16 = sse2_mul_inv31(dy, inv31);
+                        int32_t z6 = va->z6;
+                        int32_t dz6 = sse2_mul_inv31(vb->z6 - z6, inv31);
+                        int32_t count = steps, iStart = 0, i;
+                        int32_t yEnd16 = y16 + count * dy16;
+                        if (!(y16 >= loY && y16 <= hiY && yEnd16 >= loY && yEnd16 <= hiY)) {
+                            if (!sse2_clip_fast_line_y(clipT, clipB, &x16, &y16, dx16, dy16,
+                                                       &z6, dz6, &count, &iStart)) {
+                                continue;
+                            }
+                        }
+                        {
+                            int32_t rowOff = (y16 >> 16) * w;
+                            int32_t rowStep = (dy16 >= 0) ? w : -w;
+                            int32_t rowStep2 = rowStep + rowStep;
+                            uint32_t yf = (dy16 >= 0) ? (uint32_t)(y16 & 0xFFFF)
+                                                      : (65535u - (uint32_t)(y16 & 0xFFFF));
+                            uint32_t adyS = (uint32_t)((dy16 >= 0) ? dy16 : -dy16);
+                            uint32_t cA = va->color, cB = vb->color;
+                            if (isFlat || cA == cB) {
+                                for (i = 0; i <= count; i++) {
+                                    int32_t idx = rowOff + (x16 >> 16);
+                                    uint32_t zu = (uint32_t)(z6 >> 6);
+                                    if (zu < zBuf[idx]) { zBuf[idx] = zu; cBuf[idx] = cB; }
+                                    x16 += dx16; z6 += dz6;
+                                    SSE2_STEP_ROW(adyS);
+                                }
+                            } else {
+                                __m128i col32, dCol32;
+                                sse2_line_color_setup(cA, cB, steps, iStart, &col32, &dCol32);
+                                for (i = 0; i <= count; i++) {
+                                    int32_t idx = rowOff + (x16 >> 16);
+                                    uint32_t zu = (uint32_t)(z6 >> 6);
+                                    if (zu < zBuf[idx]) {
+                                        __m128i c16 = _mm_srli_epi32(col32, 16);
+                                        __m128i p16 = _mm_packs_epi32(c16, c16);
+                                        zBuf[idx] = zu;
+                                        cBuf[idx] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16));
+                                    }
+                                    col32 = _mm_add_epi32(col32, dCol32);
+                                    x16 += dx16; z6 += dz6;
+                                    SSE2_STEP_ROW(adyS);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const uint32_t clipH = (uint32_t)(clipB - clipT);
+        for (ci = 0u; ci < p->deferLineCmdCount; ci++) {
+            const IGFXGL_DEFER_LINE_CMD *cmd = &p->deferLineCmds[ci];
+            const IGFXGL_XFORM_V *xfV = p->xformVerts + cmd->vertBase;
+            const uint32_t *dIdx = cmd->dIdx;
+            int32_t numSlices = (int32_t)cmd->numSlices;
+            for (sl = 0; sl < numSlices; sl++) {
+                const IGFXGL_LINE_SLICE_BINS *bins = &p->lineSliceBins[sl];
+                const uint32_t *bIdx = bins->idx[stripIdx];
+                uint32_t bEnd = cmd->binEnd[sl][stripIdx];
+                for (k = cmd->binStart[sl][stripIdx]; k < bEnd; k++) {
+                    uint32_t entry = bIdx[k];
+                    const IGFXGL_XFORM_V *va, *vb;
+                    int32_t x16, y16, dx, dy, steps;
+                    uint32_t adx, ady, maxd;
+                    if (__builtin_expect((int32_t)entry >= 0, 1)) {
+                        if (entry & IGFXGL_LBIN_DOT) {
+                            uint32_t i0 = entry & 0x7FFFu;
+                            const IGFXGL_XFORM_V *vd = &xfV[i0];
+                            int32_t py = vd->y16 >> 16;
+                            if (__builtin_expect((uint32_t)(py - clipT) < clipH, 1)) {
+                                uint32_t i1 = (entry >> 15) & 0x7FFFu;
+                                cBuf[py * w + (vd->x16 >> 16)] = (i1 == i0) ? vd->color : xfV[i1].color;
+                            }
+                            continue;
+                        }
+                        va = &xfV[entry & 0x7FFFu];
+                        vb = &xfV[entry >> 15];
+                    } else {
+                        if ((entry & IGFXGL_LBIN_TAG_MASK) == IGFXGL_LBIN_SLOW) {
+                            igfxgl_raster_compact_line_one(&bins->slow[entry & IGFXGL_LBIN_IDX_MASK],
+                                                           st, fb, clipL, clipT, clipR, clipB, w, dTest, dWrite);
+                            continue;
+                        }
+                        {
+                            uint32_t li = entry & IGFXGL_LBIN_IDX_MASK;
+                            va = &xfV[dIdx[li * 2u]];
+                            vb = &xfV[dIdx[li * 2u + 1u]];
+                        }
+                    }
+                    x16 = va->x16; y16 = va->y16;
+                    dx = vb->x16 - x16; dy = vb->y16 - y16;
+                    adx = (dx < 0) ? (uint32_t)(0u - (uint32_t)dx) : (uint32_t)dx;
+                    ady = (dy < 0) ? (uint32_t)(0u - (uint32_t)dy) : (uint32_t)dy;
+                    maxd = (adx >= ady) ? adx : ady;
+                    steps = (int32_t)((maxd + 32768u) >> 16);
+                    if (steps <= 1) {
+                        if (steps == 0) {
+                            int32_t py = y16 >> 16;
+                            if (py >= clipT && py < clipB) cBuf[py * w + (x16 >> 16)] = vb->color;
+                        } else {
+                            int32_t py0 = y16 >> 16, py1 = vb->y16 >> 16;
+                            uint32_t cB1 = vb->color;
+                            if (py0 >= clipT && py0 < clipB) cBuf[py0 * w + (x16 >> 16)] = isFlat ? cB1 : va->color;
+                            if (py1 >= clipT && py1 < clipB) cBuf[py1 * w + (vb->x16 >> 16)] = cB1;
+                        }
+                        continue;
+                    }
+                    {
+                        int32_t inv31 = igfxgl_inv_steps31[steps];
+                        int32_t dx16 = sse2_mul_inv31(dx, inv31);
+                        int32_t dy16 = sse2_mul_inv31(dy, inv31);
+                        int32_t z6 = 0, count = steps, iStart = 0, i;
+                        int32_t yEnd16 = y16 + count * dy16;
+                        if (!(y16 >= loY && y16 <= hiY && yEnd16 >= loY && yEnd16 <= hiY)) {
+                            if (!sse2_clip_fast_line_y(clipT, clipB, &x16, &y16, dx16, dy16,
+                                                       &z6, 0, &count, &iStart)) {
+                                continue;
+                            }
+                        }
+                        {
+                            int32_t rowOff = (y16 >> 16) * w;
+                            int32_t rowStep = (dy16 >= 0) ? w : -w;
+                            int32_t rowStep2 = rowStep + rowStep;
+                            uint32_t yf = (dy16 >= 0) ? (uint32_t)(y16 & 0xFFFF)
+                                                      : (65535u - (uint32_t)(y16 & 0xFFFF));
+                            uint32_t adyS = (uint32_t)((dy16 >= 0) ? dy16 : -dy16);
+                            uint32_t cA = va->color, cB = vb->color;
+                            if (isFlat || cA == cB) {
+                                for (i = 0; i <= count; i++) {
+                                    cBuf[rowOff + (x16 >> 16)] = cB;
+                                    x16 += dx16;
+                                    SSE2_STEP_ROW(adyS);
+                                }
+                            } else {
+                                __m128i col32, dCol32;
+                                sse2_line_color_setup(cA, cB, steps, iStart, &col32, &dCol32);
+                                for (i = 0; i <= count; i++) {
+                                    __m128i c16 = _mm_srli_epi32(col32, 16);
+                                    __m128i p16 = _mm_packs_epi32(c16, c16);
+                                    cBuf[rowOff + (x16 >> 16)] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16));
+                                    col32 = _mm_add_epi32(col32, dCol32);
+                                    x16 += dx16;
+                                    SSE2_STEP_ROW(adyS);
+                                }
                             }
                         }
                     }

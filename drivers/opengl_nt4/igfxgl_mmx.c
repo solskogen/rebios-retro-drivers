@@ -2304,9 +2304,21 @@ static __attribute__((noinline)) uint32_t igfxgl_mmx_raster_pre_tri_vrow(
     mmx_asm_fn_t leafFn = NULL;
     mmx_asm_fn_t zonlyFn = mmx_asm_zonly_less;
     if (fb->useSse2) {
-        leafFn = igfxgl_sse2_pick_leaf(
-            pt->blendMode, (pt->flags & IGFXGL_PREF_MORTON) != 0u,
-            pt->wMask, pt->hMask, 0, zNonNeg, 0, 0, 0, &uvShift);
+        if (fb->useAvx2) {
+            leafFn = igfxgl_avx2_pick_leaf(
+                pt->blendMode, (pt->flags & IGFXGL_PREF_MORTON) != 0u,
+                pt->wMask, pt->hMask, 0, zNonNeg, 0, 0, 0, &uvShift);
+        }
+        if (!leafFn && fb->useSse41) {
+            leafFn = igfxgl_sse41_pick_leaf(
+                pt->blendMode, (pt->flags & IGFXGL_PREF_MORTON) != 0u,
+                pt->wMask, pt->hMask, 0, zNonNeg, 0, 0, 0, &uvShift);
+        }
+        if (!leafFn) {
+            leafFn = igfxgl_sse2_pick_leaf(
+                pt->blendMode, (pt->flags & IGFXGL_PREF_MORTON) != 0u,
+                pt->wMask, pt->hMask, 0, zNonNeg, 0, 0, 0, &uvShift);
+        }
         if (leafFn) {
             zonlyFn = igfxgl_sse2_leaf_zonly_less;
             if (diag) {
@@ -2787,11 +2799,23 @@ uint32_t igfxgl_mmx_raster_pre_tri_strip(
         mmx_asm_fn_t leafFn = NULL;
         igfxgl_leaf_fn_t sse2Leaf = NULL;
         if (fb->useSse2) {
-            sse2Leaf = igfxgl_sse2_pick_leaf(
-                pt->blendMode, (pt->flags & IGFXGL_PREF_MORTON) != 0u,
-                pt->wMask, pt->hMask, identComb, zNonNeg,
-                isZeroRgb, fb->ignoreDstAlpha,
-                (pt->flags & IGFXGL_PREF_OPAQUE_A) != 0u, &uvShift);
+            int useM = (pt->flags & IGFXGL_PREF_MORTON) != 0u;
+            int opqA = (pt->flags & IGFXGL_PREF_OPAQUE_A) != 0u;
+            if (fb->useAvx2) {
+                sse2Leaf = igfxgl_avx2_pick_leaf(
+                    pt->blendMode, useM, pt->wMask, pt->hMask, identComb, zNonNeg,
+                    isZeroRgb, fb->ignoreDstAlpha, opqA, &uvShift);
+            }
+            if (!sse2Leaf && fb->useSse41) {
+                sse2Leaf = igfxgl_sse41_pick_leaf(
+                    pt->blendMode, useM, pt->wMask, pt->hMask, identComb, zNonNeg,
+                    isZeroRgb, fb->ignoreDstAlpha, opqA, &uvShift);
+            }
+            if (!sse2Leaf) {
+                sse2Leaf = igfxgl_sse2_pick_leaf(
+                    pt->blendMode, useM, pt->wMask, pt->hMask, identComb, zNonNeg,
+                    isZeroRgb, fb->ignoreDstAlpha, opqA, &uvShift);
+            }
             leafFn = sse2Leaf;
             if (sse2Leaf) {
                 if (diag) {
@@ -2975,6 +2999,123 @@ uint32_t igfxgl_mmx_raster_pre_tri_strip(
         return triPxSum;
     }
 #else
+    if (effFogMode <= 1u && fb->useSse2) {
+        uint8_t uvShift = 0u;
+        int identComb = (pt->flags & IGFXGL_PREF_IDENT_COMB) != 0u;
+        int zNonNeg = (pt->flags & IGFXGL_PREF_Z_NONNEG) != 0u;
+        int useM = (pt->flags & IGFXGL_PREF_MORTON) != 0u;
+        int opqA = (pt->flags & IGFXGL_PREF_OPAQUE_A) != 0u;
+        igfxgl_leaf_fn_t sseLeaf = NULL;
+        if (fb->useAvx2) {
+            sseLeaf = igfxgl_avx2_pick_leaf(
+                pt->blendMode, useM, pt->wMask, pt->hMask, identComb, zNonNeg,
+                isZeroRgb, fb->ignoreDstAlpha, opqA, &uvShift);
+        }
+        if (!sseLeaf && fb->useSse41) {
+            sseLeaf = igfxgl_sse41_pick_leaf(
+                pt->blendMode, useM, pt->wMask, pt->hMask, identComb, zNonNeg,
+                isZeroRgb, fb->ignoreDstAlpha, opqA, &uvShift);
+        }
+        if (!sseLeaf) {
+            sseLeaf = igfxgl_sse2_pick_leaf(
+                pt->blendMode, useM, pt->wMask, pt->hMask, identComb, zNonNeg,
+                isZeroRgb, fb->ignoreDstAlpha, opqA, &uvShift);
+        }
+        if (sseLeaf) {
+            IGFXGL_MMX_ASM_ARGS a;
+            IGFXGL_MMX_ASM_ROW  rows[IGFXGL_MMX_TRI_MAX_ROWS];
+            uint64_t ex = (pt->blendMode == 9u)
+                          ? (uint64_t)gl_mmx_broadcast_alpha_w(pt->constAlpha)
+                          : g_mmx255.u;
+            uint32_t u16RowS = u16Row << uvShift;
+            uint32_t du16DxS = du16Dx << uvShift;
+            uint32_t du16DyS = du16Dy << uvShift;
+            uint32_t v16RowS = v16Row << uvShift;
+            uint32_t dv16DxS = dv16Dx << uvShift;
+            uint32_t dv16DyS = dv16Dy << uvShift;
+            int32_t xRef = (int32_t)pt->triMinX;
+            int32_t remRows = nTotalRows;
+            if (diag) {
+                diag->usedSse2 = 1u;
+                if (useM) diag->usedMorton = 1u;
+            }
+            if (isZeroRgb && zNonNeg &&
+                (pt->blendMode == 0u || pt->blendMode == 6u) && opqA) {
+                uint32_t outA = ((255u * (uint32_t)cmul.u[3] + (uint32_t)cadd.u[3]) >> 8) & 0xFFu;
+                uint32_t c32 = outA << 24;
+                ex = ((uint64_t)c32 << 32) | (uint64_t)c32;
+            }
+            a.texPx     = pt->basePx;
+            a.dz6       = pt->dz6Dx;
+            a.wMask     = pt->wMask;
+            a.hMask     = pt->hMask;
+            a.wShift    = pt->wShift;
+            a.dv16      = dv16DxS;
+            a.du16      = du16DxS;
+            a.cMinusZ   = (uintptr_t)cRow - (uintptr_t)zRow;
+            a.cmul      = cmul.u64;
+            a.cadd      = cadd.u64;
+            a.extra     = ex;
+            a.c255      = g_mmx255.u;
+            a.zEnd      = NULL;
+            a.dz6_2     = pt->dz6Dx * 2;
+            a.dv16_2    = dv16DxS << 1;
+            a.du16_2    = du16DxS << 1;
+            a.padEnd2   = 0u;
+            a.rowStride = (uint32_t)sizeof(IGFXGL_MMX_ASM_ROW);
+            while (remRows > 0) {
+                int32_t chunk = (remRows > IGFXGL_MMX_TRI_MAX_ROWS)
+                                ? IGFXGL_MMX_TRI_MAX_ROWS : remRows;
+                int nr = 0, r;
+                for (r = 0; r < chunk; r++) {
+                    int32_t xStart, xEnd;
+                    if (twoLeft) {
+                        int32_t xl = (lx0 > ex1) ? lx0 : ex1;
+                        xStart = xl >> 16;
+                        xEnd = rx0 >> 16;
+                    } else {
+                        int32_t xr = (rx0 < ex1) ? rx0 : ex1;
+                        xStart = lx0 >> 16;
+                        xEnd = xr >> 16;
+                    }
+                    lx0 += ldx0; rx0 += rdx0; ex1 += edx1;
+                    if (xStart < minX) xStart = minX;
+                    if (xEnd > maxX) xEnd = maxX;
+                    if (xStart < xEnd) {
+                        int32_t dx = xStart - xRef;
+                        if (doSample) {
+                            int32_t k, len = xEnd - xStart, z6s = z6Row + dx * dz6Dx;
+                            const uint32_t *zds = zRow + xStart;
+                            diag->sampZTot += (uint32_t)len;
+                            for (k = 0; k < len; k++) {
+                                if ((uint32_t)(z6s >> 6) >= zds[k]) diag->sampZRej++;
+                                z6s += dz6Dx;
+                            }
+                        }
+                        rows[nr].zDst = zRow + xStart;
+                        rows[nr].zEnd = zRow + xEnd;
+                        rows[nr].z6   = z6Row + dx * dz6Dx;
+                        rows[nr].v16  = v16RowS + (uint32_t)dx * dv16DxS;
+                        rows[nr].u16  = u16RowS + (uint32_t)dx * du16DxS;
+                        triPxSum += (uint32_t)(xEnd - xStart);
+                        nr++;
+                    }
+                    zRow += fbStride;
+                    z6Row += dz6Dy; u16RowS += du16DyS; v16RowS += dv16DyS;
+                }
+                if (nr > 0) {
+                    uint64_t lt0 = doSample ? mmx_rdtsc() : 0u;
+                    a.rowCur = (const uint8_t *)rows;
+                    a.rowEnd = (const uint8_t *)(rows + nr);
+                    sseLeaf(&a);
+                    if (doSample) diag->sampLeafTsc += (mmx_rdtsc() - lt0);
+                }
+                remRows -= chunk;
+            }
+            if (doSample) diag->sampStripTsc += (mmx_rdtsc() - st0);
+            return triPxSum;
+        }
+    }
     {
         IGFXGL_MMX_FAST_CTX fc;
         int32_t r, xRef = (int32_t)pt->triMinX;

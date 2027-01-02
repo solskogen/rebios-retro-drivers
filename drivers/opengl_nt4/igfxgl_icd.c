@@ -26,6 +26,8 @@ static PVOID (APIENTRY *g_pfnGetCurrentValue)(void) = NULL;
 static int              g_tableInit = 0;
 static volatile int     g_exitInProgress = 0;
 
+static int icd_probe_os_avx2_safe(void);
+
 #ifdef WIN98
 static HANDLE   g_hVxd98     = INVALID_HANDLE_VALUE;
 static FBHDA_t *g_hda98      = NULL;
@@ -33,6 +35,8 @@ static int      g_vxd98Tried = 0;
 
 static FBHDA_t *icd_win98_get_hda(void) {
     FBHDA_t *hda;
+    igfxgl_set_os_avx2_enabled(icd_probe_os_avx2_safe());
+
     EnterCriticalSection(&g_icdCs);
     if (!g_vxd98Tried) {
         HANDLE h = CreateFileA("\\\\.\\IGFX98", 0, 0, NULL, 0, 0, NULL);
@@ -160,10 +164,22 @@ static int icd_win98_present_direct(IGFXGL_CTX *ctx, HDC hdc) {
               (size_t)(uint32_t)sy0 * (size_t)dstPitch + (size_t)(uint32_t)sx0 * 4u;
 
     if (rowDwords == (uint32_t)ctx->fb.width && rowDwords * 4u == dstPitch) {
-        icd_win98_copy_dwords((uint32_t *)dstBase, srcRow, rowDwords * (uint32_t)rows);
+        if (ctx->fb.useAvx2) {
+            igfxgl_copy_u32_avx2((uint32_t *)dstBase, srcRow, rowDwords * (uint32_t)rows);
+        } else if (ctx->fb.useSse2) {
+            igfxgl_copy_u32_sse2((uint32_t *)dstBase, srcRow, rowDwords * (uint32_t)rows);
+        } else {
+            icd_win98_copy_dwords((uint32_t *)dstBase, srcRow, rowDwords * (uint32_t)rows);
+        }
     } else {
         for (y = 0; y < rows; y++) {
-            icd_win98_copy_dwords((uint32_t *)dstBase, srcRow, rowDwords);
+            if (ctx->fb.useAvx2) {
+                igfxgl_copy_u32_avx2((uint32_t *)dstBase, srcRow, rowDwords);
+            } else if (ctx->fb.useSse2) {
+                igfxgl_copy_u32_sse2((uint32_t *)dstBase, srcRow, rowDwords);
+            } else {
+                icd_win98_copy_dwords((uint32_t *)dstBase, srcRow, rowDwords);
+            }
             srcRow += ctx->fb.width;
             dstBase += dstPitch;
         }
@@ -321,6 +337,10 @@ void igfxgl_prof_dump(IGFXGL_CTX *ctx) {
     prof_append_u32(buf, &pos, sizeof(buf), ctx->fb.useMmx ? 1u : 0u);
     prof_append_str(buf, &pos, sizeof(buf), " sse2=");
     prof_append_u32(buf, &pos, sizeof(buf), ctx->fb.useSse2 ? 1u : 0u);
+    prof_append_str(buf, &pos, sizeof(buf), " sse41=");
+    prof_append_u32(buf, &pos, sizeof(buf), ctx->fb.useSse41 ? 1u : 0u);
+    prof_append_str(buf, &pos, sizeof(buf), " avx2=");
+    prof_append_u32(buf, &pos, sizeof(buf), ctx->fb.useAvx2 ? 1u : 0u);
     prof_append_str(buf, &pos, sizeof(buf), " frames=");
     prof_append_u32(buf, &pos, sizeof(buf), ctx->profFrames);
     prof_append_str(buf, &pos, sizeof(buf), " prims=");
@@ -613,6 +633,7 @@ static void icd_present(IGFXGL_CTX *ctx, HDC hdc) {
         return;
     }
     igfxgl_ctx_flush(ctx);
+    igfxgl_mt_park_workers();
     t0.QuadPart = 0; t1.QuadPart = 0;
     if (ctx->enableProfile) {
         QueryPerformanceCounter(&t0);
@@ -720,6 +741,59 @@ BOOL APIENTRY DrvSetPixelFormat(HDC hdc, INT iPixelFormat) {
     return (iPixelFormat >= 1 && iPixelFormat <= 2) ? TRUE : FALSE;
 }
 
+static int icd_probe_os_avx2_safe(void) {
+    HANDLE hWs;
+    DWORD cgBuf[16];
+    DWORD got = 0u;
+    if (!igfxgl_detect_sse41() || !igfxgl_cpuid_has_avx2_fma()) {
+        return 0;
+    }
+#ifdef WIN98
+    hWs = CreateFileA("\\\\.\\WINSIMD", 0u, 0u, NULL, 0u, 0u, NULL);
+    if (hWs == INVALID_HANDLE_VALUE) {
+        hWs = CreateFileA("\\\\.\\WINSIMD", 0u, 0u, NULL, OPEN_EXISTING, 0u, NULL);
+    }
+    if (hWs == INVALID_HANDLE_VALUE) {
+        hWs = CreateFileA("\\\\.\\WINSIMD.VXD", 0u, 0u, NULL, OPEN_EXISTING, 0u, NULL);
+    }
+    if (hWs != INVALID_HANDLE_VALUE) {
+        icd_zero(cgBuf, sizeof(cgBuf));
+        if (DeviceIoControl(hWs, 2u, NULL, 0u, cgBuf, sizeof(cgBuf), &got, NULL) &&
+            got >= 36u && cgBuf[1] == 0x44475357u && (cgBuf[3] & 0x5u) == 0x5u) {
+            CloseHandle(hWs);
+            return 1;
+        }
+        CloseHandle(hWs);
+    }
+    return 0;
+#else
+    {
+        OSVERSIONINFOA osvi;
+        icd_zero(&osvi, sizeof(osvi));
+        osvi.dwOSVersionInfoSize = sizeof(osvi);
+        if (GetVersionExA(&osvi) && osvi.dwPlatformId == VER_PLATFORM_WIN32_NT &&
+            (osvi.dwMajorVersion > 6u ||
+             (osvi.dwMajorVersion == 6u && osvi.dwMinorVersion >= 1u))) {
+            /* Windows 7 SP1+ natively preserves XSAVE/YMM across context switches */
+            return 1;
+        }
+    }
+    hWs = CreateFileA("\\\\.\\WINSIMD", 0u, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      NULL, OPEN_EXISTING, 0u, NULL);
+    if (hWs != INVALID_HANDLE_VALUE) {
+        icd_zero(cgBuf, sizeof(cgBuf));
+        /* NT \\.\WINSIMD query guard IOCTL (0x00222004): magic=='WSGD' && (flags & 0x5)==0x5 */
+        if (DeviceIoControl(hWs, 0x00222004u, NULL, 0u, cgBuf, sizeof(cgBuf), &got, NULL) &&
+            got >= 36u && cgBuf[1] == 0x44475357u && (cgBuf[3] & 0x5u) == 0x5u) {
+            CloseHandle(hWs);
+            return 1;
+        }
+        CloseHandle(hWs);
+    }
+    return 0;
+#endif
+}
+
 DHGLRC APIENTRY DrvCreateLayerContext(HDC hdc, INT iLayerPlane) {
     IGFXGL_CTX *ctx;
     IGFXGL_SHARED *sh;
@@ -808,6 +882,8 @@ DHGLRC APIENTRY DrvCreateLayerContext(HDC hdc, INT iLayerPlane) {
     }
 #endif
 
+    igfxgl_set_os_avx2_enabled(icd_probe_os_avx2_safe());
+
     EnterCriticalSection(&g_icdCs);
     for (i = 0; i < IGFXGL_MAX_CTX; i++) {
         if (!g_ctxs[i]) { slot = i; break; }
@@ -865,6 +941,8 @@ BOOL APIENTRY DrvDeleteContext(DHGLRC dhglrc) {
         }
         return TRUE;
     }
+    igfxgl_set_os_avx2_enabled(icd_probe_os_avx2_safe());
+
     EnterCriticalSection(&g_icdCs);
     ctx = g_ctxs[idx - 1u];
     g_ctxs[idx - 1u] = NULL;
@@ -918,6 +996,7 @@ BOOL APIENTRY DrvReleaseContext(DHGLRC dhglrc) {
     ctx = icd_lookup(dhglrc);
     if (ctx) {
         igfxgl_ctx_flush(ctx);
+        igfxgl_mt_park_workers();
         igfxgl_mt_unpin_caller(&ctx->savedAffMask);
     }
     if (igfxgl_get_current_ctx() == ctx) {
@@ -942,6 +1021,8 @@ BOOL APIENTRY DrvShareLists(DHGLRC h1, DHGLRC h2) {
     IGFXGL_SHARED *old;
     if (!c1 || !c2 || !c1->shared) return FALSE;
     if (c1->shared == c2->shared) return TRUE;
+    igfxgl_set_os_avx2_enabled(icd_probe_os_avx2_safe());
+
     EnterCriticalSection(&g_icdCs);
     InterlockedIncrement(&c1->shared->refCount);
     old = c2->shared;
@@ -961,7 +1042,9 @@ BOOL APIENTRY DrvSwapBuffers(HDC hdc) {
     if (!ctx && hdc) {
         HWND dcWnd = WindowFromDC(hdc);
         int i;
-        EnterCriticalSection(&g_icdCs);
+        igfxgl_set_os_avx2_enabled(icd_probe_os_avx2_safe());
+
+    EnterCriticalSection(&g_icdCs);
         for (i = 0; i < IGFXGL_MAX_CTX; i++) {
             if (g_ctxs[i] &&
                 (g_ctxs[i]->hdc == hdc || (dcWnd && g_ctxs[i]->hwnd == dcWnd))) {
