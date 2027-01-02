@@ -489,16 +489,53 @@ static BOOL reg_write_str(HKEY root, const char *subkey, const char *valName,
     return (rc == ERROR_SUCCESS);
 }
 
-static BOOL copy_sys_to_drivers(const char *fileName) {
+static BOOL file_matches_payload(const char *path, const unsigned char *data, DWORD size, BOOL *outExisted) {
+    HANDLE h;
+    DWORD diskSize, off = 0u;
+
+    if (outExisted) *outExisted = FALSE;
+    h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+    if (outExisted) *outExisted = TRUE;
+    diskSize = GetFileSize(h, NULL);
+    if (diskSize != size) {
+        CloseHandle(h);
+        return FALSE;
+    }
+    while (off < size) {
+        unsigned char chunk[4096];
+        DWORD want = (size - off > sizeof(chunk)) ? (DWORD)sizeof(chunk) : (size - off);
+        DWORD rd = 0u, k;
+        if (!ReadFile(h, chunk, want, &rd, NULL) || rd != want) {
+            CloseHandle(h);
+            return FALSE;
+        }
+        for (k = 0u; k < want; k++) {
+            if (chunk[k] != data[off + k]) {
+                CloseHandle(h);
+                return FALSE;
+            }
+        }
+        off += want;
+    }
+    CloseHandle(h);
+    return TRUE;
+}
+
+static BOOL deploy_staged_binary(const char *fileName, const char *dstSubDir) {
     char dstDir[MAX_PATH], dstPath[MAX_PATH], tmpNew[MAX_PATH];
     s_join_path(g_TmpPath, sizeof(g_TmpPath), g_StageDir, fileName);
-    s_join_path(dstDir, sizeof(dstDir), g_WinDir, "SYSTEM32\\DRIVERS");
+    s_join_path(dstDir, sizeof(dstDir), g_WinDir, dstSubDir);
     s_join_path(dstPath, sizeof(dstPath), dstDir, fileName);
     SetFileAttributesA(dstPath, FILE_ATTRIBUTE_NORMAL);
     if (CopyFileA(g_TmpPath, dstPath, FALSE)) {
         s_copy(g_LineBuf, sizeof(g_LineBuf), "  Copied ");
         s_cat(g_LineBuf, sizeof(g_LineBuf), fileName);
-        s_cat(g_LineBuf, sizeof(g_LineBuf), " -> SYSTEM32\\DRIVERS");
+        s_cat(g_LineBuf, sizeof(g_LineBuf), " -> ");
+        s_cat(g_LineBuf, sizeof(g_LineBuf), dstSubDir);
         log_line(g_LineBuf);
         return TRUE;
     }
@@ -521,6 +558,36 @@ static BOOL copy_sys_to_drivers(const char *fileName) {
         s_cat(g_LineBuf, sizeof(g_LineBuf), hexBuf);
         log_line(g_LineBuf);
         return FALSE;
+    }
+}
+
+static BOOL copy_sys_to_drivers(const char *fileName) {
+    return deploy_staged_binary(fileName, "SYSTEM32\\DRIVERS");
+}
+
+static void sync_installed_driver_binaries(unsigned int groupMask, BOOL *pNeedReboot) {
+    unsigned int i;
+    for (i = 0u; i < PAYLOAD_COUNT; i++) {
+        const PAYLOAD_ENTRY *e = &g_PayloadEntries[i];
+        const char *dstSub = NULL;
+        char dstDir[MAX_PATH], dstPath[MAX_PATH];
+        BOOL existed = FALSE;
+
+        if ((e->group_mask & groupMask) == 0u) continue;
+        if (e->dest_kind == DEST_SYS_DRIVERS) {
+            dstSub = "SYSTEM32\\DRIVERS";
+        } else if (e->dest_kind == DEST_SYSTEM) {
+            dstSub = "SYSTEM32";
+        } else {
+            continue;
+        }
+        s_join_path(dstDir, sizeof(dstDir), g_WinDir, dstSub);
+        s_join_path(dstPath, sizeof(dstPath), dstDir, e->name);
+        if (!file_matches_payload(dstPath, e->data, e->size, &existed) && existed) {
+            if (deploy_staged_binary(e->name, dstSub) && pNeedReboot) {
+                *pNeedReboot = TRUE;
+            }
+        }
     }
 }
 
@@ -729,6 +796,11 @@ static BOOL run_install(unsigned int groupMask, BOOL xhciTakeover, BOOL prepareB
         set_status("Installing device drivers...");
         install_pass(groupMask & (GRP_ALL & ~GRP_CHIPSET), &needReboot);
     }
+
+    /* Ensure any already-installed versionless (.sys/.dll) binaries that SetupAPI
+     * skipped due to unchanged DriverVer / 0.0.0.0 file version are updated on disk
+     * and trigger a reboot prompt so the new driver actually loads into RAM. */
+    sync_installed_driver_binaries(groupMask, &needReboot);
 
     set_status(needReboot ? "Done. Reboot required." : "Done.");
     log_line("=== Installation complete ===");

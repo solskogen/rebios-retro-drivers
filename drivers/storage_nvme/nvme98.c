@@ -1967,23 +1967,29 @@ static VOID NvmeWin98RunTrimCaptureOp(PNVME_DEV_EXT e, UCHAR subOp, UCHAR *outBu
                 e->Prof.flush_count++;
 #endif
             }
-            for (i = 0u; i < extCnt && i < NVME_TRIM_MAX_EXTS; i++) {
+            for (i = 0u; i < extCnt && i < NVME_TRIM_MAX_EXTS && !foundAnchor; i++) {
                 ULONGLONG extLba = e->TrimExtLba[i];
                 ULONG extBlks = e->TrimExtBlks[i];
+                ULONG offBlks;
 
                 if (extBlks < pageBlks || extLba < 63ULL ||
                     extLba + (ULONGLONG)extBlks > e->Dev.total_blocks) {
                     continue;
                 }
-                if (NvmeWin98VerifyTrimSig12(e, extLba, kAnchorSig, nonce)) {
-                    e->TrimAnchorValid = TRUE;
-                    e->TrimAnchorPhysLba = extLba;
-                    e->TrimAnchorBlks = pageBlks;
-                    status = NVME98_TRIM_ST_OK;
-                    val = (uint32_t)(extLba >> 32);
-                    lba32 = (uint32_t)(extLba & 0xFFFFFFFFULL);
-                    foundAnchor = TRUE;
-                    break;
+                for (offBlks = 0u;
+                     offBlks + pageBlks <= extBlks && offBlks < (pageBlks * 16u);
+                     offBlks += pageBlks) {
+                    ULONGLONG candLba = extLba + (ULONGLONG)offBlks;
+                    if (NvmeWin98VerifyTrimSig12(e, candLba, kAnchorSig, nonce)) {
+                        e->TrimAnchorValid = TRUE;
+                        e->TrimAnchorPhysLba = candLba;
+                        e->TrimAnchorBlks = pageBlks;
+                        status = NVME98_TRIM_ST_OK;
+                        val = (uint32_t)(candLba >> 32);
+                        lba32 = (uint32_t)(candLba & 0xFFFFFFFFULL);
+                        foundAnchor = TRUE;
+                        break;
+                    }
                 }
             }
             if (!foundAnchor) {
@@ -4179,7 +4185,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                             osal_w32(e->Dev.mmio, NVME_REG_INTMC, 1u);
                         }
 #endif
-                        ioCtl.ReturnCode = handled ? SRB_STATUS_SUCCESS : SRB_STATUS_INVALID_REQUEST;
+                        ioCtl.ReturnCode = handled ? 0u : (ULONG)SRB_STATUS_INVALID_REQUEST;
                         ScsiPortMoveMemory(Srb->DataBuffer, &ioCtl, sizeof(ioCtl));
                         if (handled) {
                             Srb->SrbStatus = SRB_STATUS_SUCCESS;

@@ -262,7 +262,8 @@ static BOOL nt_trim_miniport_call(
                          &bytesRet, NULL)) {
         return FALSE;
     }
-    if (hdr->ReturnCode != 0u || fat_trim_rd32(pay + 0u) != NVME98_PROF_MAGIC) {
+    if ((hdr->ReturnCode != 0u && hdr->ReturnCode != 1u /* SRB_STATUS_SUCCESS */) ||
+        fat_trim_rd32(pay + 0u) != NVME98_PROF_MAGIC) {
         return FALSE;
     }
 
@@ -444,8 +445,9 @@ static int nt_trim_scan_raw_fat_volume(
     uint64_t fatTotalBytes = (uint64_t)bpb->fat_sz_secs << bpb->bps_shift;
     uint64_t fat1BaseBytes, fat2BaseBytes = 0ULL;
     uint32_t entryShift = bpb->is_fat32 ? 2u : 1u;
-    unsigned retry;
+    unsigned stalledRetries = 0u;
 
+    (void)hVolCanFlush;
     if (useMirror) {
         fat1BaseBytes = (uint64_t)bpb->rsvd_sec_cnt << bpb->bps_shift;
         fat2BaseBytes = ((uint64_t)bpb->rsvd_sec_cnt + (uint64_t)bpb->fat_sz_secs) << bpb->bps_shift;
@@ -454,8 +456,9 @@ static int nt_trim_scan_raw_fat_volume(
                          (uint64_t)bpb->active_fat * (uint64_t)bpb->fat_sz_secs) << bpb->bps_shift;
     }
 
-    for (retry = 0u; retry < 8u; retry++) {
+    while (stalledRetries < 32u) {
         fat_trim_scanner_t sc;
+        uint64_t prevHighWater = g_NtTrimCtx.highWaterSlba;
         uint64_t offBytes = 0ULL;
         int rc = 0;
 
@@ -510,7 +513,12 @@ static int nt_trim_scan_raw_fat_volume(
 
         if (g_NtTrimCtx.lastStatus == NVME98_TRIM_ST_WRITE_RACE) {
             uint32_t st5 = 0u, val5 = 0u, gen5 = 0u;
-            if (hVolCanFlush) (void)FlushFileBuffers(hVol);
+            if (g_NtTrimCtx.highWaterSlba > prevHighWater) {
+                stalledRetries = 0u;
+            } else {
+                stalledRetries++;
+                Sleep(25u);
+            }
             if (nt_trim_miniport_call(g_NtTrimCtx.hScsi, 0x00005505u, NULL, 16u, &st5, &val5, &gen5) &&
                 st5 == NVME98_TRIM_ST_OK) {
                 g_NtTrimCtx.expectedWriteGen = gen5;
@@ -571,11 +579,27 @@ static int nt_trim_process_volume(
                           FILE_SHARE_READ,
                           NULL,
                           CREATE_ALWAYS,
-                          FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY |
+                          FILE_ATTRIBUTE_HIDDEN |
                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
                           NULL);
     if (hAnchor == INVALID_HANDLE_VALUE) {
         return 0;
+    }
+
+    /* Pre-allocate and flush 4 KiB cluster(s) BEFORE arming Ring-0 write capture so
+     * NTFS $MFT/$Bitmap/$LogFile metadata writes finish prior to 0x5501..0x5503. */
+    {
+        DWORD wr0 = 0u;
+        LONG zeroHi0 = 0;
+        memset(page4k, 0, 4096u);
+        (void)SetFilePointer(hAnchor, 0, &zeroHi0, FILE_BEGIN);
+        if (!WriteFile(hAnchor, page4k, 4096u, &wr0, NULL) || wr0 != 4096u) {
+            CloseHandle(hAnchor);
+            SetFileAttributesA(anchorPath, FILE_ATTRIBUTE_NORMAL);
+            (void)DeleteFileA(anchorPath);
+            return 0;
+        }
+        (void)FlushFileBuffers(hAnchor);
     }
 
     /* Probe each NVMe miniport to see if <drv>: resides on it */
@@ -814,11 +838,12 @@ static int nt_trim_process_volume(
         /* Primary fast path: FSCTL_GET_VOLUME_BITMAP (NTFS + FAT16/FAT32) */
         {
             BOOL useRawFatFallback = FALSE;
-            unsigned retry;
+            unsigned stalledRetries = 0u;
 
-            for (retry = 0u; retry < 8u; retry++) {
+            while (stalledRetries < 32u) {
                 nt_bitmap_scanner_t sc;
                 BOOL scInited = FALSE;
+                uint64_t prevHighWater = g_NtTrimCtx.highWaterSlba;
                 uint64_t reqStartLcn = 0ULL;
                 uint64_t totalClusters = bpbClusters;
                 int rc = 0;
@@ -841,14 +866,14 @@ static int nt_trim_process_volume(
                     uint32_t dataBytes;
 
                     if (!ok && err != ERROR_MORE_DATA) {
-                        if (isFat && retry == 0u && !scInited && g_NtTrimCtx.dsmCmds == 0u) {
+                        if (isFat && stalledRetries == 0u && !scInited && g_NtTrimCtx.dsmCmds == 0u) {
                             useRawFatFallback = TRUE;
                         }
                         rc = -2;
                         break;
                     }
                     if (bytesRet <= 16u) {
-                        if (!scInited && isFat && retry == 0u) {
+                        if (!scInited && isFat && stalledRetries == 0u) {
                             useRawFatFallback = TRUE;
                         }
                         rc = scInited ? 0 : -2;
@@ -907,7 +932,12 @@ static int nt_trim_process_volume(
 
                 if (g_NtTrimCtx.lastStatus == NVME98_TRIM_ST_WRITE_RACE) {
                     uint32_t st5 = 0u, val5 = 0u, gen5 = 0u;
-                    if (hVolCanFlush) (void)FlushFileBuffers(hVol);
+                    if (g_NtTrimCtx.highWaterSlba > prevHighWater) {
+                        stalledRetries = 0u;
+                    } else {
+                        stalledRetries++;
+                        Sleep(25u);
+                    }
                     if (nt_trim_miniport_call(hMatchedScsi, 0x00005505u, NULL, 16u, &st5, &val5, &gen5) &&
                         st5 == NVME98_TRIM_ST_OK) {
                         g_NtTrimCtx.expectedWriteGen = gen5;
